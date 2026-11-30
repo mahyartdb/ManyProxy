@@ -1,8 +1,9 @@
 # Running the pool
 
 Start and stop control serving right now — what binds a local port and carries
-traffic. The `Start with ManyProxy` switch in the config form is separate: it
-only restores rows when ManyProxy itself launches.
+traffic. Two other switches decide what runs without you, and neither is
+Start or Stop: the per-config Start with ManyProxy switch, and the app-wide
+Restore on launch setting, which are described under Session restore below.
 
 ## One config
 
@@ -29,9 +30,13 @@ stops a running test from anywhere.
   the sparkline, the latest latency, and the failure reason of the last bad
   probe. `Clear test results` in the engine bar's `⋯` menu wipes the evidence
   after a confirm.
-- **Session restore.** Whatever was running when ManyProxy last exited comes
-  back on launch when Settings → General keeps the restore switch on. LAN
-  binds still ask first.
+- **Restore on launch.** An app-wide switch in Settings. When on, the configs
+  that were running when ManyProxy last exited come back on launch. LAN
+  binds still ask first. It looks at what was running, not at any per-config
+  switch.
+- **Start with ManyProxy.** A per-config switch in the row's menu and the
+  batch bar. It is on after you Start a config and off after you Stop it, so
+  it records which configs you mean to keep running.
 
 ## When something refuses
 

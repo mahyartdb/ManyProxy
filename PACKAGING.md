@@ -1,128 +1,128 @@
-# ManyProxy — Release Packaging (ticket 20)
+# ManyProxy: Release Packaging
 
-Portable-first Windows release layout. Extends `PACKAGING-NOTES.md`
-(release gate, ticket 09) — nothing here contradicts it. Every binary
-name, path, and search-order claim below is verified against `src/`
-(file:line refs); no step was invented.
+The portable Windows release layout, and the checklist that produces it. The
+release workflow (`.github/workflows/release.yml`) performs these steps; this
+page explains what it builds and why. Every binary name and path below is
+named after the constant or function in the code that decides it, so the
+reference survives edits.
 
-## 1. Version + binary-name source (read-only)
+`PACKAGING-NOTES.md` holds the reasons behind these rules.
 
-- Package name and version come from `Cargo.toml` (READ ONLY, owned by
-  feature work): `name = "manyproxy"`, `version = "0.2.1"`
-  (`Cargo.toml:1-4`). Verified via `cargo metadata --no-deps`
-  (reports `manyproxy 0.2.1`; no build was run).
-- The release exe is therefore `manyproxy.exe` on Windows
-  (cargo names the exe after the package; no `[[bin]]` rename exists
-  in `Cargo.toml`).
-- The in-app version string does derive from the package version:
-  `crates/core/src/consts.rs` defines `APP_VERSION = env!("CARGO_PKG_VERSION")`
-  (pinned by the `t55_app_version_is_plain_semver` test), and the About dialog
-  prints it next to the stamped git hash.
-  So the in-app version always matches the `Cargo.toml [package]
-  version`; still record the version and the git commit hash in the
-  release notes by hand when packaging.
+## 1. Version and binary name
 
-## 2. Portable layout
+- Package name and version come from `Cargo.toml`: `name = "manyproxy"` and
+  the `[package] version`. There is no `[[bin]]` rename, so the release exe is
+  `manyproxy.exe` on Windows.
+- The in-app version is the same number: `APP_VERSION` in
+  `crates/core/src/consts.rs` is `env!("CARGO_PKG_VERSION")`, and the About
+  dialog prints it next to the build hash.
+- The release gate refuses a tag that does not match the `Cargo.toml`
+  version, so the tag, the ZIP name and the About dialog always agree.
+
+## 2. The release ZIP
 
 ```
-ManyProxy-<version>\
-  manyproxy.exe        <- target\release\manyproxy.exe
-  sing-box.exe         <- stock sidecar (required for standard rows)
-  sing-box-awg.exe     <- fork sidecar (only if shipping exotic AWG/Noise/XHTTP support)
-  xray.exe             <- Xray sidecar (only if shipping Xray-only VLESS support)
-  <user-exe>           <- NOT shipped: the single extra-core slot is user-supplied
-  README / hashes      <- release notes + SHA-256 sums (see section 5)
+manyproxy-v<version>-windows-amd64.zip
+  manyproxy-v<version>-windows-amd64\
+    manyproxy.exe         <- target\release\manyproxy.exe
+    sing-box.exe          <- stock engine (pinned, verified by digest)
+    sing-box-awg.exe      <- the AmneziaWG fork (pinned, verified by digest)
+    xray.exe              <- Xray-core (pinned, verified by digest)
+    README.md
+    THIRD-PARTY-NOTICES.md
+    licenses\GPL-3.0.txt
+    licenses\MPL-2.0.txt
 ```
 
-- Sidecars must sit **alongside the exe in the app directory**
-  (never system paths, never downloaded). "App directory" is the
-  directory containing the running exe (`std::env::current_exe()`
-  parent — `src/engine.rs:2412-2414`, same pattern at `:2488-2490`,
-  `:2577-2579`, `:2623-2625`).
-- Either portable zip or installer shape works as long as sidecars
-  ship next to the exe (`PACKAGING-NOTES.md` installer-vs-portable
-  rule, unchanged).
+The workflow asserts this layout: any other top-level file fails the job, and
+so does any other file in `licenses\`. It is a ZIP and only a ZIP: there is no
+installer.
 
-## 3. Sidecar matrix (exact names)
+Each release also publishes, beside the ZIP:
 
-Windows file names append `.exe` (`*_binary_file_name` fns);
-non-Windows builds use the bare base name.
+- `SHA256SUMS.txt`, covering every published file;
+- an SPDX SBOM of the Rust dependency graph;
+- a Sigstore provenance attestation over the ZIP and the staged binaries;
+- a Sigstore attestation of the SBOM.
 
-| Slot       | Base (`src/engine.rs`)                                                                   | Windows file                | Search order                                                                                                          | Needed by                                                                                                         |
-| ---------- | ---------------------------------------------------------------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| stock      | `ENGINE_BINARY_BASE = "sing-box"` (`:52`) via `engine_binary_file_name()` (`:2400-2406`) | `sing-box.exe`              | app dir only (ticket 23: PATH fallback removed)                                                                                          | standard rows                                                                                                     |
-| fork       | `FORK_BINARY_BASE = "sing-box-awg"` (`:57`) via `fork_binary_file_name()` (`:2449-2455`) | `sing-box-awg.exe`          | app dir only (ticket 23: PATH fallback removed); stock paths never consult it                                      | AmneziaWG/Noise/XHTTP rows only (missing binary names rows + binary + searched dirs, `MissingForkBinary`, `:352`) |
-| xray       | `XRAY_BINARY_BASE = "xray"` (`:67`) via `xray_binary_file_name()` (`:2538-2544`)         | `xray.exe`                  | app dir only (ticket 23: PATH fallback removed); stock/fork paths never consult it                                 | Xray-only VLESS rows only (`resolve_xray_binary`, `:2576-2588`)                                                   |
-| extra-core | none (user-supplied)                                                                     | user-chosen plain file name | **app dir ONLY, never `PATH`** (`resolve_extra_binary_in`, `:2590-2617`); single slot, unprivileged spawn             | one active extra-core row; exe name comes from the row's `exe` param (`:895-923`)                                 |
+A `windows-arm64` row builds the same layout for arm64. It is gated: the zip
+is published only when the full gate passes and every pinned engine has a
+verifiable arm64 asset, otherwise the release says the asset was withheld.
 
-Extra-core `exe` rules (packaging-relevant because the slot is
-user-filled, not shipped): plain file name only — empty, `.`, `..`,
-any `/`, `\`, `:`, or absolute path is rejected without touching the
-filesystem (`src/engine.rs:2596-2607`); a missing file errors naming
-the app directory searched (`:2611-2616`). Tell users: drop their
-core exe next to `manyproxy.exe` and reference its file name.
+## 3. Where the engines must sit
 
-Fork smoke check: `<binary> version`, first stdout line
-(`probe_fork_version`, `src/engine.rs:2506-2535`). A wrong/plain
-binary fails fast here instead of serving exotic rows badly.
+Engines are resolved from the app directory only, never from `PATH`, and are
+never downloaded by the app. "App directory" is the folder holding the
+running exe (`current_app_dir` in `crates/core/src/engine.rs`).
 
-## 4. Data paths (inside the portable dir)
+| Engine | Constant | Windows file | Needed by |
+| --- | --- | --- | --- |
+| stock | `ENGINE_BINARY_BASE` | `sing-box.exe` | most rows |
+| fork | `FORK_BINARY_BASE` | `sing-box-awg.exe` | AmneziaWG, Noise and XHTTP rows |
+| xray | `XRAY_BINARY_BASE` | `xray.exe` | rows that need Xray's own features |
+| extra core | none (the user's) | the name in the row | that one row |
 
-- All runtime data lives in a `data\` subfolder **beside the running exe**:
-  `app_data_dir()` resolves `<app-dir>\data` (`DATA_DIR_NAME = "data"`,
-  `src/store.rs:3363-3376`; exe-relative via `engine::current_app_dir`,
-  asserted by `t52_default_path_is_exe_relative_data` and
-  `t52_export_and_logs_defaults_inside_data`).
-  The old `%APPDATA%\ManyProxy` / `$HOME/.manyproxy` defaults are banned —
-  never read, never recreated (`src/store.rs:3368-3370`).
-- Files created in `data\`:
-  - `library.db` — the SQLite library (`Store::default_path`,
-    `src/store.rs:3512-3519`; `MANYPROXY_DB` overrides).
-  - `manyproxy-export.json` — export default, a sibling of the library file;
-    `MANYPROXY_EXPORT` overrides (`Store::default_export_path`,
-    `src/store.rs:5774-5787`). Export writes only after an explicit
-    confirm; cancel writes nothing.
-  - `manyproxy-logs.txt` — visible session logs; `MANYPROXY_LOGS`
-    overrides (`Store::default_logs_path`, `src/store.rs:5789-5801`).
-  - `library.db.bak-*` / `library.db.corrupt-*` — automatic backups
-    (`backup_db_file`, `src/store.rs:3572-3588`) and quarantine renames
-    (`quarantine_corrupt_file`, `src/store.rs:3550-3570`) land in the same
-    data folder.
-- No migration ever: stores there are fresh installs only (beta app,
-  no users); a legacy store outside the data folder is never read or copied.
-- Consequence for packaging: uninstall is delete-app-folder — the data
-  lives inside it, so nothing is left behind; no registry keys (beyond the
-  opt-in HKCU autostart), services, drivers, or system proxy/DNS/route
-  writes exist to roll back (per `PACKAGING-NOTES.md`, unchanged).
+An **extra core** is an executable the user supplies. Its name must be a plain
+file name in the app directory: `resolve_extra_binary_in` refuses an empty
+name, a path, or an absolute path before it looks at the filesystem. A file
+that is not there is reported as missing, naming the app directory. Several
+extra-core configs can serve at once, one process each.
 
-## 5. Release checklist (clean checkout → runnable portable dir)
+## 4. Data paths
 
-1. `git clone` fresh; confirm `cargo metadata --no-deps` reports the
-   intended `manyproxy <version>` (matches `Cargo.toml`).
-2. `cargo build --release` (full release build NOT run for this doc;
-   first real release should record wall-time + rustc version).
-3. Create `ManyProxy-<version>\`; copy `target\release\manyproxy.exe`
-   into it.
-4. Place sidecars next to the exe per the section-3 matrix (stock
-   always; fork/xray only the ones the release supports). Do NOT
-   place anything in system paths; do NOT wire downloads into the app
-   (prohibited: ticket 20 + app never fetches executables,
-   `MissingBinary` contract text, `src/engine.rs:335-337`).
-5. Smoke test on a clean machine/VM: run with zero sidecars first —
-   each missing binary must surface a typed error naming the rows +
-   expected file + every directory searched (never a silent fallback
-   or download). Then add sidecars and start one row per shipped core.
-6. Publish SHA-256 hashes for `manyproxy.exe` + each shipped sidecar
-   (unsigned-binary AV/SmartScreen expectations per
-   `PACKAGING-NOTES.md`: sign when a cert exists, never pack/obfuscate).
-7. Record `Cargo.toml` version + git hash in the release notes (the
-   in-app About text already derives the version via `APP_VERSION` and
-   prints the build hash; the notes restating both keeps the shipped
-   package self-describing).
+All runtime data lives in a `data\` folder beside the exe:
+`DATA_DIR_NAME` in `crates/core/src/store.rs`, resolved through
+`app_data_dir_in`. The old `%APPDATA%\ManyProxy` and `$HOME/.manyproxy`
+defaults are banned and never read.
 
-## 6. Non-goals (reaffirmed, not changed)
+| File | Written by | Overridden by |
+| --- | --- | --- |
+| `data\library.db` | `Store::default_path` | `MANYPROXY_DB` |
+| `data\manyproxy-export.json` | `Store::default_export_path` | `MANYPROXY_EXPORT` |
+| `data\manyproxy-logs.txt` | `Store::default_logs_path` | `MANYPROXY_LOGS` |
+| `data\rule-sets\` | `rule_sets_dir` | `MANYPROXY_RULE_SETS_DIR` |
+| `data\library.db.bak-*` | the pre-restore backup | |
+| `data\library.db.corrupt-*` | `quarantine_corrupt_file` | |
 
-No auto-update replacing binaries, no telemetry, no admin-by-default,
-no TUN/SUID helpers — see `PACKAGING-NOTES.md` (ticket 09). This doc
-adds layout + checklist only: no `src/`, `Cargo.toml`, or `Cargo.lock`
-changes.
+An export is written only after an explicit confirm, and cancel writes
+nothing.
+
+Because the data lives inside the portable folder, uninstalling is deleting
+the folder. The only state outside it is the opt-in `HKCU\...\Run` autostart
+entry. There are no services, drivers, or system proxy, DNS or route writes.
+
+## 5. Release checklist
+
+The workflow runs these steps. To build a release by hand, follow the same
+order.
+
+1. Confirm the tag matches `cargo metadata --no-deps`.
+2. Run the gate: `cargo fmt --check`,
+   `cargo clippy --locked --all-targets -- -D warnings` and the test suite,
+   then `cargo build --release --locked`.
+3. Fetch each pinned engine. Verify its digest against the committed
+   `pins/sidecars.sha256` before any extraction or execution, and against the
+   upstream's own manifest as corroboration.
+4. Extract, and run `version` on the fork and on xray. The output is printed
+   as evidence; identity has already been proved by the digest.
+5. Stage the layout from section 2 and assert it.
+6. Generate the SBOM, attest provenance over the ZIP and binaries, and attest
+   the SBOM.
+7. Publish the ZIP, `SHA256SUMS.txt`, the SBOM and both attestation bundles,
+   then verify the published attestations.
+8. Record the version and the git hash in the release notes. The workflow
+   writes them into the release body. The first release built from this
+   checklist should also record the build's wall time and the rustc version.
+9. Smoke test the published ZIP on a clean machine or VM. Run it as shipped
+   first and start one row per engine; then delete the three engines and
+   confirm each start fails with a message naming the rows, the expected
+   file and the folder searched, never a silent fallback or a download.
+
+The app does not migrate a store from anywhere else: a library outside the
+`data\` folder is never read or copied.
+
+## 6. Rules that do not change
+
+No auto-update that replaces binaries, no telemetry, no admin by default, no
+TUN or privileged helper. The app is the only thing that reads the data
+folder, and it reads nothing outside its own folder.

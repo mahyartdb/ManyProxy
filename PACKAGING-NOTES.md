@@ -1,18 +1,18 @@
-# ManyProxy — Packaging Notes (ticket 09, release gate)
+# ManyProxy — Packaging Notes
 
-## Windows 10/11 64-bit (v1 platform)
+## Windows 10/11 64-bit (the supported platform)
 
 - **Portable first**: the app is one exe plus sidecar binaries **alongside
   the exe in the app directory** (never in system paths, never downloaded):
-  `sing-box` (stock multi-engine), `sing-box-awg` (compatible fork for
-  AmneziaWG/Noise/XHTTP rows only), `xray` (Xray-only VLESS bridge only),
-  plus at most one user-supplied extra-core executable (single slot, app dir
-  only, unprivileged).
-- **Resolution order**: app directory ONLY, never `PATH` (ticket 23: the
-  bundled cores must be the placed binaries, not whatever the environment
-  resolves; `resolve_*_binary_in` ignores `PATH` — the extra slot was
-  already app-dir-only). A missing binary is a typed
-  error naming the rows + the expected file + every directory searched — the
+  `sing-box` (stock), `sing-box-awg` (the fork for AmneziaWG/Noise/XHTTP rows
+  only), `xray` (rows that need Xray's own features). The release ZIP ships
+  all three. An extra-core executable is the user's own: any number of
+  extra-core configs may serve, each on its own process, all app dir only and
+  unprivileged.
+- **Resolution order**: app directory ONLY, never `PATH` (the bundled cores
+  must be the placed binaries, not whatever the environment resolves;
+  `resolve_extra_binary_in` looks in the app dir and nowhere else). A missing
+  binary is a typed  error naming the rows + the expected file + every directory searched — the
   app never fetches an executable silently (asserted by
   `missing_binaries_state_never_downloads`).
 - **Installer vs portable**: either shape works as long as the sidecars ship
@@ -59,11 +59,11 @@
 
 ## Non-goals with rationale (spec)
 
-- **macOS quarantine / setuid**: not a v1 target (Windows-first). If a
+- **macOS quarantine / setuid**: not a supported platform today (Windows only). If a
   macOS build lands later, expect Gatekeeper quarantine on unsigned sidecars
   (`xattr -d com.apple.quarantine` / notarization story then). No setuid is
   ever needed: loopback + high-port LAN binds require no privilege.
-- **Linux SUID-for-TUN**: v1 has no TUN/virtual-interface mode and no OS DNS
+- **Linux SUID-for-TUN**: ManyProxy has no TUN/virtual-interface mode and no OS DNS
   rewrite (spec non-goals), so no privileged helper, no SUID, no capabilities
   (`cap_net_admin`, …) are required. If TUN ever lands, it needs its own
   privilege design + ticket — this release must not grow one by accident

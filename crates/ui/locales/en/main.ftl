@@ -446,12 +446,12 @@ about-open-releases-tip = Opens { $url } in your own browser — the app downloa
 update-title = Check for updates
 update-notice-title = ManyProxy update available
 update-notice-body = { $version } is available. Open Tools > Check for updates.
-cores-body = ManyProxy runs executables you place beside ManyProxy.exe — { $stock } (stock), { $fork } (AmneziaWG fork, only AmneziaWG/Noise/XHTTP rows need it) and { $xray } (only Xray-only rows).
+cores-body = The release ZIP ships { $stock } (stock), { $fork } (AmneziaWG fork, only AmneziaWG/Noise/XHTTP rows need it) and { $xray } (only Xray-only rows). They sit beside manyproxy.exe.
 cores-open-singbox = Open sing-box releases in browser
 cores-open-singbox-tip = Opens { $url } in your own browser — the app downloads nothing
 cores-open-xray = Open Xray-core releases in browser
 cores-open-xray-tip = Opens { $url } in your own browser — the app downloads nothing
-cores-note = Engines are read from the app folder only; PATH is never searched. ManyProxy never downloads executables silently — you download and install them yourself.
+cores-note = Engines are read from the app folder only; PATH is never searched. ManyProxy never downloads an executable — replace or add one yourself.
 cores-title = Where do I get cores?
 
 # Import dialog
@@ -1157,7 +1157,7 @@ settings-engine-details = Details
 settings-engine-ready = { $name } · ready
 settings-engine-missing = { $name } · not found
 settings-engine-details-path = { $name }: { $path }
-settings-engine-details-missing = { $name } is not beside ManyProxy.exe — engines are read from the app folder only; PATH is never searched.
+settings-engine-details-missing = { $name } is not beside manyproxy.exe — engines are read from the app folder only; PATH is never searched.
 settings-cores-help = Where do I get cores?
 settings-cores-help-tip = Opens the guide to installing sing-box, sing-box-awg and xray yourself
 settings-auto-restart = Restart crashed engines

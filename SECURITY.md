@@ -39,11 +39,21 @@ after triage. Please leave a reasonable window before any public write-up.
 ## Beta limits, stated honestly
 
 - **Unsigned binaries.** Releases are not code-signed, so SmartScreen and
-  antivirus heuristics routinely flag a fresh executable that spawns sidecars
+  antivirus heuristics routinely flag a fresh executable that starts engines
   and listens on loopback.
-- **SHA-256 hashes only.** Every release publishes `SHA256SUMS.txt` for the ZIP
-  and its bundled binaries. Verify it; it is the integrity floor, not a
-  signature.
+- **Hashes and attestations, not signatures.** Every release publishes
+  `SHA256SUMS.txt` over every published file. Verify it first; it is the
+  integrity floor. Each release also carries a Sigstore build-provenance
+  attestation and an SPDX SBOM attestation, signed by the GitHub Actions run
+  that built it, which tie the ZIP to the workflow and commit in this
+  repository:
+
+  ```text
+  gh attestation verify manyproxy-v<version>-windows-amd64.zip --repo mahyartdb/ManyProxy
+  ```
+
+  That proves where a file was built. It is not a signature from the
+  maintainer, and it does not replace checking `SHA256SUMS.txt`.
 - **No auto-update.** The app reads the release feed at most once a week and
   opens the release page in your browser. It never downloads or replaces an
   executable; updating means replacing the folder by hand.
