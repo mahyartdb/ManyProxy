@@ -85,31 +85,50 @@ pub fn accent_hue(accent: Accent) -> Option<f32> {
     }
 }
 
+/// The resting lightness of a primary fill for each accent, as `(dark,
+/// light)`. It cannot be one value for every hue: at the same lightness a
+/// blue-violet fill is dim and a yellow-green one is bright, so one number
+/// that keeps a label legible on Teal puts Indigo's below 3:1. Each pair is
+/// chosen so the label clears WCAG AA at 4.8:1 or better on the resting fill;
+/// hover and pressed step away from it and only gain contrast.
+fn accent_lightness(accent: Accent) -> (f32, f32) {
+    match accent {
+        Accent::Blue => (0.62, 0.48),
+        Accent::Indigo => (0.68, 0.48),
+        Accent::Violet => (0.66, 0.48),
+        Accent::Magenta => (0.62, 0.45),
+        Accent::Rose => (0.62, 0.48),
+        Accent::Teal => (0.62, 0.28),
+        Accent::Amber => (0.62, 0.34),
+    }
+}
+
 pub fn accent_palette(accent: Accent, mode: ThemeMode) -> Option<AccentPalette> {
     let hue = accent_hue(accent)?;
+    let (dark, light) = accent_lightness(accent);
     Some(if mode.is_dark() {
         AccentPalette {
-            primary: hsla(hue, 0.62, 0.62, 1.),
-            primary_hover: hsla(hue, 0.62, 0.68, 1.),
-            primary_active: hsla(hue, 0.62, 0.73, 1.),
+            primary: hsla(hue, 0.62, dark, 1.),
+            primary_hover: hsla(hue, 0.62, dark + 0.06, 1.),
+            primary_active: hsla(hue, 0.62, dark + 0.11, 1.),
             primary_foreground: hsla(0., 0., 0.10, 1.),
             ring: hsla(hue, 0.65, 0.60, 1.),
             selection: hsla(hue, 0.65, 0.45, 1.),
             wash: hsla(hue, 0.70, 0.35, 0.22),
             rim: hsla(hue, 0.70, 0.55, 1.),
-            solid: hsla(hue, 0.62, 0.62, 1.),
+            solid: hsla(hue, 0.62, dark, 1.),
         }
     } else {
         AccentPalette {
-            primary: hsla(hue, 0.72, 0.48, 1.),
-            primary_hover: hsla(hue, 0.72, 0.42, 1.),
-            primary_active: hsla(hue, 0.72, 0.37, 1.),
+            primary: hsla(hue, 0.72, light, 1.),
+            primary_hover: hsla(hue, 0.72, light - 0.06, 1.),
+            primary_active: hsla(hue, 0.72, light - 0.11, 1.),
             primary_foreground: hsla(0., 0., 1., 1.),
             ring: hsla(hue, 0.72, 0.52, 1.),
             selection: hsla(hue, 0.75, 0.60, 1.),
             wash: hsla(hue, 0.80, 0.85, 0.22),
             rim: hsla(hue, 0.75, 0.55, 1.),
-            solid: hsla(hue, 0.72, 0.48, 1.),
+            solid: hsla(hue, 0.72, light, 1.),
         }
     })
 }
@@ -182,8 +201,10 @@ pub fn apply_appearance(
 
 #[cfg(test)]
 mod tokens {
+    use crate::appearance::accent_palette;
     use crate::store::Accent;
     use gpui_kit::component::{Theme, ThemeMode};
+    use gpui_kit::Hsla;
 
     /// Read the theme the app actually paints: `apply_appearance` owns the
     /// light-mode token overrides, so a bare `Theme::change` would test a
@@ -390,6 +411,66 @@ mod tokens {
         assert!(
             light.muted_foreground.l < 0.5,
             "the light ink override still composes with the accent"
+        );
+    }
+
+    /// WCAG 2.1 relative luminance of an opaque colour.
+    fn luminance(color: Hsla) -> f32 {
+        let rgb = color.to_rgb();
+        let channel = |value: f32| {
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+    }
+
+    /// WCAG 2.1 contrast ratio between two opaque colours.
+    fn contrast(first: Hsla, second: Hsla) -> f32 {
+        let (lighter, darker) = {
+            let a = luminance(first);
+            let b = luminance(second);
+            if a >= b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// A primary button's label sits on the accent fill at rest, hovered and
+    /// pressed. One lightness for every hue made Teal and Amber unreadable on
+    /// a light ground, so every pair is held to WCAG AA in both modes. Blue is
+    /// the signed skin's own blue and has no palette entry.
+    #[test]
+    fn every_accent_keeps_its_labels_legible_in_both_modes() {
+        let mut failures = Vec::new();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for accent in Accent::ALL {
+                let Some(palette) = accent_palette(accent, mode) else {
+                    continue;
+                };
+                for (state, fill) in [
+                    ("primary", palette.primary),
+                    ("hovered primary", palette.primary_hover),
+                    ("pressed primary", palette.primary_active),
+                ] {
+                    let ratio = contrast(palette.primary_foreground, fill);
+                    if ratio < 4.5 {
+                        failures.push(format!(
+                            "{accent:?} in {mode:?}: the label on a {state} button is {ratio:.2}:1"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "labels below WCAG AA (4.5:1): {}",
+            failures.join("; ")
         );
     }
 }

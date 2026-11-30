@@ -7,6 +7,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 ### Fixed
 
 - A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
+- The accent presets kept every primary button at one lightness, which left the Teal and Amber labels unreadable in Light and Indigo and Violet below contrast in Dark. Each accent now sets its fill lightness per appearance so the label stays legible at rest, on hover and when pressed.
 
 ### Changed
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
