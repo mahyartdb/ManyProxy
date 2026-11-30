@@ -11,7 +11,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::engine::{inbound_tag, is_loopback_ip, outbound_tag, params_declare_mux};
+use crate::engine::{inbound_tag, is_loopback_ip, outbound_tag};
 use crate::protocol::is_probeable_protocol;
 use crate::store::{now_unix, HealthHistoryEntry, HealthSnapshot, ProxyConfig};
 
@@ -665,6 +665,18 @@ pub fn test_group(
     // (same batch size, poll interval and concurrency cap, same stop flag)
     // and only its sample is returned. Failures and dead results stand
     // unretried; rows the params do not mark muxed keep exactly one probe.
+    // The params-key rule is the one the generator consumes: only a string
+    // `mux` of "on" (any ASCII case) declares multiplex.
+    let declares_mux = |params: &str| -> bool {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(params) else {
+            return false;
+        };
+        let Some(serde_json::Value::String(mode)) = map.get("mux") else {
+            return false;
+        };
+        let mode = mode.trim();
+        !mode.is_empty() && mode.eq_ignore_ascii_case("on")
+    };
     let mut first_by_id: HashMap<String, TestOutcome> = first
         .into_iter()
         .map(|outcome| (outcome.sample.config_id.clone(), outcome))
@@ -673,7 +685,7 @@ pub fn test_group(
     let mut warm: Vec<ProxyConfig> = Vec::new();
     for config in configs {
         let first_outcome = first_by_id.remove(&config.id);
-        let warmed = params_declare_mux(&config.params)
+        let warmed = declares_mux(&config.params)
             && first_outcome.as_ref().is_some_and(|outcome| {
                 outcome.sample.latency_ms.is_some_and(|latency| latency > 0)
             });
@@ -3486,11 +3498,12 @@ mod tests {
             real.supports(&configs[1]),
             "naive is served, so the real driver probes it"
         );
-        let unservable = fixture("10", "Mieru", "mieru", "127.0.0.1", 10810);
-        assert!(!real.supports(&unservable), "real driver denies mieru");
+        let unservable = fixture("10", "Juicity", "juicity", "127.0.0.1", 10810);
+        assert!(!real.supports(&unservable), "real driver denies juicity");
         assert!(is_probeable_protocol("ss"));
         assert!(is_probeable_protocol("naive"));
-        assert!(!is_probeable_protocol("mieru"));
+        assert!(is_probeable_protocol("mieru"));
+        assert!(!is_probeable_protocol("juicity"));
     }
 
     #[test]
@@ -3560,18 +3573,21 @@ mod tests {
     }
 
     #[test]
-    fn ticket27_ssh_anytls_noise_probeable_through_own_endpoints() {
-        for protocol in ["ssh", "anytls", "noise"] {
+    fn ticket27_ssh_anytls_probeable_through_own_endpoints() {
+        for protocol in ["ssh", "anytls"] {
             assert!(is_probeable_protocol(protocol), "{protocol} is probeable");
         }
+        assert!(
+            !is_probeable_protocol("noise"),
+            "no engine serves noise, so there is nothing to probe"
+        );
         let configs = vec![
             fixture("1", "SshOne", "ssh", "127.0.0.1", 10801),
             fixture("9", "AnyOne", "anytls", "127.0.0.1", 10809),
-            fixture("3", "NoiseOne", "noise", "127.0.0.1", 10803),
         ];
         let (prober, handle) = FakeHealthProber::shared();
         let outcomes = test_all(&configs, DEFAULT_TEST_URL, &prober);
-        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes.len(), 2);
         let mut store = HealthStore::default();
         for (config, outcome) in configs.iter().zip(outcomes.iter()) {
             assert!(

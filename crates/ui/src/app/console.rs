@@ -1069,18 +1069,18 @@ mod tests {
     #[test]
     fn copy_key_follows_the_connection_not_its_row_position() {
         assert_eq!(
-            conn_copy_key("sing-box", "flow-0"),
-            conn_copy_key("sing-box", "flow-0"),
+            conn_copy_key("mihomo", "flow-0"),
+            conn_copy_key("mihomo", "flow-0"),
             "the same connection keeps its marker across renders"
         );
         assert_ne!(
-            conn_copy_key("sing-box", "flow-0"),
-            conn_copy_key("sing-box", "flow-1"),
+            conn_copy_key("mihomo", "flow-0"),
+            conn_copy_key("mihomo", "flow-1"),
             "a neighbouring row never inherits the marker"
         );
         assert_ne!(
-            conn_copy_key("sing-box", "flow-0"),
-            conn_copy_key("xray", "flow-0"),
+            conn_copy_key("mihomo", "flow-0"),
+            conn_copy_key("extra-x", "flow-0"),
             "connection ids are namespaced by core"
         );
     }

@@ -235,7 +235,7 @@ pub struct SettingsState {
     /// the top of `render_body`; every row reads it instead of re-reading the
     /// field, because the column is rebuilt every frame.
     pub query: Rc<RefCell<String>>,
-    /// K9/A7-5: the three cores as `(row id, name, resolution)`, resolved once
+    /// K9/A7-5: the one engine as `(row id, name, resolution)`, resolved once
     /// when the dialog opens. The dialog is rebuilt every frame and the
     /// binaries cannot change under it, so resolving them per frame was pure
     /// I/O in a paint. The typed error is kept so the row's Details names the
@@ -1013,7 +1013,7 @@ impl SettingsState {
             .gap_4();
 
         for (id, name, resolved) in &self.engines {
-            // K9/A7-5: the row is the summary (`sing-box · ready`) and the
+            // K9/A7-5: the row is the summary (`mihomo · ready`) and the
             // full path lives behind ONE `Details` tooltip. A path is noise at
             // rest and truncates mid-directory in the row.
             let ready = resolved.is_ok();
@@ -2276,24 +2276,16 @@ impl AppView {
         let test_all_scope_state = Rc::new(RefCell::new(self.store.test_all_scope()));
         let last_check_state = Rc::new(RefCell::new(self.store.last_update_check()));
 
-        // K9/A7-5 + T-04: the three cores and the two folder paths are read
+        // K9/A7-5 + T-04: the one engine and the two folder paths are read
         // once, here. The dialog rebuilds its whole column on every frame, and
         // these are the answers that cannot change while it is open — resolving
         // them in the paint meant a dozen `current_exe`/`PATH`/`stat` syscalls
         // per frame.
-        let engines = vec![
-            (
-                "settings-row-engine-sing-box",
-                "sing-box",
-                resolve_engine_binary(),
-            ),
-            (
-                "settings-row-engine-sing-box-awg",
-                "sing-box-awg",
-                resolve_fork_binary(),
-            ),
-            ("settings-row-engine-xray", "xray", resolve_xray_binary()),
-        ];
+        let engines = vec![(
+            "settings-row-engine-mihomo",
+            "mihomo",
+            resolve_engine_binary(),
+        )];
 
         let current_test_url = self.store.test_url().unwrap_or_default();
         let test_url_state = cx.new(|cx| {
@@ -2621,20 +2613,20 @@ mod tests {
     #[test]
     fn engine_details_carry_the_resolver_reason() {
         let missing = EngineError::MissingBinary {
-            binary: "sing-box.exe".to_string(),
+            binary: "mihomo.exe".to_string(),
             searched: "no app directory".to_string(),
         };
-        let text = engine_resolution_tooltip("sing-box", &Err(missing));
+        let text = engine_resolution_tooltip("mihomo", &Err(missing));
         assert!(text.contains("no app directory"), "{text}");
-        assert!(text.contains("sing-box.exe"), "{text}");
+        assert!(text.contains("mihomo.exe"), "{text}");
         assert!(
             text.contains("never downloads executables silently"),
             "the install hint survives: {text}"
         );
         let ready = engine_resolution_tooltip(
-            "xray",
-            &Ok(std::path::PathBuf::from(r"C:\Apps\ManyProxy\xray.exe")),
+            "mihomo",
+            &Ok(std::path::PathBuf::from(r"C:\Apps\ManyProxy\mihomo.exe")),
         );
-        assert!(ready.contains(r"C:\Apps\ManyProxy\xray.exe"), "{ready}");
+        assert!(ready.contains(r"C:\Apps\ManyProxy\mihomo.exe"), "{ready}");
     }
 }

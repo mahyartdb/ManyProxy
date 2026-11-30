@@ -305,11 +305,11 @@ fn k04_batch_start_button_uses_batch_path(cx: &mut TestAppContext) {
     let served = stock.last_config().expect("the batch served a config");
     let value: serde_json::Value =
         serde_json::from_str(&served).expect("the served config is JSON");
-    let ports: Vec<u64> = value["inbounds"]
+    let ports: Vec<u64> = value["listeners"]
         .as_array()
-        .expect("inbounds array")
+        .expect("listeners array")
         .iter()
-        .filter_map(|inbound| inbound["listen_port"].as_u64())
+        .filter_map(|listener| listener["port"].as_u64())
         .collect();
     for port in [10991u64, 10993] {
         assert!(ports.contains(&port), "port {port} in the batch: {ports:?}");
@@ -556,11 +556,11 @@ fn start_selected_is_additive(cx: &mut TestAppContext) {
     let served = stock.last_config().expect("the batch served a config");
     let value: serde_json::Value =
         serde_json::from_str(&served).expect("the served config is JSON");
-    let ports: Vec<u64> = value["inbounds"]
+    let ports: Vec<u64> = value["listeners"]
         .as_array()
-        .expect("inbounds array")
+        .expect("listeners array")
         .iter()
-        .filter_map(|inbound| inbound["listen_port"].as_u64())
+        .filter_map(|listener| listener["port"].as_u64())
         .collect();
     for port in [10941u64, 10942, 10943] {
         assert!(ports.contains(&port), "port {port} still served: {ports:?}");
@@ -10036,8 +10036,8 @@ fn t41_restart_crashed_recovers_and_idle_quiet(cx: &mut TestAppContext) {
         "crashed set cleared"
     );
     assert!(
-        view.read_with(cx, |view, _| view.engine.clash_targets().len() == 1),
-        "clash recovered"
+        view.read_with(cx, |view, _| view.engine.clash_targets().is_empty()),
+        "mihomo carries no clash controller, so no targets exist"
     );
 
     cx.update(|window, cx| {
@@ -10169,7 +10169,7 @@ fn crash_tick_notifies_with_shard_and_logs_path(cx: &mut TestAppContext) {
     let detail = cx
         .update(|window, cx| view.update(cx, |view, cx| view.tick_engine_poll_notify(window, cx)));
     let detail = detail.expect("crash reported");
-    assert!(detail.contains("stock"), "names the shard: {detail}");
+    assert!(detail.contains("mihomo"), "names the shard: {detail}");
     assert!(detail.contains("killed"), "names the cause: {detail}");
     assert_eq!(
         notification_count(cx),

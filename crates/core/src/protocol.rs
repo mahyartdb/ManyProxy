@@ -157,9 +157,9 @@ pub fn is_probeable_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol).is_some_and(|protocol| {
         !matches!(
             protocol,
-            Protocol::Mieru
-                | Protocol::Juicity
-                | Protocol::TrustTunnel
+            Protocol::Juicity
+                | Protocol::Shadowtls
+                | Protocol::Noise
                 | Protocol::OpenVpn
                 | Protocol::Tailscale
                 | Protocol::Masque
@@ -316,12 +316,14 @@ mod tests {
         }
     }
 
-    /// The protocols Start refuses: no translator arm serves them, so they
-    /// have no listener for a probe to dial.
+    /// The protocols Start refuses: the mihomo generator has no outbound
+    /// type for them, so they have no listener for a probe to dial. The last
+    /// three are outside the picker and the importer rejects their links, so
+    /// no stored row carries them; Start refuses them all the same.
     const UNSERVABLE: &[Protocol] = &[
-        Protocol::Mieru,
+        Protocol::Shadowtls,
+        Protocol::Noise,
         Protocol::Juicity,
-        Protocol::TrustTunnel,
         Protocol::OpenVpn,
         Protocol::Tailscale,
         Protocol::Masque,
@@ -351,10 +353,10 @@ mod tests {
                 json!({"type": "tuic", "server": "192.0.2.12", "server_port": 443, "uuid": UUID, "password": "pass1"})
             }
             "wireguard" => {
-                json!({"type": "wireguard", "server": "192.0.2.44", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC"})
+                json!({"type": "wireguard", "server": "192.0.2.44", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "address": "172.16.0.2/32"})
             }
             "amneziawg" => {
-                json!({"type": "amneziawg", "server": "192.0.2.90", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "awg_version": "2.0"})
+                json!({"type": "amneziawg", "server": "192.0.2.90", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "awg_version": "2.0", "address": "172.16.0.90/32"})
             }
             "socks" => json!({"server": "198.51.100.9", "server_port": 1080}),
             "snell" => json!({"server": "198.51.100.9", "server_port": 443, "psk": "p"}),
@@ -381,6 +383,22 @@ mod tests {
             "extra-core" => json!({"exe": "user-core.exe", "config": {"listen": "127.0.0.1"}}),
             "chain" => json!({"nodes": [{"type": "direct"}]}),
             "direct" => json!({}),
+            "mieru" => {
+                json!({"server": "198.51.100.9", "server_port": 1080, "username": "u", "password": "p"})
+            }
+            "trusttunnel" => {
+                json!({"server": "198.51.100.9", "server_port": 443, "username": "u", "password": "p"})
+            }
+            "openvpn" => {
+                json!({"server": "198.51.100.9", "server_port": 1194, "username": "u", "password": "p", "ca": "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----"})
+            }
+            "tailscale" => {
+                json!({"auth_key": "tskey-auth-abc"})
+            }
+            "masque" => {
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": UUID,
+                       "public_key": "PUBLIC", "private_key": "PRIVATE"})
+            }
             _ => json!({"server": "198.51.100.9", "server_port": 443}),
         };
         let row = ProxyConfig {
@@ -427,7 +445,6 @@ mod tests {
             "hy2",
             "socks5",
             "awg",
-            "shadow-tls",
             "xray-vless",
             "custom",
             "custom_config",
@@ -438,18 +455,27 @@ mod tests {
         }
         for (raw, why) in [
             ("dial-up", "not a protocol"),
-            ("mieru", "importable, never startable"),
-            ("masque", "in the enum, never startable"),
+            ("juicity", "importable, no mihomo outbound type"),
+            ("shadowtls", "importable, no mihomo outbound type"),
+            ("noise", "importable, no mihomo outbound type"),
+            ("openvpn", "outside the picker, no mihomo mapping"),
+            (
+                "tailscale",
+                "outside the picker, a mesh VPN not a proxy hop",
+            ),
+            (
+                "masque",
+                "outside the picker, mihomo needs a local address the row has no field for",
+            ),
         ] {
             assert!(!is_probeable_protocol(raw), "{why}: {raw}");
         }
     }
 
     #[test]
-    fn picker_protocols_parse_and_the_three_unservable_are_named() {
-        // The picker lists the 27 importable protocols. Twenty-four start;
-        // `mieru`, `juicity` and `trusttunnel` are importable and storable
-        // but have no translator arm, so Start refuses them (plan finding F5).
+    fn picker_protocols_parse_and_the_unservable_are_named() {
+        // The picker lists the 27 importable protocols. Under mihomo all but
+        // `juicity` start; mihomo has no juicity outbound type.
         let picker = crate::store::VALID_PROTOCOLS;
         assert_eq!(picker.len(), 27);
         let mut unservable_in_picker = Vec::new();
@@ -462,11 +488,20 @@ mod tests {
         }
         assert_eq!(
             unservable_in_picker,
-            [Protocol::Mieru, Protocol::Juicity, Protocol::TrustTunnel],
+            [Protocol::Shadowtls, Protocol::Noise, Protocol::Juicity],
             "exactly these picker protocols cannot start"
         );
         // Every protocol outside the picker is one of the three new kinds,
-        // which the importer does not offer yet.
+        // which the importer does not offer yet, and Start refuses them too.
+        for protocol in Protocol::ALL {
+            let name = protocol.as_str();
+            if !picker.contains(&name) {
+                assert!(
+                    engine_verdict(name).is_err(),
+                    "{name} is outside the picker and Start refuses it"
+                );
+            }
+        }
         for protocol in Protocol::ALL {
             let name = protocol.as_str();
             if !picker.contains(&name) {
