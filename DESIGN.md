@@ -100,7 +100,7 @@ red dead-or-destructive, amber advisory, blue selection.
 - **Selection Wash + Rim** ({tokens.selection-wash} / {tokens.selection-rim}):
   the selected row's fill and its 1px rim — selection only.
 - **Focus Ring** ({tokens.focus-ring}): the keyboard focus indicator; clears
-  3:1 against paper in both modes (pinned by the contrast test).
+  3:1 against paper in both modes (7.65 dark, 5.13 light).
 - **Signal Go / Stop / Warn** ({tokens.signal-go} / {tokens.signal-stop} /
   {tokens.signal-warn}): serving, dead or destructive, advisory. As text on
   light paper they derive darker tones in `library/tone.rs`; hue carries the
@@ -108,6 +108,64 @@ red dead-or-destructive, amber advisory, blue selection.
 - **Primary** ({tokens.primary}): the Add and Start commitments and the active
   accent preset's stamped tokens (Settings → Appearance); health and error
   colors never follow the accent.
+
+**The palette's values.** `Skin::new(SIGNED_SKIN, mode)` in `crates/ui/src/skin.rs`
+is the source; this table is a copy for reading, and the two are kept equal
+by eye. Every token is listed in both modes.
+
+| Token | Dark | Light | Used for |
+| --- | --- | --- | --- |
+| paper | `#0E1014` | `#F4F6F9` | app and list background |
+| panel | `#14171C` | `#FFFFFF` | nav, title bar, status bar, table heads, tabs |
+| plate | `#181C22` | `#FFFFFF` | inputs, popovers, group boxes, plain buttons |
+| hover | `#1F242C` | `#EEF1F5` | hovered rows, buttons and menu items |
+| selection wash | `#1B2A44` | `#E7EFFD` | the selected row's fill |
+| selection rim | `#4A7FE0` | `#2F63CC` | the selected row's 1px rim, links |
+| hairline | `#262B33` | `#DCE1E8` | every 1px separator and panel edge |
+| divider | `#1C2026` | `#E8ECF1` | the lighter line between rows |
+| ink | `#E9EBEF` | `#171A1F` | body text |
+| muted ink | `#9BA3AF` | `#5A6472` | row metadata, group labels, table heads, inactive tabs |
+| primary | `#5B8CFF` | `#2F63CC` | the Blue accent's primary fill |
+| on primary | `#0B1020` | `#FFFFFF` | the label on a primary fill |
+| signal go | `#3FB950` | `#1A7F37` | serving, success |
+| signal warn | `#D29922` | `#9A6700` | advisory |
+| signal stop | `#F85149` | `#CF222E` | dead, destructive |
+| info | `#58A6FF` | `#0969DA` | informational; the chart ramp's seed |
+| focus ring | `#7AA2FF` | `#2F63CC` | keyboard focus, the caret |
+| scrollbar thumb | `#3A404A` | `#C5CCD6` | scrollbars |
+
+Two tokens in the skin, `dim` and `accent_surface`, are painted by nothing.
+`dim` would fall below the text floor in both modes, so it must not carry text
+until it is retuned; `accent_surface` duplicates `hover`.
+
+**Accent presets.** The user picks an accent in Settings → Appearance.
+`accent_hue` gives each one its hue and `accent_lightness` its resting fill
+lightness per mode, in `crates/ui/src/appearance.rs`. The fill is built at
+saturation 0.62 in dark and 0.72 in light; hover steps 0.06 away from the
+resting lightness and pressed 0.11, and both only gain contrast with the
+label. Blue is the signed skin's own blue and has no preset entry.
+
+| Accent | Hue | Dark fill | Label ratio | Light fill | Label ratio |
+| --- | --- | --- | --- | --- | --- |
+| Blue | skin | `#5B8CFF` | 5.99 | `#2F63CC` | 5.56 |
+| Indigo | 0.66 | `#7B7FE0` | 4.95 | `#2229D3` | 9.03 |
+| Violet | 0.75 | `#A873DE` | 5.13 | `#7A22D3` | 7.00 |
+| Magenta | 0.86 | `#DA62C7` | 5.46 | `#C520AB` | 5.02 |
+| Rose | 0.95 | `#DA6286` | 5.06 | `#D32257` | 5.09 |
+| Teal | 0.47 | `#62DAC5` | 10.30 | `#147B68` | 5.18 |
+| Amber | 0.10 | `#DAAA62` | 8.26 | `#956318` | 5.14 |
+
+One lightness cannot serve every hue: at the same lightness a blue-violet
+fill is dim and a yellow-green one is bright, so a number that keeps a label
+legible on Teal in light leaves Indigo's in dark below 3:1. That is why each
+accent carries its own pair.
+
+**Contrast floor.** Text needs 4.5:1 against what it sits on, and a control's
+own boundary needs 3:1, in both modes. The floor covers ink, muted ink, every
+signal's text tone, the focus ring, the selection rim and each accent's label
+on its fill at rest, hovered and pressed. It does not cover the hairline, the
+row divider, the selection wash or the scrollbar thumb: they are decorative
+or inactive, and the selected row is identified by its rim, not its wash.
 
 **Named rules.**
 
@@ -117,8 +175,10 @@ red dead-or-destructive, amber advisory, blue selection.
   palette — it is the only place that names a color, with one named
   exception: the QR plate pair (a scanner needs real black on real white).
   Accent presets are hue-based and stamp through the theme, so they need no
-  literal. The CI color-literal step enforces the rule; the contrast test in
-  `appearance.rs`/the dialogs binary enforces legibility.
+  literal. The CI color-literal step enforces the rule. Two tests enforce
+  legibility: one in `appearance.rs` computes the WCAG ratio for every accent
+  in both modes, and one in the dialogs test binary does the same for the log
+  levels.
 
 ## Typography
 
