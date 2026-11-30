@@ -31,7 +31,7 @@ Lots of apps have gotten bogged down with bad tech decisions and "slop". i have 
 - The UI never panics on a failure the user can cause: surface it through the status strip, a toast, or the affected field's inline message — whichever surface the user is already looking at.
 - No `unwrap`/`expect` outside tests and genuinely infallible spots (a static regex, a literal that was just matched). If the call can fail, handle it.
 
-## A small glossary
+## Language
 
 We need to be on the same page with terminology. When communicating, use this language:
 
@@ -39,6 +39,14 @@ We need to be on the same page with terminology. When communicating, use this la
 - **me, i, us** mean Mahyar and the people building Manyproxy. These are who you are talking to now.
 - **user** means the person using Manyproxy.
 - **project** means an environment-local workspace record rooted at a directory.
+
+Every other word that means something specific here (**config**, **serving**,
+**endpoint**, **chain**, **hop**, **member**, **owned**, **overlay**,
+**refresh** and the rest) is defined in `docs/internals/glossary.md`, each
+with the words not to use for it. Read the entry for a term before you write
+a name, a message, a comment or a doc that uses it. If a term you need is
+missing, or the code and the glossary disagree, stop and say so: the
+glossary is where the disagreement gets settled, not in a new synonym.
 
 ## Hit every surface
 
@@ -89,7 +97,7 @@ A landed outcome that leaves its board behind is not landed.
 
 ## How it works
 
-Architecture and its constraints: `docs/internals/overview.md`. Glossary: `docs/internals/glossary.md`
+Architecture and its constraints: `docs/internals/overview.md`. The vocabulary, with the words not to use for each term: `docs/internals/glossary.md`
 
 ## Where code lives
 
