@@ -4,8 +4,11 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
+- A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
+
+### Changed
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
 
 ## [0.2.0] - 2026-11-20

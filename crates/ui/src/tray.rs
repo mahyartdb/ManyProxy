@@ -223,7 +223,7 @@ pub fn partition_restore(
     let mut now = Vec::new();
     let mut gated = Vec::new();
     for row in rows {
-        if !wanted.contains(row.id.as_str()) {
+        if !wanted.contains(row.id.as_str()) || !row.enabled {
             continue;
         }
         if crate::engine::requires_lan_confirm(&row.bind_ip) {
@@ -463,21 +463,35 @@ mod tests {
     }
 
     #[test]
-    fn restore_partition_gates_lan() {
+    fn restore_partition_gates_lan_and_honours_the_flag() {
+        let mut opted_out = proxy_row("4", "127.0.0.1");
+        opted_out.enabled = false;
+        let mut opted_out_lan = proxy_row("5", "0.0.0.0");
+        opted_out_lan.enabled = false;
         let rows = vec![
             proxy_row("1", "127.0.0.1"),
             proxy_row("2", "0.0.0.0"),
             proxy_row("3", "::1"),
+            opted_out,
+            opted_out_lan,
         ];
-        let snapshot = vec!["2".to_string(), "9".to_string(), "1".to_string()];
+        let snapshot = vec![
+            "2".to_string(),
+            "9".to_string(),
+            "1".to_string(),
+            "4".to_string(),
+            "5".to_string(),
+        ];
         let (now, gated) = partition_restore(&rows, &snapshot);
         assert_eq!(
             now.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-            vec!["1"]
+            vec!["1"],
+            "a snapshot row with its flag off is not restored"
         );
         assert_eq!(
             gated.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-            vec!["2"]
+            vec!["2"],
+            "a LAN snapshot row with its flag off asks for nothing"
         );
     }
 

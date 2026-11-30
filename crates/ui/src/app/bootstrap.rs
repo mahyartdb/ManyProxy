@@ -155,13 +155,7 @@ impl AppView {
         let mut failed: Vec<String> = Vec::new();
         for row in rows {
             match self.engine.start_one_confirmed(row) {
-                Ok(()) => {
-                    if self.store.set_enabled(&row.id, true).is_ok() {
-                        started += 1;
-                    } else {
-                        failed.push(format!("\"{}\"", row.name));
-                    }
-                }
+                Ok(()) => started += 1,
                 Err(_) => failed.push(format!("\"{}\"", row.name)),
             }
         }

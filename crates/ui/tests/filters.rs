@@ -3304,12 +3304,26 @@ fn restore_on_launch_starts_loopback_and_gates_lan(cx: &mut TestAppContext) {
     let lan = store
         .add(restore_seed("Lan", "0.0.0.0", "10872"))
         .expect("seed works");
+    // In the snapshot, running at the last exit, but switched off for launch.
+    let opted_out = store
+        .add(restore_seed("Opted out", "", "10874"))
+        .expect("seed works");
+    store.set_enabled(&loopback.id, true).expect("flag sets");
+    store.set_enabled(&lan.id, true).expect("flag sets");
+    store
+        .set_enabled(&opted_out.id, false)
+        .expect("flag clears");
     store.set_restore_running(true).expect("opt-in writes");
     store
         .set_last_clean_exit(true)
         .expect("clean marker writes, no T-34 toast");
     store
-        .save_running_snapshot(&[loopback.id.clone(), lan.id.clone(), "9999".to_string()])
+        .save_running_snapshot(&[
+            loopback.id.clone(),
+            lan.id.clone(),
+            opted_out.id.clone(),
+            "9999".to_string(),
+        ])
         .expect("snapshot writes");
 
     let (view, cx) = mount_view(store, cx);
@@ -3331,6 +3345,16 @@ fn restore_on_launch_starts_loopback_and_gates_lan(cx: &mut TestAppContext) {
     assert!(
         !view.read_with(cx, |view, _| view.engine.is_running(&lan.id)),
         "LAN snapshot row waits for its confirm"
+    );
+    assert!(
+        !view.read_with(cx, |view, _| view.engine.is_running(&opted_out.id)),
+        "a snapshot row switched off for launch stays stopped"
+    );
+    assert!(
+        view.read_with(cx, |view, _| !view
+            .row_config(&opted_out.id)
+            .is_some_and(|row| row.enabled)),
+        "launch restore never turns the switch back on"
     );
     assert_eq!(
         notification_count(cx),
@@ -3368,6 +3392,50 @@ fn restore_on_launch_starts_loopback_and_gates_lan(cx: &mut TestAppContext) {
     assert!(
         !view.read_with(cx, |view, _| view.engine.is_running(&lan.id)),
         "dismissing the confirm starts nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn restore_on_launch_keeps_a_switched_off_flag_off(cx: &mut TestAppContext) {
+    use manyproxy_ui::engine::EngineController;
+
+    cx.update(gpui_kit::init);
+
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    let row = store
+        .add(restore_seed("Opted out", "", "10875"))
+        .expect("seed works");
+    store.set_enabled(&row.id, false).expect("flag clears");
+    store.set_restore_running(true).expect("opt-in writes");
+    store
+        .set_last_clean_exit(true)
+        .expect("clean marker writes, no T-34 toast");
+    store
+        .save_running_snapshot(std::slice::from_ref(&row.id))
+        .expect("snapshot writes");
+
+    let (view, cx) = mount_view(store, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| {
+            let (engine, _) = EngineController::fake();
+            view.engine = engine;
+        });
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.restore_on_launch(window, cx));
+    });
+
+    assert_eq!(
+        view.read_with(cx, |view, _| view.engine.running_count()),
+        0,
+        "a row switched off for launch is not restored"
+    );
+    assert!(
+        view.read_with(cx, |view, _| !view
+            .row_config(&row.id)
+            .is_some_and(|row| row.enabled)),
+        "and its switch is still off afterwards"
     );
 }
 
@@ -3424,6 +3492,10 @@ fn boot_paths_survive_a_window_without_root(cx: &mut TestAppContext) {
     let lan = store
         .add(restore_seed("Lan", "0.0.0.0", "10877"))
         .expect("seed works");
+    // Both rows were running at the last exit, which is what the snapshot
+    // records, so their restore switches are on.
+    store.set_enabled(&loopback.id, true).expect("flag sets");
+    store.set_enabled(&lan.id, true).expect("flag sets");
     store.set_restore_running(true).expect("opt-in writes");
     store
         .set_last_clean_exit(true)
