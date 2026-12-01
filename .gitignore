@@ -8,5 +8,8 @@
 # Local live-test sandbox (app + throwaway db).
 .sandbox-run/
 
+# Headless renders and tree dumps from the app's --snap and --tree flags.
+/out/
+
 # Planning/board artifacts live only while work is in flight (AGENTS.md).
 /tasks/

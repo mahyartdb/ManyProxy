@@ -63,22 +63,21 @@ jobs:
             Sort-Object -Unique |
             Where-Object { -not (Test-Path $_) }
           if ($missing) { Write-Error "Missing doc paths: $missing"; exit 1 }
-      # DESIGN.md promises app code carries no color literals: every surface,
-      # rim and state color reads a gpui-kit theme token. dialog/qr.rs is the
-      # documented exception (a scanner needs real black on real white).
+      # App code carries no color literals: every surface, rim and state color
+      # reads a rune-kit token. crates/ui/src/palette.rs is the theme: it is the
+      # only file that may stamp palette values.
       - name: Color literals
         shell: pwsh
         run: |
           $pattern = '#[0-9A-Fa-f]{6}\b|\b0x[0-9A-Fa-f]{6}\b|\b0x[0-9A-Fa-f]{8}\b'
-          # skin.rs is the theme: DESIGN.md names it the only file that may
-          # stamp palette values. dialog/qr.rs is the documented scanner
-          # exception (real black on real white).
+          # palette.rs is the theme: it is the only file in the crate that may
+          # hold palette values.
           $hits = Get-ChildItem crates/ui/src,src -Recurse -Filter *.rs |
-            Where-Object { $_.Name -ne 'tests.rs' -and ($_.FullName -replace '\\', '/') -notmatch '/crates/ui/src/(dialog/qr|skin)\.rs$' -and ($_.FullName -replace '\\', '/') -notmatch '/crates/ui/tests/' } |
+            Where-Object { $_.Name -ne 'tests.rs' -and ($_.FullName -replace '\\', '/') -notmatch '/crates/ui/src/palette\.rs$' -and ($_.FullName -replace '\\', '/') -notmatch '/crates/ui/tests/' } |
             Select-String -Pattern $pattern
           if ($hits) {
             $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-            Write-Error 'Color literals belong in the theme; use a gpui-kit token.'
+            Write-Error 'Color literals belong in the theme; use a rune-kit token.'
             exit 1
           }
       - name: Format
