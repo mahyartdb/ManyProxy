@@ -4,10 +4,10 @@ name: live
 on:
   workflow_dispatch:
     inputs:
-      singbox_version:
-        description: "Pinned sing-box version (generator target)"
+      mihomo_version:
+        description: "Pinned mihomo version (generator target)"
         required: true
-        default: "1.14.2"
+        default: "1.19.34"
 
 concurrency:
   group: live-${{ github.ref }}
@@ -37,35 +37,56 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Fetch pinned sing-box (no silent downloads in the app itself)
+      - name: Fetch pinned mihomo (no silent downloads in the app itself; print URL, download)
         shell: pwsh
         env:
-          SINGBOX_VERSION: ${{ inputs.singbox_version }}
+          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:SINGBOX_VERSION
-          $zip = "sing-box-$version-windows-amd64.zip"
-          $url = "https://github.com/SagerNet/sing-box/releases/download/v$version/$zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-$version-windows-amd64"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\$zip"
-          New-Item -ItemType Directory -Path $dir -Force | Out-Null
-          Expand-Archive -Path "$env:RUNNER_TEMP\$zip" -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter sing-box.exe | Select-Object -First 1
-          if (-not $exe) { throw "sing-box.exe not found under $dir after extracting $zip" }
+          $version = $env:MIHOMO_VERSION
+          $asset = "mihomo-windows-amd64-compatible-v$version.zip"
+          $url = "https://github.com/MetaCubeX/mihomo/releases/download/v$version/$asset"
+          $zip = "$env:RUNNER_TEMP\$asset"
+          Write-Output "Pin: mihomo $version windows-amd64 | URL: $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+
+      - name: Verify mihomo amd64 zip against the committed pin
+        uses: ./.github/actions/verify-sidecar
+        with:
+          file: ${{ runner.temp }}\mihomo-windows-amd64-compatible-v${{ inputs.mihomo_version }}.zip
+          name: mihomo-windows-amd64-compatible-v1.19.34.zip
+
+      - name: Fetch pinned mihomo (extract and probe the pinned version)
+        shell: pwsh
+        env:
+          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:MIHOMO_VERSION
+          $url = "https://github.com/MetaCubeX/mihomo/releases/download/v$version/mihomo-windows-amd64-compatible-v$version.zip"
+          $zip = "$env:RUNNER_TEMP\mihomo-windows-amd64-compatible-v$version.zip"
+          $dir = "$env:RUNNER_TEMP\mihomo-windows-amd64-v$version"
+          # Downloaded and digest-pinned above; the mihomo release publishes no
+          # checksum asset, so the committed pin IS the authenticity check here.
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $exe = @(Get-ChildItem -Path $dir -Recurse -Filter "mihomo*.exe")
+          if ($exe.Count -ne 1) {
+            throw ("mihomo pin unverifiable: pinned URL $url extracted to $($exe.Count) mihomo*.exe files, expected exactly one (no mirror substitution allowed; failing loudly)")
+          }
           New-Item -ItemType Directory -Path "target\debug" -Force | Out-Null
-          Copy-Item $exe.FullName -Destination "target\debug\sing-box.exe" -Force
-          $reported = (& "target\debug\sing-box.exe" version | Out-String).Trim()
+          Copy-Item $exe[0].FullName -Destination "target\debug\mihomo.exe" -Force
+          $reported = (& "target\debug\mihomo.exe" -v | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $reported -notlike "*$version*") { throw "target\debug\mihomo.exe reports '$reported' (exit $LASTEXITCODE), expected the pinned $version" }
           Write-Host $reported
-          if ($LASTEXITCODE -ne 0 -or $reported -notlike "*$version*") { throw "target\debug\sing-box.exe reports '$reported' (exit $LASTEXITCODE), expected the pinned $version" }
 
       - name: Live proofs (gated; hermetic suite runs first un-gated)
         shell: pwsh
         env:
+          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
           MANYPROXY_LIVE_CHECK: "1"
-          MANYPROXY_LIVE_TRAFFIC: "1"
-          MANYPROXY_SINGBOX_BIN: "target\\debug\\sing-box.exe"
+          MANYPROXY_MIHOMO_BIN: "target\\debug\\mihomo.exe"
         run: |
           cargo test --locked
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Gated proof family (pinned sing-box): t32 standard rows, t37 preset rules, t58 Throne-country-style route profile — all sing-box check green."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Opt-in live tests ran against mihomo $env:MIHOMO_VERSION (target\debug\mihomo.exe): mihomo -t over every generated document per protocol and the two-hop chain, plus a real start on the minimal document."

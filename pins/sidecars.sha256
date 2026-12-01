@@ -3,16 +3,18 @@
 # Bumps are reviewed in PRs: changing a digest here changes what the release
 # workflow is allowed to extract and execute, so the diff must name the new
 # upstream version and cite the asset it came from.
-# Upstream manifests (the fork's SHA256SUMS, Xray's .dgst files) are fetched at
-# build time and kept as CORROBORATION ONLY — they prove upstream consistency
-# but ship from the same origin as the asset, so they cannot vouch for it.
-# These digests were computed from the pinned upstream assets and
-# cross-checked against the upstream SHA256SUMS/.dgst files where those exist.
+# The mihomo release publishes NO checksum-style asset (no SHA256SUMS, no
+# .dgst), so there is no upstream manifest to corroborate against. These
+# digests were computed from the pinned upstream assets and matched the
+# `digest` field GitHub records on each asset in the releases API. The
+# committed pin is the ONLY authenticity check.
+# The darwin and linux lines are pinned ahead of the macOS and Linux rows;
+# no workflow reads them yet.
 #
 # Format: <lowercase hex sha256>  <filename>
-c2d8bfff918755808781dfdeeb8581b6c91eb3a243d9a7b55483cfc0c0684d32  sing-box-1.14.2-windows-amd64.zip
-2bb467039310452380958b821983d5bb4f78fb70a2583914e4bea8b011582b64  sing-box-1.14.2-windows-arm64.zip
-2a07b66b2e18a67a066bc38c838fbe665a0acd312f2bf6ecf35df36b275adbc1  sing-box-1.14.3-lx.21-windows-amd64.zip
-1d9fe7e6c956cf6438046eeb608952a0a8ad948ef4b0b360593768de8d3f3243  sing-box-1.14.3-lx.21-windows-arm64.zip
-d004c39288ce9ada487c6f398c7c545f7d749e44bdfdd59dbc9f865afba4e1ad  Xray-windows-64.zip
-35d4ed6ec21224fb22b07c2c3f672e2350cd536f2c74d309150175a76365ea88  Xray-windows-arm64-v8a.zip
+cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79  mihomo-windows-amd64-compatible-v1.19.34.zip
+076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554  mihomo-windows-arm64-v1.19.34.zip
+703bceaa494732fa456f47e6ac2f06bf0bc5593d4c927d5f61e10f1a31039c37  mihomo-darwin-amd64-compatible-v1.19.34.gz
+1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c  mihomo-darwin-arm64-v1.19.34.gz
+2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  mihomo-linux-amd64-compatible-v1.19.34.gz
+daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f  mihomo-linux-arm64-v1.19.34.gz

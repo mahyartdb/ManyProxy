@@ -1,55 +1,33 @@
 name: release
 
 # CI-CONSENT NOTE (sidecar fetch discipline)
-# This WORKFLOW downloads the three pinned sidecar binaries on the
-# MAINTAINER'S BEHALF — it is the *packaging step* loading shipped files from
-# their official upstream release URLs, executed by CI acting as the
-# maintainer (per AGENTS.md this is the user publishing, not silent
-# downloads). ManyProxy-the-app itself keeps the never-download /
-# never-PATH constraints untouched (assert_no_system_mutation family stays
-# green; the app has zero download capability). No tokens beyond the default
-# GITHUB_TOKEN are used; every sidecar URL below is a public constant.
+# This WORKFLOW downloads the pinned sidecar binary on the MAINTAINER'S
+# BEHALF — it is the *packaging step* loading shipped files from their
+# official upstream release URLs, executed by CI acting as the maintainer
+# (per AGENTS.md this is the user publishing, not silent downloads).
+# ManyProxy-the-app itself keeps the never-download / never-PATH constraints
+# untouched (assert_no_system_mutation family stays green; the app has zero
+# download capability). No tokens beyond the default GITHUB_TOKEN are used;
+# every sidecar URL below is a public constant.
 #
-# PIN DISCIPLINE (each pin verified at ticket T-03 execution time)
-# - sing-box 1.14.2 — SagerNet's official release asset (zip). Same version
-#   as .github/workflows/live.yml:29-31 pins; workflows cannot share env
-#   across files, so the value is duplicated here with this comment as the
-#   cross-link. SagerNet publishes no checksum asset for that release, so the
-#   identity check is the binary reporting the pinned version (the same
-#   check live.yml performs).
-# - sing-box-awg (AmneziaWG+XHTTP fork) - the fork's own release page is the
-#   upstream for
-#   this binary: Leadaxe/sing-box-lx, tag v1.14.3-lx.21, asset
-#   sing-box-1.14.3-lx.21-windows-amd64.zip, which the SAME release covers
-#   with a SHA256SUMS manifest (verified at ticket time: the windows-amd64
-#   zip line exists and is checked below; anything else fails the job loudly
-#   rather than substituting a mirror).
-# - xray 26.3.27 — XTLS/Xray-core official release, asset Xray-windows-64.zip
-#   with a `.dgst` checksum sidecar on the same release (SHA2-256 line checked
-#   below; missing or mismatching checksum = loud failure, no substitution).
+# PIN DISCIPLINE
+# - mihomo 1.19.34 — MetaCubeX's official release assets (zips), one per
+#   arch. The release publishes NO checksum-style asset (no SHA256SUMS, no
+#   .dgst), so there is no upstream manifest to corroborate against: the
+#   committed pin in pins/sidecars.sha256 is the only authenticity check,
+#   and the binary reporting the pinned version is the identity check (the
+#   same check live.yml performs). Same version as .github/workflows/live.yml;
+#   workflows cannot share env across files, so the value is duplicated here
+#   with this comment as the cross-link.
 #
-# ARM64 note: the windows-arm64 row is ticket T-04 (job `windows-arm64`
-# below plus the `release-body` coordination job). Same pin discipline, arm64
-# assets — each verified at ticket T-04 execution time to resolve 200 on
-# release-assets.githubusercontent.com:
-# - sing-box 1.14.2 — SagerNet publishes sing-box-1.14.2-windows-arm64.zip as
-#   an official release asset. No checksum asset exists for the release, so
-#   identity checks stay the binary's version probe (same as amd64).
-# - sing-box-awg fork arm64 — Leadaxe/sing-box-lx v1.14.3-lx.21 publishes
-#   sing-box-1.14.3-lx.21-windows-arm64.zip and the SAME SHA256SUMS manifest
-#   covers both arches (the windows-arm64 line was verified at ticket time).
-#   Per T-04 the workflow PROBES existence at execution time: if the fork
-#   ever loses the arm64 asset, the arm64 row ships NO zip and says so in the
-#   step summary — never a four-file partial bundle, never stock-sing-box
-#   substitution, never a faked fork.
-# - xray 26.3.27 — XTLS names the arm64 asset Xray-windows-arm64-v8a.zip and
-#   ships Xray-windows-arm64-v8a.zip.dgst on the same release (SHA2-256=
-#   line checked).
+# ARM64 note: the windows-arm64 row (job `windows-arm64` below plus the
+# `release-body` coordination job) uses the same pin discipline on the arm64
+# asset; a missing or failing arm64 asset fails the job loudly, exactly as
+# amd64 does.
 #
-# Runner caveat (ticket T-04): the free windows-11-arm runner is available to
-# public repos (release-time property — human step T-05). Until the repo is
-# public this job is drafted but rehearses nowhere; the amd64 row is
-# unaffected either way.
+# Runner caveat: the free windows-11-arm runner is available to public repos
+# (release-time property — human step). Until the repo is public this job is
+# drafted but rehearses nowhere; the amd64 row is unaffected either way.
 
 on:
   push:
@@ -73,28 +51,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SINGBOX_VERSION: "1.14.2"
+  MIHOMO_VERSION: "1.19.34"
   # Same CI-only cargo settings as ci.yml: the fmt → clippy → test gates
-  # below build dev/test profiles, and those never need incremental state
+  # below build dev/test profiles, and these never need incremental state
   # or Windows PDB debug info.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  SINGBOX_URL: "https://github.com/SagerNet/sing-box/releases/download/v1.14.2/sing-box-1.14.2-windows-amd64.zip"
-  AWG_FORK_VERSION: "1.14.3-lx.21"
-  AWG_FORK_URL: "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.3-lx.21/sing-box-1.14.3-lx.21-windows-amd64.zip"
-  AWG_FORK_SUMS_URL: "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.3-lx.21/SHA256SUMS"
-  XRAY_VERSION: "26.3.27"
-  XRAY_URL: "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-64.zip"
-  XRAY_DGST_URL: "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-64.zip.dgst"
-  # ARM64 release row pins (T-04; the same pinned versions as the amd64 row,
-  # arm64 assets verified at ticket T-04 execution time):
-  SINGBOX_ARM64_URL: "https://github.com/SagerNet/sing-box/releases/download/v1.14.2/sing-box-1.14.2-windows-arm64.zip"
-  AWG_FORK_ARM64_URL: "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.3-lx.21/sing-box-1.14.3-lx.21-windows-arm64.zip"
-  # The fork's SHA256SUMS manifest (AWG_FORK_SUMS_URL above) covers both
-  # arches; the arm64 fetch verifies the windows-arm64 line of the SAME file.
-  XRAY_ARM64_URL: "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-arm64-v8a.zip"
-  XRAY_ARM64_DGST_URL: "https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-arm64-v8a.zip.dgst"
+  MIHOMO_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip"
+  MIHOMO_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-arm64-v1.19.34.zip"
 
 jobs:
   # A tag can point at a commit whose advisory database has since changed, so
@@ -120,7 +85,7 @@ jobs:
       - run: cargo deny check
 
   # H1 restructure: untrusted code (cargo build scripts from ~916 crates and
-  # the three third-party sidecar binaries) executes in this job, so it holds
+  # the third-party sidecar binary) executes in this job, so it holds
   # ONLY `contents: read`. Attestation signing, SHA256SUMS regeneration over
   # the published set, and release creation moved to the `publish-amd64` job,
   # which never compiles or executes third-party code.
@@ -180,150 +145,43 @@ jobs:
           # so a tag-pushed build carries the tagged commit's hash naturally.
           cargo build --release --locked
 
-      - name: Fetch pinned sing-box (print URL, download, verify)
+      - name: Fetch pinned mihomo (print URL, download, verify)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:SINGBOX_VERSION
-          $url = $env:SINGBOX_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-$version-windows-amd64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-$version-windows-amd64"
+          $version = $env:MIHOMO_VERSION
+          $url = $env:MIHOMO_URL
+          $zip = "$env:RUNNER_TEMP\mihomo-windows-amd64-v$version.zip"
+          $dir = "$env:RUNNER_TEMP\mihomo-windows-amd64-v$version"
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: sing-box $version | URL: $url"
+          Write-Output "Pin: mihomo $version | URL: $url"
           Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-      - name: Verify sing-box amd64 zip against the committed pin
+      - name: Verify mihomo amd64 zip against the committed pin
         uses: ./.github/actions/verify-sidecar
         with:
-          file: ${{ runner.temp }}\sing-box-${{ env.SINGBOX_VERSION }}-windows-amd64.zip
-          name: sing-box-1.14.2-windows-amd64.zip
-      - name: Fetch pinned sing-box (extract and probe the pinned version)
+          file: ${{ runner.temp }}\mihomo-windows-amd64-v${{ env.MIHOMO_VERSION }}.zip
+          name: mihomo-windows-amd64-compatible-v1.19.34.zip
+      - name: Fetch pinned mihomo (extract and probe the pinned version)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:SINGBOX_VERSION
-          $url = $env:SINGBOX_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-$version-windows-amd64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-$version-windows-amd64"
-          # Downloaded and digest-pinned above; upstream publishes no checksum
-          # asset, so the committed pin IS the authenticity check here.
+          $version = $env:MIHOMO_VERSION
+          $url = $env:MIHOMO_URL
+          $zip = "$env:RUNNER_TEMP\mihomo-windows-amd64-v$version.zip"
+          $dir = "$env:RUNNER_TEMP\mihomo-windows-amd64-v$version"
+          # Downloaded and digest-pinned above; the release publishes no
+          # checksum asset, so the committed pin IS the authenticity check here.
           Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("sing-box pin unverifiable: pinned URL $url returned a zip without sing-box.exe (no mirror substitution allowed; failing loudly)")
+          $exe = @(Get-ChildItem -Path $dir -Recurse -Filter "mihomo*.exe")
+          if ($exe.Count -ne 1) {
+            throw ("mihomo pin unverifiable: pinned URL $url returned a zip holding $($exe.Count) mihomo*.exe files, expected exactly one (no mirror substitution allowed; failing loudly)")
           }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "sing-box version output: $probe"
+          $probe = (& $exe[0].FullName -v) -join " "
+          Write-Output "mihomo version output: $probe"
           if ($probe -notmatch [regex]::Escape($version)) {
-            throw ("sing-box pin unverifiable: downloaded binary reported `"$probe`", expected version $version (URL was $url; no mirror substitution allowed)")
+            throw ("mihomo pin unverifiable: downloaded binary reported `"$probe`", expected version $version (URL was $url; no mirror substitution allowed)")
           }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\sing-box.exe" -Force
-
-      - name: Fetch pinned sing-box-awg fork (print URL, download, verify against upstream SHA256SUMS)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:AWG_FORK_VERSION
-          $url = $env:AWG_FORK_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-amd64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-amd64"
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: sing-box-awg (Leadaxe/sing-box-lx fork) $version | URL: $url"
-          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-
-      - name: Verify sing-box-awg amd64 zip against the committed pin
-        uses: ./.github/actions/verify-sidecar
-        with:
-          file: ${{ runner.temp }}\sing-box-awg-${{ env.AWG_FORK_VERSION }}-windows-amd64.zip
-          name: sing-box-1.14.3-lx.21-windows-amd64.zip
-
-      - name: Fetch pinned sing-box-awg fork (verify against upstream SHA256SUMS, extract and probe)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:AWG_FORK_VERSION
-          $url = $env:AWG_FORK_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-amd64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-amd64"
-          # Downloaded and digest-pinned above; the upstream SHA256SUMS check
-          # below is corroboration only (same origin as the asset itself).
-          # Verify against the SAME release's own SHA256SUMS manifest.
-          $sums = [Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Uri $env:AWG_FORK_SUMS_URL -UseBasicParsing).Content)
-          $line = ($sums -split "`r?`n") | Where-Object { $_.EndsWith("  sing-box-$version-windows-amd64.zip") } | Select-Object -First 1
-          if (-not $line) {
-            throw ("sing-box-awg pin unverifiable: upstream SHA256SUMS ($env:AWG_FORK_SUMS_URL) has no line for sing-box-$version-windows-amd64.zip (failing loudly; no mirror substitution allowed)")
-          }
-          $expected = ($line -split " " | Where-Object { $_ } | Select-Object -First 1).ToLowerInvariant()
-          $actual = ((Get-FileHash -Path $zip -Algorithm SHA256).Hash).ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw ("sing-box-awg pin unverifiable: downloaded zip sha256 $actual does not match the upstream SHA256SUMS line $expected (failing loudly; no mirror substitution allowed)")
-          }
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("sing-box-awg pin unverifiable: pinned URL $url returned a zip without sing-box.exe (failing loudly)")
-          }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "sing-box-awg version output: $probe"
-          # Identity has already been proven by the checksum above; the version
-          # probe is print evidence (fork version spellings may vary per build).
-          if ([string]::IsNullOrWhiteSpace($probe)) {
-            throw ("sing-box-awg pin unverifiable: pinned binary produced no version output (failing loudly)")
-          }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\sing-box-awg.exe" -Force
-
-      - name: Fetch pinned xray (print URL, download, verify against upstream .dgst checksum)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:XRAY_VERSION
-          $url = $env:XRAY_URL
-          $zip = "$env:RUNNER_TEMP\Xray-windows-64-$version.zip"
-          $dir = "$env:RUNNER_TEMP\xray-$version-windows-amd64"
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: xray $version | URL: $url"
-          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-
-      - name: Verify xray amd64 zip against the committed pin
-        uses: ./.github/actions/verify-sidecar
-        with:
-          file: ${{ runner.temp }}\Xray-windows-64-${{ env.XRAY_VERSION }}.zip
-          name: Xray-windows-64.zip
-
-      - name: Fetch pinned xray (verify against upstream .dgst checksum, extract and probe)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:XRAY_VERSION
-          $url = $env:XRAY_URL
-          $zip = "$env:RUNNER_TEMP\Xray-windows-64-$version.zip"
-          $dir = "$env:RUNNER_TEMP\xray-$version-windows-amd64"
-          # Downloaded and digest-pinned above; the upstream .dgst check below
-          # is corroboration only (same origin as the asset itself).
-          # Verify against the SAME release's .dgst sidecar (SHA2-256= line).
-          $dgst = [Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Uri $env:XRAY_DGST_URL -UseBasicParsing).Content)
-          $line = ($dgst -split "`r?`n") | Where-Object { $_ -match "^SHA2-256=" } | Select-Object -First 1
-          if (-not $line) {
-            throw ("xray pin unverifiable: upstream .dgst ($env:XRAY_DGST_URL) has no SHA2-256= line (failing loudly; no mirror substitution allowed)")
-          }
-          if ($line -notmatch "^SHA2-256=\s*([0-9a-fA-F]+)") {
-            throw ("xray pin unverifiable: upstream .dgst SHA2-256= line is not parseable hex: `"$line`" (failing loudly; no mirror substitution allowed)")
-          }
-          $expected = $Matches[1].ToLowerInvariant()
-          $actual = ((Get-FileHash -Path $zip -Algorithm SHA256).Hash).ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw ("xray pin unverifiable: downloaded zip sha256 $actual does not match the upstream .dgst SHA2-256= line $expected (failing loudly; no mirror substitution allowed)")
-          }
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "xray.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("xray pin unverifiable: pinned URL $url returned a zip without xray.exe (failing loudly)")
-          }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "xray version output: $probe"
-          if ([string]::IsNullOrWhiteSpace($probe)) {
-            throw ("xray pin unverifiable: pinned binary produced no version output (failing loudly)")
-          }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\xray.exe" -Force
+          Copy-Item -Path $exe[0].FullName -Destination "$env:RUNNER_TEMP\bins\mihomo.exe" -Force
 
       - name: Assemble bundle (exact layout) and guard the layout
         shell: pwsh
@@ -339,20 +197,18 @@ jobs:
           Copy-Item -Path "README.md" -Destination "$stage\README.md" -Force
           Copy-Item -Path "THIRD-PARTY-NOTICES.md" -Destination "$stage\THIRD-PARTY-NOTICES.md" -Force
           Copy-Item -Path "licenses" -Destination "$stage\licenses" -Recurse -Force
-          foreach ($bin in "sing-box.exe", "sing-box-awg.exe", "xray.exe") {
-            Copy-Item -Path "$env:RUNNER_TEMP\bins\$bin" -Destination "$stage\$bin" -Force
-          }
+          Copy-Item -Path "$env:RUNNER_TEMP\bins\mihomo.exe" -Destination "$stage\mihomo.exe" -Force
           $expectedFiles = @(
-            "README.md", "THIRD-PARTY-NOTICES.md", "manyproxy.exe", "sing-box.exe", "sing-box-awg.exe", "xray.exe"
+            "README.md", "THIRD-PARTY-NOTICES.md", "manyproxy.exe", "mihomo.exe"
           ) | Sort-Object
           $actualFiles = (Get-ChildItem -Path $stage -File | Sort-Object -Property Name).Name
           if ((@($actualFiles) -join "`n") -ne (@($expectedFiles) -join "`n")) {
-            throw ("bundle layout guard: staging must contain EXACTLY the six listed files at the top level; found: " + (@($actualFiles) -join ", "))
+            throw ("bundle layout guard: staging must contain EXACTLY the four listed files at the top level; found: " + (@($actualFiles) -join ", "))
           }
-          $expectedLicenses = @("GPL-3.0.txt", "MPL-2.0.txt") | Sort-Object
+          $expectedLicenses = @("GPL-3.0.txt") | Sort-Object
           $actualLicenses = (Get-ChildItem -Path "$stage\licenses" -File | Sort-Object -Property Name).Name
           if ((@($actualLicenses) -join "`n") -ne (@($expectedLicenses) -join "`n")) {
-            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt and MPL-2.0.txt; found: " + (@($actualLicenses) -join ", "))
+            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt; found: " + (@($actualLicenses) -join ", "))
           }
           Write-Output ("Staged the exact bundle layout: " + (@($actualFiles) -join ", ") + " | licenses: " + (@($actualLicenses) -join ", "))
           Compress-Archive -Path $stage -DestinationPath $zip
@@ -360,7 +216,7 @@ jobs:
           # publish-amd64 job later regenerates this file to also cover the
           # SBOM and both attestation bundles; the zip/binary lines keep
           # these same hashes.
-          $hashItems = @($zip, "$stage\manyproxy.exe", "$stage\sing-box.exe", "$stage\sing-box-awg.exe", "$stage\xray.exe")
+          $hashItems = @($zip, "$stage\manyproxy.exe", "$stage\mihomo.exe")
           $hashes = $hashItems | ForEach-Object {
             "{0}  {1}" -f ((Get-FileHash -Path $_ -Algorithm SHA256).Hash).ToLowerInvariant(), (Split-Path $_ -Leaf)
           }
@@ -394,7 +250,7 @@ jobs:
           if-no-files-found: error
 
   # H1: publishing happens in a job that never compiles or executes
-  # third-party code — the untrusted sidecars were extracted and probed in
+  # third-party code — the untrusted sidecar was extracted and probed in
   # windows-amd64, which holds only `contents: read`. This job alone carries
   # the write/OIDC permissions, downloads the trusted artifact, and attests,
   # sums, and publishes from those files.
@@ -443,7 +299,7 @@ jobs:
           if (-not $zip) { throw "amd64 bundle zip missing from the downloaded artifact" }
           Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
 
-      # Build provenance over the zip and the four staged binaries. NOT over
+      # Build provenance over the zip and both staged binaries. NOT over
       # SHA256SUMS.txt: that file is regenerated below to cover this
       # attestation, so attesting it would make the subject depend on its own
       # output.
@@ -454,9 +310,7 @@ jobs:
           subject-path: |
             amd64-assets/manyproxy-v${{ env.VER }}-windows-amd64.zip
             manyproxy-v${{ env.VER }}-windows-amd64/manyproxy.exe
-            manyproxy-v${{ env.VER }}-windows-amd64/sing-box.exe
-            manyproxy-v${{ env.VER }}-windows-amd64/sing-box-awg.exe
-            manyproxy-v${{ env.VER }}-windows-amd64/xray.exe
+            manyproxy-v${{ env.VER }}-windows-amd64/mihomo.exe
 
       - name: Save the provenance bundle under its release asset name
         shell: pwsh
@@ -494,7 +348,7 @@ jobs:
           $stage = "manyproxy-v$env:VER-windows-amd64"
           $hashItems = @(
             "amd64-assets/manyproxy-v$env:VER-windows-amd64.zip",
-            "$stage/manyproxy.exe", "$stage/sing-box.exe", "$stage/sing-box-awg.exe", "$stage/xray.exe",
+            "$stage/manyproxy.exe", "$stage/mihomo.exe",
             "amd64-assets/manyproxy-v$env:VER-windows-amd64.spdx.json",
             "amd64-assets/manyproxy-v$env:VER-windows-amd64.intoto.jsonl",
             "amd64-assets/manyproxy-v$env:VER-windows-amd64.sbom.intoto.jsonl"
@@ -529,12 +383,12 @@ jobs:
           $notes = @"
           ManyProxy $env:TAG — portable windows-amd64 bundle.
 
-          - Unzip anywhere; ``manyproxy.exe`` + the three sidecar engines sit beside it; no installer, no admin needed (loopback defaults).
-          - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the engine license texts under ``licenses/`` (``GPL-3.0.txt``, ``MPL-2.0.txt``).
-          - Sidecar pins shipped as-is: sing-box $env:SINGBOX_VERSION (SagerNet), sing-box-awg $env:AWG_FORK_VERSION (Leadaxe/sing-box-lx AmneziaWG fork), xray $env:XRAY_VERSION (XTLS/Xray-core).
+          - Unzip anywhere; ``manyproxy.exe`` + the mihomo engine sit beside it; no installer, no admin needed (loopback defaults).
+          - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the engine license text under ``licenses/`` (``GPL-3.0.txt``).
+          - Sidecar pin shipped as-is: mihomo $env:MIHOMO_VERSION (MetaCubeX/mihomo).
           - windows-amd64 gate: fmt → clippy → test run in this workflow BEFORE the release build (and per commit in ci.yml), so a tag on an un-gated commit ships nothing; sidecar pins shipped as listed above; live proofs stay opt-in in live.yml and out of the release path (amd64-only — accepted asymmetry).
           - Signed attestations: build provenance and an SPDX SBOM attestation for the zip are signed by GitHub Actions (Sigstore). Verify with ``gh attestation verify --owner mahyartdb manyproxy-v$env:VER-windows-amd64.zip``.
-          - ``SHA256SUMS.txt`` covers every published file — the zip, the four binaries, the SBOM, and both attestation bundles (this build has no code-signing story; hashes are the honesty floor).
+          - ``SHA256SUMS.txt`` covers every published file — the zip, both binaries, the SBOM, and both attestation bundles (this build has no code-signing story; hashes are the honesty floor).
           - No auto-update: the app never downloads or replaces executables. It checks the release feed once a week; Settings → Updates can turn that off. Updating = replacing the folder by hand. Data lives in ``data\`` beside the exe; deleting the folder uninstalls cleanly.
           "@
           Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8NoBOM
@@ -552,11 +406,10 @@ jobs:
   # T-04 — ARM64 release row (gated): the full fmt → clippy → test gate runs
   # on the windows-11-arm runner UN-SKIPPABLY and never behind
   # continue-on-error; the arm64 zip is produced ONLY when (a) the gate is
-  # green and (b) every pinned arm64 sidecar verifies against its committed
-  # pin (plus upstream corroboration). A red gate ships no arm64 asset and the
-  # release still ships (amd64 unaffected); a fork pin that answers 404
-  # withholds the asset row with an explicit step summary line instead of a
-  # partial bundle, while any other probe failure fails the job loudly.
+  # green and (b) the pinned arm64 sidecar verifies against its committed
+  # pin. A red gate or a missing/failing arm64 sidecar asset ships no arm64
+  # asset and fails this job loudly; the release still ships (amd64
+  # unaffected).
   # H1: like windows-amd64, this job executes untrusted code, so it holds only
   # `contents: read`; attestation moved to publish-arm64.
   windows-arm64:
@@ -565,9 +418,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      awg: ${{ steps.probe-awg-verify.outputs.awg || steps.probe-awg.outputs.awg }}
-      awg_reason: ${{ steps.probe-awg.outputs.awg_reason }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -646,195 +496,52 @@ jobs:
           & cargo @cargs
           if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed for the arm64 target (exit $LASTEXITCODE)" }
 
-      - name: Fetch pinned sing-box arm64 (print URL, download, verify)
+      - name: Fetch pinned mihomo arm64 (print URL, download, verify)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:SINGBOX_VERSION
-          $url = $env:SINGBOX_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-$version-windows-arm64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-$version-windows-arm64"
+          $version = $env:MIHOMO_VERSION
+          $url = $env:MIHOMO_ARM64_URL
+          $zip = "$env:RUNNER_TEMP\mihomo-windows-arm64-v$version.zip"
+          $dir = "$env:RUNNER_TEMP\mihomo-windows-arm64-v$version"
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: sing-box $version windows-arm64 | URL: $url"
+          Write-Output "Pin: mihomo $version windows-arm64 | URL: $url"
           Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
 
-      - name: Verify sing-box arm64 zip against the committed pin
+      - name: Verify mihomo arm64 zip against the committed pin
         uses: ./.github/actions/verify-sidecar
         with:
-          file: ${{ runner.temp }}\sing-box-${{ env.SINGBOX_VERSION }}-windows-arm64.zip
-          name: sing-box-1.14.2-windows-arm64.zip
+          file: ${{ runner.temp }}\mihomo-windows-arm64-v${{ env.MIHOMO_VERSION }}.zip
+          name: mihomo-windows-arm64-v1.19.34.zip
 
-      - name: Fetch pinned sing-box arm64 (extract and probe the pinned version)
+      - name: Fetch pinned mihomo arm64 (extract and probe the pinned version)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:SINGBOX_VERSION
-          $url = $env:SINGBOX_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-$version-windows-arm64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-$version-windows-arm64"
-          # Downloaded and digest-pinned above; upstream publishes no checksum
-          # asset, so the committed pin IS the authenticity check here.
+          $version = $env:MIHOMO_VERSION
+          $url = $env:MIHOMO_ARM64_URL
+          $zip = "$env:RUNNER_TEMP\mihomo-windows-arm64-v$version.zip"
+          $dir = "$env:RUNNER_TEMP\mihomo-windows-arm64-v$version"
+          # Downloaded and digest-pinned above; the release publishes no
+          # checksum asset, so the committed pin IS the authenticity check here.
           Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("sing-box arm64 pin unverifiable: pinned URL $url returned a zip without sing-box.exe (no mirror substitution allowed; failing loudly)")
+          $exe = @(Get-ChildItem -Path $dir -Recurse -Filter "mihomo*.exe")
+          if ($exe.Count -ne 1) {
+            throw ("mihomo arm64 pin unverifiable: pinned URL $url returned a zip holding $($exe.Count) mihomo*.exe files, expected exactly one (no mirror substitution allowed; failing loudly)")
           }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "sing-box version output: $probe"
+          $probe = (& $exe[0].FullName -v) -join " "
+          Write-Output "mihomo version output: $probe"
           if ($probe -notmatch [regex]::Escape($version)) {
-            throw ("sing-box arm64 pin unverifiable: downloaded binary reported `"$probe`", expected version $version (URL was $url; no mirror substitution allowed)")
+            throw ("mihomo arm64 pin unverifiable: downloaded binary reported `"$probe`", expected version $version (URL was $url; no mirror substitution allowed)")
           }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\sing-box.exe" -Force
+          Copy-Item -Path $exe[0].FullName -Destination "$env:RUNNER_TEMP\bins\mihomo.exe" -Force
 
-      - name: Download pinned sing-box-awg arm64 (HTTP 404 = loud withhold of the asset row; any other failure fails the job)
-        id: probe-awg
+      - name: Assemble the arm64 bundle (exact layout) and guard the layout
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:AWG_FORK_VERSION
-          $url = $env:AWG_FORK_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-arm64.zip"
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: sing-box-awg (Leadaxe/sing-box-lx fork) $version windows-arm64 | URL: $url"
-          try {
-            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-            "downloaded=true" >> $env:GITHUB_OUTPUT
-          } catch {
-            # M4: a genuine HTTP 404 means the fork stopped shipping the arm64
-            # asset — the loud withhold below records it. ANY other failure
-            # (timeout, 429, TLS reset, ...) is infrastructure noise, not
-            # evidence of absence, and must fail the job instead of silently
-            # degrading the release.
-            $status = $_.Exception.Response.StatusCode.value__
-            if ($status -ne 404) { throw }
-            $detail = (((("{0}" -f $_.Exception.Message)) -replace "\r?\n", " ")).Trim()
-            "downloaded=false" >> $env:GITHUB_OUTPUT
-            "awg=absent" >> $env:GITHUB_OUTPUT
-            "awg_reason=pinned sing-box-awg $version has no verifiable upstream windows-arm64 asset (probed URL: $url; upstream answered HTTP 404: $detail) — the pin discipline refuses stock-sing-box substitution and fork faking, so the arm64 zip is not produced" >> $env:GITHUB_OUTPUT
-            Write-Output "sing-box-awg arm64 asset absent upstream (HTTP 404) — loud withhold of the asset row"
-          }
-
-      - name: Verify sing-box-awg arm64 zip against the committed pin
-        if: steps.probe-awg.outputs.downloaded == 'true'
-        uses: ./.github/actions/verify-sidecar
-        with:
-          file: ${{ runner.temp }}\sing-box-awg-${{ env.AWG_FORK_VERSION }}-windows-arm64.zip
-          name: sing-box-1.14.3-lx.21-windows-arm64.zip
-
-      - name: Probe pinned sing-box-awg arm64 (upstream SHA256SUMS corroboration, extract, version probe)
-        id: probe-awg-verify
-        if: steps.probe-awg.outputs.downloaded == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:AWG_FORK_VERSION
-          $url = $env:AWG_FORK_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-arm64.zip"
-          $dir = "$env:RUNNER_TEMP\sing-box-awg-$version-windows-arm64"
-          # Downloaded and digest-pinned above; the upstream SHA256SUMS check
-          # below is corroboration only (same origin as the asset itself).
-          # Verify against the SAME release's SHA256SUMS manifest (arm64 line).
-          $sums = [Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Uri $env:AWG_FORK_SUMS_URL -UseBasicParsing).Content)
-          $line = ($sums -split "`r?`n") | Where-Object { $_.EndsWith("  sing-box-$version-windows-arm64.zip") } | Select-Object -First 1
-          if (-not $line) {
-            throw ("sing-box-awg arm64 pin unverifiable: upstream SHA256SUMS ($env:AWG_FORK_SUMS_URL) has no line for sing-box-$version-windows-arm64.zip (asset EXISTS upstream but failed verification — failing loudly instead of degrading the release)")
-          }
-          $expected = ($line -split " " | Where-Object { $_ } | Select-Object -First 1).ToLowerInvariant()
-          $actual = ((Get-FileHash -Path $zip -Algorithm SHA256).Hash).ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw ("sing-box-awg arm64 pin unverifiable: downloaded zip sha256 $actual does not match the upstream SHA256SUMS line $expected (asset EXISTS upstream but failed verification — failing loudly instead of degrading the release)")
-          }
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("sing-box-awg arm64 pin unverifiable: pinned URL $url returned a zip without sing-box.exe (asset EXISTS upstream but failed verification — failing loudly instead of degrading the release)")
-          }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "sing-box-awg version output: $probe"
-          # Identity has already been proven by the checksums above; the version
-          # probe is print evidence (fork version spellings may vary per build).
-          if ([string]::IsNullOrWhiteSpace($probe)) {
-            throw ("sing-box-awg arm64 pin unverifiable: pinned binary produced no version output (asset EXISTS upstream but failed verification — failing loudly instead of degrading the release)")
-          }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\sing-box-awg.exe" -Force
-          "awg=present" >> $env:GITHUB_OUTPUT
-
-      - name: Fetch pinned xray arm64 (print URL, download, verify against upstream .dgst checksum)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:XRAY_VERSION
-          $url = $env:XRAY_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\Xray-windows-arm64-v8a-$version.zip"
-          $dir = "$env:RUNNER_TEMP\xray-$version-windows-arm64"
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bins" | Out-Null
-          Write-Output "Pin: xray $version windows-arm64-v8a | URL: $url"
-          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-
-      - name: Verify xray arm64 zip against the committed pin
-        uses: ./.github/actions/verify-sidecar
-        with:
-          file: ${{ runner.temp }}\Xray-windows-arm64-v8a-${{ env.XRAY_VERSION }}.zip
-          name: Xray-windows-arm64-v8a.zip
-
-      - name: Fetch pinned xray arm64 (verify against upstream .dgst checksum, extract and probe)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $version = $env:XRAY_VERSION
-          $url = $env:XRAY_ARM64_URL
-          $zip = "$env:RUNNER_TEMP\Xray-windows-arm64-v8a-$version.zip"
-          $dir = "$env:RUNNER_TEMP\xray-$version-windows-arm64"
-          # Downloaded and digest-pinned above; the upstream .dgst check below
-          # is corroboration only (same origin as the asset itself).
-          # Verify against the SAME release's .dgst sidecar (SHA2-256= line).
-          $dgst = [Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Uri $env:XRAY_ARM64_DGST_URL -UseBasicParsing).Content)
-          $line = ($dgst -split "`r?`n") | Where-Object { $_ -match "^SHA2-256=" } | Select-Object -First 1
-          if (-not $line) {
-            throw ("xray arm64 pin unverifiable: upstream .dgst ($env:XRAY_ARM64_DGST_URL) has no SHA2-256= line (failing loudly; no mirror substitution allowed)")
-          }
-          if ($line -notmatch "^SHA2-256=\s*([0-9a-fA-F]+)") {
-            throw ("xray arm64 pin unverifiable: upstream .dgst SHA2-256= line is not parseable hex: `"$line`" (failing loudly; no mirror substitution allowed)")
-          }
-          $expected = $Matches[1].ToLowerInvariant()
-          $actual = ((Get-FileHash -Path $zip -Algorithm SHA256).Hash).ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw ("xray arm64 pin unverifiable: downloaded zip sha256 $actual does not match the upstream .dgst SHA2-256= line $expected (failing loudly; no mirror substitution allowed)")
-          }
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Get-ChildItem -Path $dir -Recurse -Filter "xray.exe" | Select-Object -First 1
-          if (-not $exe) {
-            throw ("xray arm64 pin unverifiable: pinned URL $url returned a zip without xray.exe (failing loudly)")
-          }
-          $probe = (& $exe.FullName version) -join " "
-          Write-Output "xray version output: $probe"
-          if ([string]::IsNullOrWhiteSpace($probe)) {
-            throw ("xray arm64 pin unverifiable: pinned binary produced no version output (failing loudly)")
-          }
-          Copy-Item -Path $exe.FullName -Destination "$env:RUNNER_TEMP\bins\xray.exe" -Force
-
-      - name: Assemble the arm64 bundle (exact layout) and guard it; withhold loudly when sing-box-awg arm64 is absent upstream
-        shell: pwsh
-        env:
-          # The 404-withhold path sets awg on probe-awg; the shipped path sets
-          # it on probe-awg-verify (after the committed-pin verification).
-          AWG_PRESENT: ${{ steps.probe-awg-verify.outputs.awg || steps.probe-awg.outputs.awg }}
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "manyproxy-v$env:VER-windows-arm64"
           $zip = "manyproxy-v$env:VER-windows-arm64.zip"
-          if ($env:AWG_PRESENT -ne "present") {
-            $reason = "arm64 asset withheld: pinned sing-box-awg $env:AWG_FORK_VERSION has no verifiable upstream windows-arm64 asset (probed this run). The fmt → clippy → test gate ran un-skipped on windows-11-arm, but T-04 forbids a four-file partial bundle, stock-sing-box substitution, and faking the fork — so no arm64 zip ships and the finding is recorded for the owner."
-            Write-Output $reason
-            "---" >> $env:GITHUB_STEP_SUMMARY
-            "### windows-arm64 release row — asset withheld" >> $env:GITHUB_STEP_SUMMARY
-            "" >> $env:GITHUB_STEP_SUMMARY
-            "- The full gate (fmt → clippy → test) ran un-skipped on the windows-11-arm runner." >> $env:GITHUB_STEP_SUMMARY
-            "- **No arm64 zip is produced** because the pinned sing-box-awg fork ($env:AWG_FORK_VERSION, Leadaxe/sing-box-lx) has no verifiable windows-arm64 upstream asset — loud refusal, never a silent partial bundle, never a substituted engine." >> $env:GITHUB_STEP_SUMMARY
-            "" >> $env:GITHUB_STEP_SUMMARY
-            "Finding for the owner: re-check <https://github.com/Leadaxe/sing-box-lx/releases> for an upstream windows-arm64 asset at or past the pinned fork version, then bump the arm64 pins." >> $env:GITHUB_STEP_SUMMARY
-            return
-          }
           if ($env:TAG -notmatch "^v") {
             throw ("bundle naming guard: tag `"$env:TAG`" must match v* (naming convention requires it for release assets)")
           }
@@ -843,20 +550,18 @@ jobs:
           Copy-Item -Path "README.md" -Destination "$stage\README.md" -Force
           Copy-Item -Path "THIRD-PARTY-NOTICES.md" -Destination "$stage\THIRD-PARTY-NOTICES.md" -Force
           Copy-Item -Path "licenses" -Destination "$stage\licenses" -Recurse -Force
-          foreach ($bin in "sing-box.exe", "sing-box-awg.exe", "xray.exe") {
-            Copy-Item -Path "$env:RUNNER_TEMP\bins\$bin" -Destination "$stage\$bin" -Force
-          }
+          Copy-Item -Path "$env:RUNNER_TEMP\bins\mihomo.exe" -Destination "$stage\mihomo.exe" -Force
           $expectedFiles = @(
-            "README.md", "THIRD-PARTY-NOTICES.md", "manyproxy.exe", "sing-box.exe", "sing-box-awg.exe", "xray.exe"
+            "README.md", "THIRD-PARTY-NOTICES.md", "manyproxy.exe", "mihomo.exe"
           ) | Sort-Object
           $actualFiles = (Get-ChildItem -Path $stage -File | Sort-Object -Property Name).Name
           if ((@($actualFiles) -join "`n") -ne (@($expectedFiles) -join "`n")) {
-            throw ("bundle layout guard: staging must contain EXACTLY the six listed files at the top level; found: " + (@($actualFiles) -join ", "))
+            throw ("bundle layout guard: staging must contain EXACTLY the four listed files at the top level; found: " + (@($actualFiles) -join ", "))
           }
-          $expectedLicenses = @("GPL-3.0.txt", "MPL-2.0.txt") | Sort-Object
+          $expectedLicenses = @("GPL-3.0.txt") | Sort-Object
           $actualLicenses = (Get-ChildItem -Path "$stage\licenses" -File | Sort-Object -Property Name).Name
           if ((@($actualLicenses) -join "`n") -ne (@($expectedLicenses) -join "`n")) {
-            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt and MPL-2.0.txt; found: " + (@($actualLicenses) -join ", "))
+            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt; found: " + (@($actualLicenses) -join ", "))
           }
           Write-Output ("Staged the exact bundle layout: " + (@($actualFiles) -join ", ") + " | licenses: " + (@($actualLicenses) -join ", "))
           Compress-Archive -Path $stage -DestinationPath $zip
@@ -866,7 +571,7 @@ jobs:
           # and both attestation bundles. NOT merged into the amd64
           # SHA256SUMS.txt — one sums file per arch keeps each arch's sums
           # unambiguous, and the generic exe names would collide across arches.
-          $hashItems = @($zip, "$stage\manyproxy.exe", "$stage\sing-box.exe", "$stage\sing-box-awg.exe", "$stage\xray.exe")
+          $hashItems = @($zip, "$stage\manyproxy.exe", "$stage\mihomo.exe")
           $hashes = $hashItems | ForEach-Object {
             "{0}  {1}" -f ((Get-FileHash -Path $_ -Algorithm SHA256).Hash).ToLowerInvariant(), (Split-Path $_ -Leaf)
           }
@@ -874,11 +579,7 @@ jobs:
           Write-Output "SHA256SUMS-windows-arm64.txt:"
           Write-Output (Get-Content -Path "SHA256SUMS-windows-arm64.txt")
 
-      # Withheld rows publish nothing: every SBOM/sums step below is gated on
-      # the arm64 bundle actually being produced (the probe-awg/-verify pair
-      # is the same shipped/withheld signal the publish/release-body jobs use).
       - name: Generate SPDX SBOM (arm64)
-        if: steps.probe-awg-verify.outputs.awg == 'present'
         uses: anchore/sbom-action@v0.24.0
         with:
           path: .
@@ -890,8 +591,6 @@ jobs:
 
       # M6: no `if: always()` — a failed job must not upload a stale first-pass
       # SHA256SUMS-windows-arm64.txt for the publish job to attest and release.
-      # On a withheld row nothing here matches, so the artifact is simply not
-      # created (if-no-files-found: ignore is the withheld-row behavior).
       - name: Upload the arm64 bundle as a build artifact (input to publish-arm64; rehearsal runs deliver here)
         uses: actions/upload-artifact@v7
         with:
@@ -900,14 +599,12 @@ jobs:
             manyproxy-v${{ env.VER }}-windows-arm64.zip
             SHA256SUMS-windows-arm64.txt
             manyproxy-v${{ env.VER }}-windows-arm64.spdx.json
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # H1: the arm64 twin of publish-amd64 — it never compiles or executes
   # third-party code; it only attests and re-sums files downloaded from the
   # build artifact. Its `contents: read` keeps even the artifact download out
   # of the write scope; only the attest/release actions need their scopes.
-  # The awg guard travels with the moved steps: a withheld row attests
-  # nothing, publishes nothing, and reports `awg=absent` to release-body.
   publish-arm64:
     needs: [windows-arm64]
     runs-on: ubuntu-latest
@@ -917,9 +614,6 @@ jobs:
       attestations: write
       id-token: write
       artifact-metadata: write
-    outputs:
-      awg: ${{ needs.windows-arm64.outputs.awg }}
-      awg_reason: ${{ needs.windows-arm64.outputs.awg_reason }}
     steps:
       - name: Resolve release tag names
         shell: bash
@@ -937,18 +631,13 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VER=${TAG#v}" >> "$GITHUB_ENV"
 
-      # The whole publish path is guarded by the same shipped/withheld signal
-      # as before: a withheld row downloads nothing, attests nothing, and the
-      # published artifact is never created.
-      - name: Download the arm64 bundle artifact (only when the arm64 row shipped it)
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
+      - name: Download the arm64 bundle artifact
         uses: actions/download-artifact@v8
         with:
           name: "manyproxy-${{ env.VER }}-windows-arm64"
           path: arm64-assets
 
       - name: Unpack the bundle zip for attestation subjects
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -956,22 +645,18 @@ jobs:
           if (-not $zip) { throw "arm64 bundle zip missing from the downloaded artifact" }
           Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
 
-      # Provenance over the arm64 zip and its four staged binaries; not over
+      # Provenance over the arm64 zip and its two staged binaries; not over
       # the sums file, which is regenerated below to cover this attestation.
       - name: Attest build provenance (arm64 zip + staged binaries)
         id: attest-provenance
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         uses: actions/attest@v4
         with:
           subject-path: |
             arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.zip
             manyproxy-v${{ env.VER }}-windows-arm64/manyproxy.exe
-            manyproxy-v${{ env.VER }}-windows-arm64/sing-box.exe
-            manyproxy-v${{ env.VER }}-windows-arm64/sing-box-awg.exe
-            manyproxy-v${{ env.VER }}-windows-arm64/xray.exe
+            manyproxy-v${{ env.VER }}-windows-arm64/mihomo.exe
 
       - name: Save the arm64 provenance bundle under its release asset name
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -983,14 +668,12 @@ jobs:
 
       - name: Attest the arm64 SPDX SBOM
         id: attest-sbom
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         uses: actions/attest@v4
         with:
           subject-path: arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.zip
           sbom-path: arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.spdx.json
 
       - name: Save the arm64 SBOM attestation bundle under its release asset name
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1003,14 +686,13 @@ jobs:
       # Final sums over every published arm64 file; the zip and binaries keep
       # the same hashes as the first pass.
       - name: Regenerate SHA256SUMS-windows-arm64.txt over every published file
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "manyproxy-v$env:VER-windows-arm64"
           $hashItems = @(
             "arm64-assets/manyproxy-v$env:VER-windows-arm64.zip",
-            "$stage/manyproxy.exe", "$stage/sing-box.exe", "$stage/sing-box-awg.exe", "$stage/xray.exe",
+            "$stage/manyproxy.exe", "$stage/mihomo.exe",
             "arm64-assets/manyproxy-v$env:VER-windows-arm64.spdx.json",
             "arm64-assets/manyproxy-v$env:VER-windows-arm64.intoto.jsonl",
             "arm64-assets/manyproxy-v$env:VER-windows-arm64.sbom.intoto.jsonl"
@@ -1023,7 +705,6 @@ jobs:
           Write-Output (Get-Content -Path "arm64-assets/SHA256SUMS-windows-arm64.txt")
 
       - name: Upload the attested arm64 bundle as build artifact (rehearsal runs deliver here)
-        if: needs.windows-arm64.result == 'success' && needs.windows-arm64.outputs.awg == 'present'
         uses: actions/upload-artifact@v7
         with:
           name: "manyproxy-${{ env.VER }}-windows-arm64-published"
@@ -1059,15 +740,15 @@ jobs:
           echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           echo "VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
-      - name: Download the attested arm64 bundle artifact (only when the arm64 row shipped it)
-        if: needs.publish-arm64.result == 'success' && needs.publish-arm64.outputs.awg == 'present'
+      - name: Download the attested arm64 bundle artifact (only when the arm64 row published it)
+        if: needs.publish-arm64.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: "manyproxy-${{ env.VER }}-windows-arm64-published"
           path: arm64-assets
 
       - name: Attach the arm64 zip, its sums, SBOM and attestation bundles to the release
-        if: needs.publish-arm64.result == 'success' && needs.publish-arm64.outputs.awg == 'present'
+        if: needs.publish-arm64.result == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1084,7 +765,7 @@ jobs:
 
       # A broken attestation fails the release loudly. amd64 must verify; the
       # arm64 zip is verified only when this run actually published it, so an
-      # arm64 red/withheld row still leaves the amd64 release intact.
+      # arm64 red row still leaves the amd64 release intact.
       - name: Verify the published attestations
         if: needs.publish-amd64.result == 'success'
         shell: bash
@@ -1092,13 +773,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           ARM_RESULT: ${{ needs.publish-arm64.result }}
-          ARM_PRESENT: ${{ needs.publish-arm64.outputs.awg }}
         run: |
           set -euo pipefail
           mkdir -p verify
           gh release download "$TAG" --repo "${{ github.repository }}" --dir verify --pattern "manyproxy-v*-windows-amd64.zip"
           gh attestation verify verify/manyproxy-v*-windows-amd64.zip --repo "${{ github.repository }}"
-          if [ "$ARM_RESULT" = "success" ] && [ "$ARM_PRESENT" = "present" ]; then
+          if [ "$ARM_RESULT" = "success" ]; then
             gh release download "$TAG" --repo "${{ github.repository }}" --dir verify --pattern "manyproxy-v*-windows-arm64.zip"
             gh attestation verify verify/manyproxy-v*-windows-arm64.zip --repo "${{ github.repository }}"
           else
@@ -1112,11 +792,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           ARM_RESULT: ${{ needs.publish-arm64.result }}
-          AWG_PRESENT: ${{ needs.publish-arm64.outputs.awg }}
-          AWG_REASON: ${{ needs.publish-arm64.outputs.awg_reason }}
-          SBV: ${{ env.SINGBOX_VERSION }}
-          AWGV: ${{ env.AWG_FORK_VERSION }}
-          XRV: ${{ env.XRAY_VERSION }}
+          MIHOMO_VERSION: ${{ env.MIHOMO_VERSION }}
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq .body > body-pre.md
@@ -1129,11 +805,9 @@ jobs:
           grep -v '^- windows-arm64 row:' body-pre.md > body-pre.tmp || true
           mv body-pre.tmp body-pre.md
           if [ "$ARM_RESULT" != "success" ]; then
-            LINE="- windows-arm64 row: **gate red** (the full fmt → clippy → test gate on the windows-11-arm runner did not pass un-skipped) — no arm64 asset is published for $TAG and the windows-amd64 release is unaffected. Pinned arm64 references for this row: sing-box $SBV (SagerNet), sing-box-awg $AWGV (Leadaxe/sing-box-lx fork), xray $XRV (XTLS/Xray-core)."
-          elif [ "$AWG_PRESENT" = "present" ]; then
-            LINE="- windows-arm64 row: **gate green** (fmt → clippy → test, un-skipped, on the windows-11-arm runner) and the asset is published with pinned sidecars — sing-box $SBV (SagerNet official windows-arm64 zip), sing-box-awg $AWGV (Leadaxe/sing-box-lx windows-arm64 zip, verified against the committed pin and the same release's SHA256SUMS), xray $XRV (Xray-windows-arm64-v8a.zip, verified against the committed pin and the same release's .dgst). Hashes: SHA256SUMS-windows-arm64.txt."
+            LINE="- windows-arm64 row: **gate red** (the full fmt → clippy → test gate on the windows-11-arm runner did not pass un-skipped, or the pinned mihomo arm64 asset failed verification) — no arm64 asset is published for $TAG and the windows-amd64 release is unaffected. Pinned arm64 sidecar for this row: mihomo $MIHOMO_VERSION (MetaCubeX windows-arm64 zip)."
           else
-            LINE="- windows-arm64 row: **gate green, asset withheld** — $AWG_REASON"
+            LINE="- windows-arm64 row: **gate green** (fmt → clippy → test, un-skipped, on the windows-11-arm runner) and the asset is published with the pinned sidecar — mihomo $MIHOMO_VERSION (MetaCubeX windows-arm64 zip, verified against the committed pin). Hashes: SHA256SUMS-windows-arm64.txt."
           fi
           printf '%s\n' "" "$LINE" >> body-pre.md
           gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file body-pre.md
