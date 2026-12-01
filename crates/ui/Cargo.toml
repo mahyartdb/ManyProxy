@@ -5,5 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+manyproxy-core = { path = "../core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", features = ["tooling"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", default-features = false }
+
+[dev-dependencies]
+manyproxy-core = { path = "../core", features = ["test-support"] }

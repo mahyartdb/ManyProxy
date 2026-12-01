@@ -1732,6 +1732,7 @@ dependencies = [
 name = "manyproxy-ui"
 version = "0.2.1"
 dependencies = [
+ "manyproxy-core",
  "rune",
  "rune-kit",
 ]

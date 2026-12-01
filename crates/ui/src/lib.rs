@@ -1,69 +1,266 @@
-//! ManyProxy's Rune interface skeleton: the library list, its selection, and
-//! the start/stop control over seeded rows.
+//! ManyProxy's Rune interface: the library list, its selection, and Start and
+//! Stop against the real engine.
 //!
-//! The rows are seeded; this crate does not read `manyproxy-core`'s store yet.
+//! One dedicated thread owns the engine and touches the database, because
+//! `EngineController` is not `Send` and the frame loop must not block.
 
 mod palette;
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
-use rune::{col, el, row, text, AppSpec, Cx, El};
-use rune_kit::{Button, Cell, Kit, Sidebar, SidebarSection, Table, TableColumn, TableState};
+#[cfg(not(test))]
+use manyproxy_core::production_startup_reap;
+use manyproxy_core::{
+    lan_confirm_text, requires_lan_confirm, EngineController, ProxyConfig, Secret, Store,
+    LAN_CONFIRM_TITLE,
+};
+use rune::{col, el, row, text, AppSpec, Cx, El, Tx};
+use rune_kit::{
+    root, Button, ButtonVariant, Cell, Dialog, Kit, Sidebar, SidebarSection, Table, TableColumn,
+    TableState,
+};
 
-/// One configuration in the library.
-pub struct Row {
-    pub id: String,
-    pub name: String,
-    pub running: bool,
+/// A message for the status line, and how it should read.
+enum Notice {
+    Info(String),
+    Error(String),
 }
 
+/// What the worker runs, one job at a time.
+enum Job {
+    Load,
+    Start {
+        config: ProxyConfig,
+        generation: u64,
+    },
+    Stop {
+        id: String,
+        generation: u64,
+    },
+}
+
+/// A worker's reply; applied on the UI thread by [`apply`].
+enum Msg {
+    Rows {
+        rows: Vec<ProxyConfig>,
+        running: HashSet<String>,
+        error: Option<String>,
+    },
+    Started {
+        id: String,
+        generation: u64,
+        result: Result<(), String>,
+        running: bool,
+    },
+    Stopped {
+        id: String,
+        generation: u64,
+        running: bool,
+        error: Option<String>,
+    },
+}
+
+/// The engine and the library, reachable only from the worker thread.
+struct Worker {
+    engine: EngineController,
+    /// Opened on the first read, so a headless run never creates the database.
+    library: Option<Result<Store, String>>,
+    #[cfg(not(test))]
+    reaped: bool,
+}
+
+impl Worker {
+    fn new(engine: EngineController) -> Worker {
+        Worker {
+            engine,
+            library: None,
+            #[cfg(not(test))]
+            reaped: false,
+        }
+    }
+
+    fn exec(&mut self, job: Job) -> Msg {
+        match job {
+            Job::Load => self.rows(),
+            Job::Start { config, generation } => {
+                let result = self
+                    .engine
+                    .start_one_confirmed(&config)
+                    .map_err(|error| error.to_string());
+                Msg::Started {
+                    running: self.engine.is_running(&config.id),
+                    id: config.id,
+                    generation,
+                    result,
+                }
+            }
+            Job::Stop { id, generation } => {
+                let (_, error) = self.engine.stop_one_result(&id);
+                Msg::Stopped {
+                    running: self.engine.is_running(&id),
+                    id,
+                    generation,
+                    error: error.map(|error| error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn rows(&mut self) -> Msg {
+        let listed = self
+            .library
+            .get_or_insert_with(|| {
+                Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|store| store.list().map_err(|error| error.to_string()));
+        match listed {
+            Ok(rows) => {
+                // The sweep shells out to netstat; the test suite proves nothing
+                // by reaping the runner's process table.
+                #[cfg(not(test))]
+                if !self.reaped {
+                    self.reaped = true;
+                    let ports: Vec<u16> = rows.iter().map(|row| row.port).collect();
+                    production_startup_reap(&ports);
+                }
+                let running = rows
+                    .iter()
+                    .filter(|row| self.engine.is_running(&row.id))
+                    .map(|row| row.id.clone())
+                    .collect();
+                Msg::Rows {
+                    rows,
+                    running,
+                    error: None,
+                }
+            }
+            Err(error) => Msg::Rows {
+                rows: Vec::new(),
+                running: HashSet::new(),
+                error: Some(error),
+            },
+        }
+    }
+}
+
+/// The window's state: the library as last read, and what the engine said last.
 pub struct App {
-    pub rows: Vec<Row>,
-    pub selected: Option<String>,
-    pub table: TableState,
+    rows: Vec<ProxyConfig>,
+    running: HashSet<String>,
+    selected: Option<String>,
+    table: TableState,
+    notice: Option<Notice>,
+    confirm: Option<ProxyConfig>,
+    /// Latest request generation per row id. A reply carries the generation it
+    /// was sent with, and an older one loses: Start then Stop must end Stopped.
+    fence: HashMap<String, u64>,
+    jobs: Sender<Job>,
 }
 
 impl App {
-    fn seeded() -> App {
-        let rows = [
-            ("ams", "Amsterdam edge", true),
-            ("fra", "Frankfurt relay", false),
-            ("lon", "London gateway", true),
-            ("nyc", "New York primary", false),
-            ("sin", "Singapore relay", true),
-            ("tyo", "Tokyo edge", false),
-        ]
-        .into_iter()
-        .map(|(id, name, running)| Row {
-            id: id.into(),
-            name: name.into(),
-            running,
-        })
-        .collect();
+    fn new(jobs: Sender<Job>) -> App {
         App {
-            rows,
+            rows: Vec::new(),
+            running: HashSet::new(),
             selected: None,
             table: TableState::new(),
+            notice: None,
+            confirm: None,
+            fence: HashMap::new(),
+            jobs,
         }
     }
 
-    fn row(&self, id: &str) -> Option<&Row> {
+    fn load(&mut self) {
+        self.send(Job::Load);
+    }
+
+    fn send(&mut self, job: Job) {
+        if self.jobs.send(job).is_err() {
+            self.notice = Some(Notice::Error(
+                "The engine stopped accepting work; restart ManyProxy.".to_owned(),
+            ));
+        }
+    }
+
+    fn row(&self, id: &str) -> Option<&ProxyConfig> {
         self.rows.iter().find(|row| row.id == id)
     }
 
-    fn toggle(&mut self, id: &str) {
-        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-            row.running = !row.running;
+    /// Start or stop the selected row; a non-loopback bind asks first.
+    fn primary(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(config) = self.row(&id).cloned() else {
+            return;
+        };
+        if self.running.contains(&id) {
+            self.stop(&id);
+        } else if requires_lan_confirm(&config.bind_ip) {
+            self.confirm = Some(config);
+        } else {
+            self.start(config);
         }
+    }
+
+    fn start(&mut self, config: ProxyConfig) {
+        let generation = self.next_generation(&config.id);
+        // `start_one` is `#[cfg(any(test, feature = "test-support"))]` in core;
+        // the interface always takes the confirmed entry point.
+        self.send(Job::Start { config, generation });
+    }
+
+    fn stop(&mut self, id: &str) {
+        let generation = self.next_generation(id);
+        self.send(Job::Stop {
+            id: id.to_owned(),
+            generation,
+        });
+    }
+
+    fn next_generation(&mut self, id: &str) -> u64 {
+        let generation = self.fence.entry(id.to_owned()).or_default();
+        *generation += 1;
+        *generation
     }
 }
 
-pub fn run() {
-    rune::run(AppSpec {
-        scenes: SCENES,
-        ..AppSpec::new("ManyProxy", (1100.0, 720.0), App::seeded, view)
+/// Runs the engine off the UI thread and posts each reply back with `deliver`.
+fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
+    let (jobs, queue) = mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        let mut worker = Worker::new(EngineController::production());
+        while let Ok(job) = queue.recv() {
+            deliver(worker.exec(job));
+        }
     });
+    jobs
+}
+
+pub fn run() {
+    let spec = AppSpec {
+        scenes: SCENES,
+        ..AppSpec::new("ManyProxy", (1100.0, 720.0), || unreachable!(), view)
+    };
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    let jobs = {
+        let handle = handle.clone();
+        spawn_worker(move |msg| {
+            handle.update_if(move |app, tx| apply(app, tx, msg));
+        })
+    };
+    // Headless scenes skip `on_ready`; the load must start from it, not `init`,
+    // so a scene keeps the rows it seeded.
+    app.init(move || App::new(jobs))
+        .on_ready(move |_| handle.update(|app, _| app.load()))
+        .run();
 }
 
 type Scene = (&'static str, fn(&mut App));
@@ -74,41 +271,120 @@ pub const SCENES: &[Scene] = &[
     ("one", scene_one),
     ("many", scene_many),
     ("long-text", scene_long_text),
+    ("lan-confirm", scene_lan_confirm),
 ];
 
-fn scene_running(_: &mut App) {}
+fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
+    ProxyConfig {
+        id,
+        name,
+        protocol: "shadowsocks".to_owned(),
+        params: Secret::default(),
+        group: "default".to_owned(),
+        enabled: true,
+        bind_ip: bind.to_owned(),
+        port,
+        subscription_id: None,
+        identity_key: None,
+        preset_id: None,
+    }
+}
+
+const DEMO_NAMES: [&str; 6] = [
+    "Amsterdam edge",
+    "Frankfurt relay",
+    "London gateway",
+    "New York primary",
+    "Singapore relay",
+    "Tokyo edge",
+];
+
+fn scene_running(app: &mut App) {
+    app.rows = DEMO_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            demo(
+                (i + 1).to_string(),
+                (*name).to_owned(),
+                "127.0.0.1",
+                10801 + i as u16,
+            )
+        })
+        .collect();
+    app.running = app
+        .rows
+        .iter()
+        .step_by(2)
+        .map(|row| row.id.clone())
+        .collect();
+}
 
 fn scene_empty(app: &mut App) {
     app.rows.clear();
+    app.running.clear();
     app.selected = None;
     app.table.clear_selection();
 }
 
 fn scene_one(app: &mut App) {
-    app.rows.truncate(1);
+    app.rows = vec![demo(
+        "1".to_owned(),
+        "Amsterdam edge".to_owned(),
+        "127.0.0.1",
+        10801,
+    )];
+    app.running.clear();
     app.selected = None;
     app.table.clear_selection();
 }
 
 fn scene_many(app: &mut App) {
     app.rows = (1..=200)
-        .map(|i| Row {
-            id: format!("cfg-{i:03}"),
-            name: format!("Configuration {i:03}"),
-            running: i % 2 == 0,
+        .map(|i| {
+            demo(
+                format!("cfg-{i:03}"),
+                format!("Configuration {i:03}"),
+                "127.0.0.1",
+                10801 + (i % 199) as u16,
+            )
         })
+        .collect();
+    app.running = (1..=200)
+        .filter(|i| i % 2 == 0)
+        .map(|i| format!("cfg-{i:03}"))
         .collect();
     app.selected = None;
     app.table = TableState::new();
 }
 
 fn scene_long_text(app: &mut App) {
+    scene_running(app);
     let mut name =
         "Frankfurt relay, primary uplink, with failover to Amsterdam and back again ".repeat(4);
     name.truncate(200);
     if let Some(row) = app.rows.first_mut() {
         row.name = name;
     }
+}
+
+fn scene_lan_confirm(app: &mut App) {
+    app.rows = vec![
+        demo(
+            "1".to_owned(),
+            "Amsterdam edge".to_owned(),
+            "0.0.0.0",
+            10801,
+        ),
+        demo(
+            "2".to_owned(),
+            "Frankfurt relay".to_owned(),
+            "127.0.0.1",
+            10802,
+        ),
+    ];
+    app.running.clear();
+    app.confirm = app.rows.first().cloned();
 }
 
 fn kit(dark: bool) -> &'static Kit {
@@ -123,18 +399,15 @@ fn kit(dark: bool) -> &'static Kit {
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let kit = kit(cx.system_dark());
-    let overlays: Vec<El> = Vec::new();
+    let mut overlays: Vec<El> = Vec::new();
 
     let selected = app.selected.as_deref().and_then(|id| app.row(id));
-    let status = match selected {
-        Some(row) => format!(
-            "{} · {}",
-            row.name,
-            if row.running { "Running" } else { "Stopped" }
-        ),
-        None => "No configuration selected".to_owned(),
+    let (status, status_color) = match &app.notice {
+        Some(Notice::Info(text)) => (text.clone(), kit.c.text_muted),
+        Some(Notice::Error(text)) => (text.clone(), kit.c.danger.fg),
+        None => (selection_text(app), kit.c.text_muted),
     };
-    let action = if selected.is_some_and(|row| row.running) {
+    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
         "Stop"
     } else {
         "Start"
@@ -175,22 +448,51 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                     .role("status")
                     .label(status)
                     .font(kit.ty.ui)
-                    .color(kit.c.text_muted)
+                    .color(status_color)
                     .truncate()
                     .shrink()
                     .min_w(0.0),
             )
             .child(
                 Button::new(action)
-                    .on_press(|app: &mut App| {
-                        if let Some(id) = app.selected.clone() {
-                            app.toggle(&id);
-                        }
-                    })
+                    .on_press(|app: &mut App| app.primary())
                     .build(kit)
                     .key("start-stop"),
             ),
     );
+
+    if let Some(config) = &app.confirm {
+        let description = lan_confirm_text(&config.name, &config.bind_ip);
+        Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
+            .open(true)
+            .description(description)
+            .fit()
+            .on_close(|app: &mut App| app.confirm = None)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .on_press(|app: &mut App| app.confirm = None)
+                            .build(kit)
+                            .key("lan-confirm-cancel"),
+                    )
+                    .child(
+                        Button::new("Start")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|app: &mut App| {
+                                if let Some(config) = app.confirm.take() {
+                                    app.start(config);
+                                }
+                            })
+                            .build(kit)
+                            .key("lan-confirm-start"),
+                    ),
+            )
+            .build(kit, &mut overlays);
+    }
 
     let sidebar = Sidebar::new()
         .section(SidebarSection::new("Library").count(app.rows.len()))
@@ -215,7 +517,96 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .a11y_hidden(),
         )
         .child(main);
-    rune_kit::root(body, overlays)
+    root(body, overlays)
+}
+
+fn selection_text(app: &App) -> String {
+    match app.selected.as_deref().and_then(|id| app.row(id)) {
+        Some(row) => format!(
+            "{} · {}",
+            row.name,
+            if app.running.contains(&row.id) {
+                "Running"
+            } else {
+                "Stopped"
+            }
+        ),
+        None => "No configuration selected".to_owned(),
+    }
+}
+
+/// The one place a worker reply changes `App`; the window and the tests share it.
+fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
+    match msg {
+        Msg::Rows {
+            rows,
+            running,
+            error,
+        } => {
+            app.rows = rows;
+            app.running = running;
+            if let Some(error) = error {
+                app.notice = Some(Notice::Error(format!(
+                    "Could not read the library: {error}"
+                )));
+            }
+            if app
+                .selected
+                .as_deref()
+                .is_some_and(|id| app.row(id).is_none())
+            {
+                app.selected = None;
+                app.table.clear_selection();
+            }
+            true
+        }
+        Msg::Started {
+            id,
+            generation,
+            result,
+            running,
+        } => {
+            if app.fence.get(&id) != Some(&generation) {
+                return false;
+            }
+            let name = app
+                .row(&id)
+                .map_or_else(|| id.clone(), |row| row.name.clone());
+            app.notice = Some(match result {
+                Ok(()) => Notice::Info(format!("{name} started")),
+                Err(error) => Notice::Error(format!("{name}: {error}")),
+            });
+            set_running(app, &id, running);
+            true
+        }
+        Msg::Stopped {
+            id,
+            generation,
+            running,
+            error,
+        } => {
+            if app.fence.get(&id) != Some(&generation) {
+                return false;
+            }
+            let name = app
+                .row(&id)
+                .map_or_else(|| id.clone(), |row| row.name.clone());
+            app.notice = Some(match error {
+                Some(error) => Notice::Error(format!("{name}: {error}")),
+                None => Notice::Info(format!("{name} stopped")),
+            });
+            set_running(app, &id, running);
+            true
+        }
+    }
+}
+
+fn set_running(app: &mut App, id: &str, running: bool) {
+    if running {
+        app.running.insert(id.to_owned());
+    } else {
+        app.running.remove(id);
+    }
 }
 
 /// Table callbacks receive the element key, which is `row-{id}`; state tracks the domain id.
@@ -239,7 +630,8 @@ fn table(app: &App, kit: &'static Kit) -> El {
     .cell(|app: &App, i, column| {
         let row = &app.rows[i];
         if column == "status" {
-            Cell::text(if row.running { "Running" } else { "Stopped" }).color(if row.running {
+            let running = app.running.contains(&row.id);
+            Cell::text(if running { "Running" } else { "Stopped" }).color(if running {
                 kit.c.success.fg
             } else {
                 kit.c.text_muted
@@ -248,8 +640,14 @@ fn table(app: &App, kit: &'static Kit) -> El {
             Cell::text(row.name.as_str())
         }
     })
-    .on_select(|app: &mut App, key, _| app.selected = Some(domain_id(key).to_owned()))
-    .on_open(|app: &mut App, key, _| app.toggle(domain_id(key)))
+    .on_select(|app: &mut App, key, _| {
+        app.selected = Some(domain_id(key).to_owned());
+        app.notice = None;
+    })
+    .on_open(|app: &mut App, key, _| {
+        app.selected = Some(domain_id(key).to_owned());
+        app.primary();
+    })
     .build(app, kit)
     .grow(1.0)
     .min_h(0.0)
@@ -257,37 +655,101 @@ fn table(app: &App, kit: &'static Kit) -> El {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::sync::mpsc::Receiver;
 
-    use rune::{Env, Runtime};
+    use manyproxy_core::{EngineController, NewConfig, Secret, Store};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     use super::*;
 
-    fn runtime(scene: fn(&mut App)) -> Runtime<App> {
-        let mut app = App::seeded();
-        scene(&mut app);
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(app, view, (1100.0, 720.0), env);
-        rt.frame(0.0);
-        rt
+    const SS_PARAMS: &str = r#"{"type":"shadowsocks","server":"203.0.113.7","server_port":8388,"method":"aes-128-gcm","password":"test"}"#;
+
+    /// Four rows: two loopback (Alpha, Gamma), one LAN (Beta), one the engine refuses (Delta).
+    fn library() -> Store {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        for (name, bind, port) in [
+            ("Alpha", "127.0.0.1", "10801"),
+            ("Beta", "0.0.0.0", "10802"),
+            ("Gamma", "127.0.0.1", "10803"),
+            ("Delta", "127.0.0.1", "10804"),
+        ] {
+            let (protocol, params) = if name == "Delta" {
+                ("custom-config", "{}")
+            } else {
+                ("shadowsocks", SS_PARAMS)
+            };
+            store
+                .add(NewConfig {
+                    name: name.to_owned(),
+                    protocol: protocol.to_owned(),
+                    params: Secret::new(params),
+                    group: String::new(),
+                    bind_ip: bind.to_owned(),
+                    port: port.to_owned(),
+                })
+                .expect("the row adds");
+        }
+        store
     }
 
-    fn click(rt: &mut Runtime<App>, key: &str) {
-        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not built"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+    struct Harness {
+        rt: Runtime<App>,
+        jobs: Receiver<Job>,
+        worker: Worker,
     }
 
-    fn status_text(rt: &Runtime<App>) -> String {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("status-line"))
-            .and_then(|e| e.text)
-            .unwrap_or_default()
+    impl Harness {
+        fn new(store: Store) -> Harness {
+            let (job_tx, jobs) = mpsc::channel();
+            let (engine, _) = EngineController::fake();
+            let mut worker = Worker::new(engine);
+            worker.library = Some(Ok(store));
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(App::new(job_tx), view, (1100.0, 720.0), env);
+            rt.frame(0.0);
+            Harness { rt, jobs, worker }
+        }
+
+        fn frame(&mut self) {
+            self.rt.frame(1.0 / 60.0);
+        }
+
+        fn click(&mut self, key: &str) {
+            let (x, y) = self
+                .rt
+                .find(key)
+                .unwrap_or_else(|| panic!("{key} is not built"));
+            self.rt.pointer_down(x, y);
+            self.rt.pointer_up(x, y);
+            self.frame();
+        }
+
+        /// Runs every queued job on this thread, exactly as the worker does.
+        fn run_jobs(&mut self) {
+            while let Ok(job) = self.jobs.try_recv() {
+                let msg = self.worker.exec(job);
+                self.rt.update_if(|app, tx| apply(app, tx, msg));
+            }
+            self.frame();
+        }
+
+        fn load(&mut self) {
+            self.rt.update(|app, _| app.load());
+            self.run_jobs();
+        }
+
+        fn row(&self, name: &str) -> ProxyConfig {
+            self.rt
+                .state
+                .rows
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the library"))
+                .clone()
+        }
     }
 
     fn row_texts(rt: &Runtime<App>, key: &str) -> Vec<String> {
@@ -298,118 +760,179 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn start_flips_a_stopped_row_and_the_status_text_changes() {
-        let mut rt = runtime(scene_running);
-        assert_eq!(status_text(&rt), "No configuration selected");
-
-        click(&mut rt, "row-nyc");
-        assert_eq!(status_text(&rt), "New York primary · Stopped");
-        assert!(row_texts(&rt, "row-nyc")
-            .iter()
-            .any(|text| text == "Stopped"));
-
-        click(&mut rt, "start-stop");
-        assert_eq!(status_text(&rt), "New York primary · Running");
-        let texts = row_texts(&rt, "row-nyc");
-        assert!(texts.iter().any(|text| text == "Running"), "{texts:?}");
-        assert!(!texts.iter().any(|text| text == "Stopped"), "{texts:?}");
-    }
-
-    #[test]
-    fn stop_flips_a_running_row_and_the_status_text_changes() {
-        let mut rt = runtime(scene_running);
-        click(&mut rt, "row-ams");
-        assert!(row_texts(&rt, "row-ams")
-            .iter()
-            .any(|text| text == "Running"));
-        assert_eq!(status_text(&rt), "Amsterdam edge · Running");
-
-        click(&mut rt, "start-stop");
-        assert_eq!(status_text(&rt), "Amsterdam edge · Stopped");
-        let texts = row_texts(&rt, "row-ams");
-        assert!(texts.iter().any(|text| text == "Stopped"), "{texts:?}");
-        assert!(!texts.iter().any(|text| text == "Running"), "{texts:?}");
-    }
-
-    #[test]
-    fn double_clicking_a_row_flips_it_without_the_button() {
-        let mut rt = runtime(scene_running);
-        click(&mut rt, "row-fra");
-        click(&mut rt, "row-fra");
-
-        let texts = row_texts(&rt, "row-fra");
-        assert!(texts.iter().any(|text| text == "Running"), "{texts:?}");
-    }
-
-    #[test]
-    fn clicking_a_row_selects_it_in_the_tree() {
-        let mut rt = runtime(scene_running);
-        click(&mut rt, "row-fra");
-
-        let selected: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.item_selected)
-            .filter_map(|e| e.key)
-            .collect();
-        assert_eq!(selected, vec!["row-fra".to_owned()]);
-        assert_eq!(rt.state.selected.as_deref(), Some("fra"));
-    }
-
-    #[test]
-    fn empty_scene_has_no_rows_and_shows_the_empty_text() {
-        let rt = runtime(scene_empty);
-        let elements = rt.elements();
-        assert!(
-            elements
-                .iter()
-                .all(|e| !e.key.as_deref().is_some_and(|key| key.starts_with("row-"))),
-            "no body row is built"
-        );
-        assert!(
-            elements.iter().all(|e| e.role != "gridcell"),
-            "no cell is built"
-        );
-
-        let empty = elements
-            .iter()
-            .find(|e| e.key.as_deref() == Some("empty"))
-            .expect("empty text");
-        assert_eq!(empty.text.as_deref(), Some("No configurations yet"));
-    }
-
-    #[test]
-    fn many_has_two_hundred_distinct_keys_and_reaches_the_last() {
-        let mut rt = runtime(scene_many);
-        let keys: HashSet<String> = rt
-            .state
-            .rows
-            .iter()
-            .map(|row| format!("row-{}", row.id))
-            .collect();
-        assert_eq!(keys.len(), 200);
-
-        let last = keys
-            .iter()
-            .find(|key| key.ends_with("-200"))
-            .expect("row 200's key")
-            .clone();
-        rt.update(|app, tx| app.table.reveal(last.clone(), tx));
-
-        let mut built = None;
-        for _ in 0..120 {
-            rt.frame(1.0 / 60.0);
-            built = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(last.as_str()));
-            if built.is_some() {
-                break;
-            }
+    fn cell_status(rt: &Runtime<App>, id: &str) -> String {
+        let texts = row_texts(rt, &format!("row-{id}"));
+        if texts.iter().any(|cell| cell == "Running") {
+            "Running".to_owned()
+        } else if texts.iter().any(|cell| cell == "Stopped") {
+            "Stopped".to_owned()
+        } else {
+            panic!("row {id} has no status cell: {texts:?}");
         }
-        let last = built.expect("row 200 is built after reveal");
-        assert_eq!(last.role, "row");
-        assert!(last.item_selected, "reveal puts the cursor on row 200");
+    }
+
+    fn status_text(rt: &Runtime<App>) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("status-line"))
+            .and_then(|e| e.text)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_table_shows_the_store_rows_and_the_sidebar_counts_them() {
+        let mut h = Harness::new(library());
+        h.load();
+
+        let rows = h.rt.state.rows.clone();
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            let texts = row_texts(&h.rt, &format!("row-{}", row.id));
+            assert!(
+                texts.iter().any(|text| text == &row.name),
+                "row {} shows {} in {texts:?}",
+                row.id,
+                row.name
+            );
+        }
+        let count =
+            h.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("count"))
+                .and_then(|e| e.text);
+        assert_eq!(count.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn start_on_a_loopback_row_runs_it_in_the_engine() {
+        let mut h = Harness::new(library());
+        h.load();
+        let row = h.row("Alpha");
+        h.click(&format!("row-{}", row.id));
+        h.click("start-stop");
+        h.run_jobs();
+
+        assert_eq!(cell_status(&h.rt, &row.id), "Running");
+        assert!(h.worker.engine.is_running(&row.id), "the engine agrees");
+        assert_eq!(status_text(&h.rt), format!("{} started", row.name));
+    }
+
+    #[test]
+    fn stop_stops_and_the_next_click_starts_again() {
+        let mut h = Harness::new(library());
+        h.load();
+        let row = h.row("Alpha");
+        h.click(&format!("row-{}", row.id));
+        h.click("start-stop");
+        h.run_jobs();
+        assert_eq!(cell_status(&h.rt, &row.id), "Running");
+
+        h.click("start-stop");
+        h.run_jobs();
+        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
+        assert!(!h.worker.engine.is_running(&row.id));
+
+        h.click("start-stop");
+        h.run_jobs();
+        assert_eq!(cell_status(&h.rt, &row.id), "Running");
+        assert!(h.worker.engine.is_running(&row.id));
+    }
+
+    #[test]
+    fn a_lan_row_asks_before_it_starts() {
+        let mut h = Harness::new(library());
+        h.load();
+        let row = h.row("Beta");
+        let description = lan_confirm_text(&row.name, &row.bind_ip);
+        h.click(&format!("row-{}", row.id));
+        h.click("start-stop");
+        assert!(
+            h.jobs.try_recv().is_err(),
+            "nothing starts before the answer"
+        );
+
+        let dialog =
+            h.rt.elements()
+                .into_iter()
+                .find(|e| e.role == "dialog")
+                .expect("the confirm is open");
+        assert_eq!(dialog.label.as_deref(), Some(LAN_CONFIRM_TITLE));
+        assert_eq!(dialog.description.as_deref(), Some(description.as_str()));
+
+        h.click("lan-confirm-cancel");
+        assert!(h.rt.state.confirm.is_none(), "Cancel clears the confirm");
+        assert!(
+            h.rt.elements()
+                .iter()
+                .all(|e| e.role != "dialog" || e.exiting),
+            "Cancel closes it"
+        );
+        assert!(h.jobs.try_recv().is_err(), "Cancel starts nothing");
+        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
+
+        h.click("start-stop");
+        h.rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        h.frame();
+        assert!(h.rt.state.confirm.is_none(), "Escape clears the confirm");
+        assert!(
+            h.rt.elements()
+                .iter()
+                .all(|e| e.role != "dialog" || e.exiting),
+            "Escape closes it"
+        );
+        assert!(h.jobs.try_recv().is_err(), "Escape starts nothing");
+
+        h.click("start-stop");
+        h.click("lan-confirm-start");
+        h.run_jobs();
+        assert_eq!(cell_status(&h.rt, &row.id), "Running");
+        assert!(h.worker.engine.is_running(&row.id));
+    }
+
+    #[test]
+    fn a_stale_start_reply_never_overwrites_a_later_stop() {
+        let mut h = Harness::new(library());
+        h.load();
+        let row = h.row("Alpha");
+        h.rt.update(|app, _| {
+            app.start(row.clone());
+            app.stop(&row.id);
+        });
+
+        let mut replies = Vec::new();
+        while let Ok(job) = h.jobs.try_recv() {
+            replies.push(h.worker.exec(job));
+        }
+        assert_eq!(replies.len(), 2, "Start and Stop both ran");
+        replies.reverse();
+        for reply in replies {
+            h.rt.update_if(|app, tx| apply(app, tx, reply));
+            h.frame();
+        }
+
+        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
+        assert!(
+            !h.worker.engine.is_running(&row.id),
+            "the engine is stopped"
+        );
+    }
+
+    #[test]
+    fn an_engine_refusal_names_the_row_and_leaves_it_stopped() {
+        let mut h = Harness::new(library());
+        h.load();
+        let row = h.row("Delta");
+        h.click(&format!("row-{}", row.id));
+        h.click("start-stop");
+        h.run_jobs();
+
+        let status = status_text(&h.rt);
+        assert!(status.contains("Delta"), "{status}");
+        assert!(status.contains("outbounds"), "{status}");
+        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
+        assert!(!h.worker.engine.is_running(&row.id));
     }
 }
