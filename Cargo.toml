@@ -5,15 +5,14 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["crates/core", "crates/ui"]
-default-members = [".", "crates/core", "crates/ui"]
+members = ["crates/core"]
+default-members = [".", "crates/core"]
 
 [workspace.package]
 version = "0.2.1"
 
 [dependencies]
 manyproxy-core = { path = "crates/core" }
-manyproxy-ui = { path = "crates/ui" }
 
 [build-dependencies]
 embed-resource = "3"

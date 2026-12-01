@@ -1518,8 +1518,6 @@ mod tests {
         for source in [
             include_str!("mod.rs"),
             include_str!("groups.rs"),
-            include_str!("../../../ui/src/preset/rules.rs"),
-            include_str!("../../../ui/src/preset/sets.rs"),
             include_str!("../engine.rs"),
         ] {
             assert!(
