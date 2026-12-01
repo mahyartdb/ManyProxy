@@ -4,7 +4,9 @@
 //! One dedicated thread owns the engine and touches the database, because
 //! `EngineController` is not `Send` and the frame loop must not block.
 
+mod columns;
 mod palette;
+mod sheet;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -14,14 +16,26 @@ use std::sync::OnceLock;
 #[cfg(not(test))]
 use manyproxy_core::production_startup_reap;
 use manyproxy_core::{
-    lan_confirm_text, requires_lan_confirm, EngineController, ProxyConfig, Secret, Store,
-    LAN_CONFIRM_TITLE,
+    requires_lan_confirm, ColumnId, ColumnLayout, EngineController, ProxyConfig, RowMetrics,
+    RowPhase, Secret, Store,
 };
 use rune::{col, el, row, text, AppSpec, Cx, El, Tx};
 use rune_kit::{
-    root, Button, ButtonVariant, Cell, Dialog, Kit, Sidebar, SidebarSection, Table, TableColumn,
+    root, Button, ButtonVariant, Cell, Kit, Sidebar, SidebarSection, SortDir, Table, TableColumn,
     TableState,
 };
+
+/// The lead gutter's column id. Not a `ColumnId`: the gutter is not the
+/// user's to hide, move or resize, so the layout never lists it.
+const LEAD: &str = "lead";
+
+/// The longest direction marker a sorted header shows, so a fitted column
+/// never truncates its own name when it is the sort column.
+const SORT_MARKER: &str = "\u{25be}";
+
+/// The breathing room a fitted column keeps beyond its widest text: the kit's
+/// cell padding both sides, plus the header's sort glyph.
+const FIT_CHROME: f32 = 34.0;
 
 /// A message for the status line, and how it should read.
 enum Notice {
@@ -40,6 +54,9 @@ enum Job {
         id: String,
         generation: u64,
     },
+    SaveLayout {
+        layout: ColumnLayout,
+    },
 }
 
 /// A worker's reply; applied on the UI thread by [`apply`].
@@ -47,6 +64,7 @@ enum Msg {
     Rows {
         rows: Vec<ProxyConfig>,
         running: HashSet<String>,
+        layout: ColumnLayout,
         error: Option<String>,
     },
     Started {
@@ -59,6 +77,9 @@ enum Msg {
         id: String,
         generation: u64,
         running: bool,
+        error: Option<String>,
+    },
+    LayoutSaved {
         error: Option<String>,
     },
 }
@@ -106,6 +127,21 @@ impl Worker {
                     error: error.map(|error| error.to_string()),
                 }
             }
+            Job::SaveLayout { layout } => {
+                let saved = self
+                    .library
+                    .get_or_insert_with(|| {
+                        Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+                    })
+                    .as_mut()
+                    .map_err(|error| error.clone())
+                    .and_then(|store| {
+                        store
+                            .set_library_column_layout(layout)
+                            .map_err(|error| error.to_string())
+                    });
+                Msg::LayoutSaved { error: saved.err() }
+            }
         }
     }
 
@@ -115,11 +151,17 @@ impl Worker {
             .get_or_insert_with(|| {
                 Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
             })
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|store| store.list().map_err(|error| error.to_string()));
+            .as_mut()
+            .map_err(|error| error.clone())
+            .and_then(|store| {
+                let layout = store.library_column_layout();
+                store
+                    .list()
+                    .map(|rows| (rows, layout))
+                    .map_err(|error| error.to_string())
+            });
         match listed {
-            Ok(rows) => {
+            Ok((rows, layout)) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
                 #[cfg(not(test))]
@@ -136,12 +178,14 @@ impl Worker {
                 Msg::Rows {
                     rows,
                     running,
+                    layout,
                     error: None,
                 }
             }
             Err(error) => Msg::Rows {
                 rows: Vec::new(),
                 running: HashSet::new(),
+                layout: ColumnLayout::default(),
                 error: Some(error),
             },
         }
@@ -154,6 +198,17 @@ pub struct App {
     running: HashSet<String>,
     selected: Option<String>,
     table: TableState,
+    /// The one column layout: order, visibility and widths. Everything the
+    /// table shows about its columns is derived from this on every view.
+    layout: ColumnLayout,
+    /// Row ids in the order the table shows them: the store's order, sorted by
+    /// the header's sort. Rebuilt by [`App::sync`] whenever rows or sort change.
+    sorted: Vec<String>,
+    /// The column whose header last sorted descending, so the next click on
+    /// it can clear the sort instead of restarting the kit's flip.
+    sort_descending_on: Option<ColumnId>,
+    /// The Columns sheet is open.
+    sheet: bool,
     notice: Option<Notice>,
     confirm: Option<ProxyConfig>,
     /// Latest request generation per row id. A reply carries the generation it
@@ -169,6 +224,10 @@ impl App {
             running: HashSet::new(),
             selected: None,
             table: TableState::new(),
+            layout: ColumnLayout::default(),
+            sorted: Vec::new(),
+            sort_descending_on: None,
+            sheet: false,
             notice: None,
             confirm: None,
             fence: HashMap::new(),
@@ -180,6 +239,125 @@ impl App {
         self.send(Job::Load);
     }
 
+    /// Re-derives what the table reads from state: the kit's column order and
+    /// visibility from the layout, and the shown row order from the sort. Runs
+    /// after every change to rows, sort or layout, never per cell.
+    fn sync(&mut self) {
+        columns::reconcile(&mut self.table, &self.layout);
+        let mut sorted = self.rows.clone();
+        if let Some((column, direction)) = self.table.sort() {
+            if let Some(column) = ColumnId::from_id(column) {
+                columns::sort_rows(&mut sorted, column, direction);
+            }
+        }
+        self.sorted = sorted.into_iter().map(|row| row.id).collect();
+    }
+
+    /// The row with `id`, if it is still in the library.
+    fn row(&self, id: &str) -> Option<&ProxyConfig> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+
+    /// Row `i` as the table shows it: the `i`-th in sorted order.
+    fn shown(&self, i: usize) -> Option<&ProxyConfig> {
+        self.row(self.sorted.get(i)?)
+    }
+
+    /// Applies `edit` to the layout and saves the result. Every sheet verb and
+    /// every finished drag goes through here, so nothing reaches the store
+    /// without first changing the one layout.
+    fn edit_layout(&mut self, edit: impl FnOnce(&mut ColumnLayout)) {
+        self.commit_dragged_widths();
+        edit(&mut self.layout);
+        self.sync();
+        self.send(Job::SaveLayout {
+            layout: self.layout,
+        });
+    }
+
+    /// Folds the width a finished resize drag left in the kit's state into the
+    /// layout, and saves it.
+    ///
+    /// Missing kit feature: `TableState` has no resize-ended hook and no public
+    /// "resizing" predicate, `Tx` does not say whether the pointer is held, and
+    /// an ancestor's `on_drag` never hears a child handle's drag. So the commit
+    /// runs from the first app-owned handler after the release: a header click,
+    /// a row press, Start or Stop, or a sheet verb. It never runs per drag pixel.
+    fn commit_dragged_widths(&mut self) {
+        let dragged = columns::dragged_widths(&self.table, &self.layout);
+        if dragged.is_empty() {
+            return;
+        }
+        for (column, width) in dragged {
+            match width {
+                Some(width) => self.layout.set_width(column, width),
+                None => self.layout.reset_width(column),
+            }
+        }
+        self.sync();
+        self.send(Job::SaveLayout {
+            layout: self.layout,
+        });
+    }
+
+    /// A header click: the kit has already flipped its sort. Ascending, then
+    /// descending, then clear: the kit answers a third click on the same
+    /// column with Ascending again, so the app remembers the descending sort
+    /// and turns that flip into a clear.
+    fn sort(&mut self, column: Option<ColumnId>, direction: SortDir) {
+        let Some(column) = column else {
+            return;
+        };
+        self.commit_dragged_widths();
+        if direction == SortDir::Ascending && self.sort_descending_on == Some(column) {
+            self.table.clear_sort();
+            self.sort_descending_on = None;
+        } else {
+            self.sort_descending_on = (direction == SortDir::Descending).then_some(column);
+        }
+        self.sync();
+    }
+
+    fn set_column_visible(&mut self, column: ColumnId, visible: bool) {
+        self.edit_layout(|layout| {
+            layout.set_hidden(column, !visible);
+        });
+    }
+
+    fn move_column(&mut self, column: ColumnId, up: bool) {
+        self.edit_layout(|layout| {
+            let order = *layout.order();
+            let Some(index) = order.iter().position(|candidate| *candidate == column) else {
+                return;
+            };
+            if up {
+                if index > 0 {
+                    layout.move_column(column, order[index - 1], false);
+                }
+            } else if let Some(next) = order.get(index + 1) {
+                layout.move_column(column, *next, true);
+            }
+        });
+    }
+
+    fn reset_columns(&mut self, verb: fn(&mut ColumnLayout)) {
+        self.edit_layout(verb);
+    }
+
+    /// Sizes `column` to its widest cell plus the header, as the sheet's Fit
+    /// button and a double-click on a header edge ask. Name stops flexing the
+    /// moment it has a width, which is the signed behaviour.
+    fn fit_column(&mut self, column: ColumnId) {
+        let kit = kit(true);
+        let header = format!("{}{}", column.label(), SORT_MARKER);
+        let mut widest = rune::text::advance(&header, kit.ty.text_small_medium);
+        for row in &self.rows {
+            widest = widest.max(columns::measure(row, column, kit));
+        }
+        let measured = widest + FIT_CHROME;
+        self.edit_layout(|layout| layout.fit(column, measured));
+    }
+
     fn send(&mut self, job: Job) {
         if self.jobs.send(job).is_err() {
             self.notice = Some(Notice::Error(
@@ -188,12 +366,9 @@ impl App {
         }
     }
 
-    fn row(&self, id: &str) -> Option<&ProxyConfig> {
-        self.rows.iter().find(|row| row.id == id)
-    }
-
     /// Start or stop the selected row; a non-loopback bind asks first.
     fn primary(&mut self) {
+        self.commit_dragged_widths();
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -272,6 +447,8 @@ pub const SCENES: &[Scene] = &[
     ("many", scene_many),
     ("long-text", scene_long_text),
     ("lan-confirm", scene_lan_confirm),
+    ("columns", scene_columns),
+    ("column-sheet", scene_column_sheet),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -290,6 +467,12 @@ fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
     }
 }
 
+/// Replaces the library and re-derives what the table reads from it.
+fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
+    app.rows = rows;
+    app.sync();
+}
+
 const DEMO_NAMES: [&str; 6] = [
     "Amsterdam edge",
     "Frankfurt relay",
@@ -300,18 +483,21 @@ const DEMO_NAMES: [&str; 6] = [
 ];
 
 fn scene_running(app: &mut App) {
-    app.rows = DEMO_NAMES
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            demo(
-                (i + 1).to_string(),
-                (*name).to_owned(),
-                "127.0.0.1",
-                10801 + i as u16,
-            )
-        })
-        .collect();
+    seed(
+        app,
+        DEMO_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                demo(
+                    (i + 1).to_string(),
+                    (*name).to_owned(),
+                    "127.0.0.1",
+                    10801 + i as u16,
+                )
+            })
+            .collect(),
+    );
     app.running = app
         .rows
         .iter()
@@ -321,41 +507,48 @@ fn scene_running(app: &mut App) {
 }
 
 fn scene_empty(app: &mut App) {
-    app.rows.clear();
+    seed(app, Vec::new());
     app.running.clear();
     app.selected = None;
     app.table.clear_selection();
 }
 
 fn scene_one(app: &mut App) {
-    app.rows = vec![demo(
-        "1".to_owned(),
-        "Amsterdam edge".to_owned(),
-        "127.0.0.1",
-        10801,
-    )];
+    seed(
+        app,
+        vec![demo(
+            "1".to_owned(),
+            "Amsterdam edge".to_owned(),
+            "127.0.0.1",
+            10801,
+        )],
+    );
     app.running.clear();
     app.selected = None;
     app.table.clear_selection();
 }
 
 fn scene_many(app: &mut App) {
-    app.rows = (1..=200)
-        .map(|i| {
-            demo(
-                format!("cfg-{i:03}"),
-                format!("Configuration {i:03}"),
-                "127.0.0.1",
-                10801 + (i % 199) as u16,
-            )
-        })
-        .collect();
+    seed(
+        app,
+        (1..=200)
+            .map(|i| {
+                demo(
+                    format!("cfg-{i:03}"),
+                    format!("Configuration {i:03}"),
+                    "127.0.0.1",
+                    10801 + (i % 199) as u16,
+                )
+            })
+            .collect(),
+    );
     app.running = (1..=200)
         .filter(|i| i % 2 == 0)
         .map(|i| format!("cfg-{i:03}"))
         .collect();
     app.selected = None;
     app.table = TableState::new();
+    app.sync();
 }
 
 fn scene_long_text(app: &mut App) {
@@ -366,25 +559,69 @@ fn scene_long_text(app: &mut App) {
     if let Some(row) = app.rows.first_mut() {
         row.name = name;
     }
+    app.sync();
 }
 
 fn scene_lan_confirm(app: &mut App) {
-    app.rows = vec![
+    seed(
+        app,
+        vec![
+            demo(
+                "1".to_owned(),
+                "Amsterdam edge".to_owned(),
+                "0.0.0.0",
+                10801,
+            ),
+            demo(
+                "2".to_owned(),
+                "Frankfurt relay".to_owned(),
+                "127.0.0.1",
+                10802,
+            ),
+        ],
+    );
+    app.running.clear();
+    app.confirm = app.rows.first().cloned();
+}
+
+/// All seven columns, three rows with varied names, groups and protocols, one
+/// long name that truncates in Name.
+fn scene_columns(app: &mut App) {
+    let mut rows = vec![
         demo(
             "1".to_owned(),
             "Amsterdam edge".to_owned(),
-            "0.0.0.0",
+            "127.0.0.1",
             10801,
         ),
         demo(
             "2".to_owned(),
-            "Frankfurt relay".to_owned(),
-            "127.0.0.1",
+            "Frankfurt relay, primary uplink, with failover to Amsterdam and back again".to_owned(),
+            "0.0.0.0",
             10802,
         ),
+        demo("3".to_owned(), "Tokyo edge".to_owned(), "127.0.0.1", 10803),
     ];
+    rows[0].protocol = "vless".to_owned();
+    rows[0].group = "work".to_owned();
+    rows[1].protocol = "trojan".to_owned();
+    rows[1].group = "personal".to_owned();
+    rows[2].protocol = "shadowsocks".to_owned();
+    rows[2].group = "work".to_owned();
+    seed(app, rows);
     app.running.clear();
-    app.confirm = app.rows.first().cloned();
+    let mut layout = ColumnLayout::default();
+    for column in [ColumnId::Protocol, ColumnId::Upstream, ColumnId::Traffic] {
+        layout.set_hidden(column, false);
+    }
+    app.layout = layout;
+    app.sync();
+}
+
+/// The Columns sheet over the `columns` scene.
+fn scene_column_sheet(app: &mut App) {
+    scene_columns(app);
+    app.sheet = true;
 }
 
 fn kit(dark: bool) -> &'static Kit {
@@ -423,9 +660,28 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .px(20.0)
         .py(16.0)
         .child(
-            text("Configurations")
-                .font(kit.ty.ui_medium)
-                .color(kit.c.text_base),
+            row()
+                .key("title-row")
+                .w_full()
+                .center_y()
+                .child(
+                    text("Configurations")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Columns")
+                        .variant(ButtonVariant::Ghost)
+                        .expanded(app.sheet)
+                        .on_press(|app: &mut App| {
+                            app.commit_dragged_widths();
+                            app.sheet = true;
+                        })
+                        .build(kit)
+                        .key("columns-action"),
+                ),
         )
         .child(table(app, kit));
     if app.rows.is_empty() {
@@ -461,38 +717,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             ),
     );
 
-    if let Some(config) = &app.confirm {
-        let description = lan_confirm_text(&config.name, &config.bind_ip);
-        Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
-            .open(true)
-            .description(description)
-            .fit()
-            .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(
-                        Button::new("Cancel")
-                            .on_press(|app: &mut App| app.confirm = None)
-                            .build(kit)
-                            .key("lan-confirm-cancel"),
-                    )
-                    .child(
-                        Button::new("Start")
-                            .variant(ButtonVariant::Contrast)
-                            .on_press(|app: &mut App| {
-                                if let Some(config) = app.confirm.take() {
-                                    app.start(config);
-                                }
-                            })
-                            .build(kit)
-                            .key("lan-confirm-start"),
-                    ),
-            )
-            .build(kit, &mut overlays);
-    }
+    sheet::overlays(app, kit, &mut overlays);
 
     let sidebar = Sidebar::new()
         .section(SidebarSection::new("Library").count(app.rows.len()))
@@ -541,10 +766,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
         Msg::Rows {
             rows,
             running,
+            layout,
             error,
         } => {
             app.rows = rows;
             app.running = running;
+            app.layout = layout;
+            app.sync();
             if let Some(error) = error {
                 app.notice = Some(Notice::Error(format!(
                     "Could not read the library: {error}"
@@ -598,6 +826,14 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             set_running(app, &id, running);
             true
         }
+        Msg::LayoutSaved { error } => {
+            if let Some(error) = error {
+                app.notice = Some(Notice::Error(format!(
+                    "Could not save the column layout: {error}"
+                )));
+            }
+            true
+        }
     }
 }
 
@@ -615,324 +851,79 @@ fn domain_id(key: &str) -> &str {
 }
 
 fn table(app: &App, kit: &'static Kit) -> El {
-    Table::new(
+    let mut table = Table::new(
         |app: &App| &app.table,
         |app: &mut App| &mut app.table,
-        |app: &App| app.rows.len(),
-        |app: &App, i| Cow::Owned(format!("row-{}", app.rows[i].id)),
+        |app: &App| app.sorted.len(),
+        |app: &App, i| Cow::Owned(format!("row-{}", app.sorted[i])),
     )
-    .column(TableColumn::new("name", "Name"))
-    .column(
-        TableColumn::new("status", "Status")
-            .width(110.0)
+    .name("Configurations")
+    .scroll_wide(true)
+    .frozen_columns(1);
+    // The lead gutter is a column, so header and body stay aligned under the
+    // kit's own layout: fixed at core's `RowMetrics::LEAD`, never sorted or
+    // dragged, titled empty. It is not in the layout; the layout's order is
+    // the user's and the gutter is not the user's to move.
+    table = table.column(
+        TableColumn::new(LEAD, "")
+            .width(RowMetrics::LEAD)
+            .min(RowMetrics::LEAD)
+            .max(RowMetrics::LEAD)
             .resizable(false),
-    )
-    .cell(|app: &App, i, column| {
-        let row = &app.rows[i];
-        if column == "status" {
-            let running = app.running.contains(&row.id);
-            Cell::text(if running { "Running" } else { "Stopped" }).color(if running {
-                kit.c.success.fg
-            } else {
-                kit.c.text_muted
-            })
-        } else {
-            Cell::text(row.name.as_str())
-        }
-    })
-    .on_select(|app: &mut App, key, _| {
-        app.selected = Some(domain_id(key).to_owned());
-        app.notice = None;
-    })
-    .on_open(|app: &mut App, key, _| {
-        app.selected = Some(domain_id(key).to_owned());
-        app.primary();
-    })
-    .build(app, kit)
-    .grow(1.0)
-    .min_h(0.0)
+    );
+    for column in columns::table_columns(&app.layout) {
+        table = table.column(column);
+    }
+    table
+        .row(|_app: &App, _i, row| {
+            // The trailing reserve hover actions will fill, always present so
+            // adding them never shifts the grid (`RowMetrics::ACTIONS`).
+            row.child(el().key("reserve").size(RowMetrics::ACTIONS, 0.0))
+        })
+        .cell(move |app: &App, i, column| {
+            // The kit indexes rows by position; `sorted` says which row that is.
+            let row = app.shown(i);
+            if column == LEAD {
+                return match row {
+                    // Starting and Failed need facts R2a does not track yet;
+                    // they arrive with the engine-status task.
+                    Some(row) => columns::lead(
+                        RowPhase::of(app.running.contains(&row.id), false, false),
+                        kit,
+                    ),
+                    None => Cell::text(""),
+                };
+            }
+            let Some(column) = ColumnId::from_id(column) else {
+                return Cell::text("");
+            };
+            match row {
+                Some(row) => columns::cell(row, column),
+                None => Cell::text(""),
+            }
+        })
+        .on_select(|app: &mut App, key, _| {
+            app.commit_dragged_widths();
+            app.selected = Some(domain_id(key).to_owned());
+            app.notice = None;
+        })
+        .on_open(|app: &mut App, key, _| {
+            app.selected = Some(domain_id(key).to_owned());
+            app.primary();
+        })
+        .on_sort(|app: &mut App, column, direction, _| {
+            app.sort(ColumnId::from_id(column), direction)
+        })
+        // No `on_reorder` either: header drag-reorder would write the kit's
+        // order behind the layout's back. Order changes through the sheet.
+        // No `on_column_fit`: the kit's own double-click on a header edge then
+        // resets the column, which is the gesture the old table had. Fit is
+        // the sheet's button.
+        .build(app, kit)
+        .grow(1.0)
+        .min_h(0.0)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::mpsc::Receiver;
-
-    use manyproxy_core::{EngineController, NewConfig, Secret, Store};
-    use rune::{Env, Key, KeyEvent, Mods, Runtime};
-
-    use super::*;
-
-    const SS_PARAMS: &str = r#"{"type":"shadowsocks","server":"203.0.113.7","server_port":8388,"method":"aes-128-gcm","password":"test"}"#;
-
-    /// Four rows: two loopback (Alpha, Gamma), one LAN (Beta), one the engine refuses (Delta).
-    fn library() -> Store {
-        let mut store = Store::open_in_memory().expect("in-memory store opens");
-        for (name, bind, port) in [
-            ("Alpha", "127.0.0.1", "10801"),
-            ("Beta", "0.0.0.0", "10802"),
-            ("Gamma", "127.0.0.1", "10803"),
-            ("Delta", "127.0.0.1", "10804"),
-        ] {
-            let (protocol, params) = if name == "Delta" {
-                ("custom-config", "{}")
-            } else {
-                ("shadowsocks", SS_PARAMS)
-            };
-            store
-                .add(NewConfig {
-                    name: name.to_owned(),
-                    protocol: protocol.to_owned(),
-                    params: Secret::new(params),
-                    group: String::new(),
-                    bind_ip: bind.to_owned(),
-                    port: port.to_owned(),
-                })
-                .expect("the row adds");
-        }
-        store
-    }
-
-    struct Harness {
-        rt: Runtime<App>,
-        jobs: Receiver<Job>,
-        worker: Worker,
-    }
-
-    impl Harness {
-        fn new(store: Store) -> Harness {
-            let (job_tx, jobs) = mpsc::channel();
-            let (engine, _) = EngineController::fake();
-            let mut worker = Worker::new(engine);
-            worker.library = Some(Ok(store));
-            let env = Env {
-                system_dark: true,
-                scale: 2.0,
-            };
-            let mut rt = Runtime::new(App::new(job_tx), view, (1100.0, 720.0), env);
-            rt.frame(0.0);
-            Harness { rt, jobs, worker }
-        }
-
-        fn frame(&mut self) {
-            self.rt.frame(1.0 / 60.0);
-        }
-
-        fn click(&mut self, key: &str) {
-            let (x, y) = self
-                .rt
-                .find(key)
-                .unwrap_or_else(|| panic!("{key} is not built"));
-            self.rt.pointer_down(x, y);
-            self.rt.pointer_up(x, y);
-            self.frame();
-        }
-
-        /// Runs every queued job on this thread, exactly as the worker does.
-        fn run_jobs(&mut self) {
-            while let Ok(job) = self.jobs.try_recv() {
-                let msg = self.worker.exec(job);
-                self.rt.update_if(|app, tx| apply(app, tx, msg));
-            }
-            self.frame();
-        }
-
-        fn load(&mut self) {
-            self.rt.update(|app, _| app.load());
-            self.run_jobs();
-        }
-
-        fn row(&self, name: &str) -> ProxyConfig {
-            self.rt
-                .state
-                .rows
-                .iter()
-                .find(|row| row.name == name)
-                .unwrap_or_else(|| panic!("{name} is in the library"))
-                .clone()
-        }
-    }
-
-    fn row_texts(rt: &Runtime<App>, key: &str) -> Vec<String> {
-        rt.elements()
-            .into_iter()
-            .filter(|e| e.path.split('/').any(|segment| segment == key))
-            .filter_map(|e| e.text)
-            .collect()
-    }
-
-    fn cell_status(rt: &Runtime<App>, id: &str) -> String {
-        let texts = row_texts(rt, &format!("row-{id}"));
-        if texts.iter().any(|cell| cell == "Running") {
-            "Running".to_owned()
-        } else if texts.iter().any(|cell| cell == "Stopped") {
-            "Stopped".to_owned()
-        } else {
-            panic!("row {id} has no status cell: {texts:?}");
-        }
-    }
-
-    fn status_text(rt: &Runtime<App>) -> String {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("status-line"))
-            .and_then(|e| e.text)
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn the_table_shows_the_store_rows_and_the_sidebar_counts_them() {
-        let mut h = Harness::new(library());
-        h.load();
-
-        let rows = h.rt.state.rows.clone();
-        assert_eq!(rows.len(), 4);
-        for row in &rows {
-            let texts = row_texts(&h.rt, &format!("row-{}", row.id));
-            assert!(
-                texts.iter().any(|text| text == &row.name),
-                "row {} shows {} in {texts:?}",
-                row.id,
-                row.name
-            );
-        }
-        let count =
-            h.rt.elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("count"))
-                .and_then(|e| e.text);
-        assert_eq!(count.as_deref(), Some("4"));
-    }
-
-    #[test]
-    fn start_on_a_loopback_row_runs_it_in_the_engine() {
-        let mut h = Harness::new(library());
-        h.load();
-        let row = h.row("Alpha");
-        h.click(&format!("row-{}", row.id));
-        h.click("start-stop");
-        h.run_jobs();
-
-        assert_eq!(cell_status(&h.rt, &row.id), "Running");
-        assert!(h.worker.engine.is_running(&row.id), "the engine agrees");
-        assert_eq!(status_text(&h.rt), format!("{} started", row.name));
-    }
-
-    #[test]
-    fn stop_stops_and_the_next_click_starts_again() {
-        let mut h = Harness::new(library());
-        h.load();
-        let row = h.row("Alpha");
-        h.click(&format!("row-{}", row.id));
-        h.click("start-stop");
-        h.run_jobs();
-        assert_eq!(cell_status(&h.rt, &row.id), "Running");
-
-        h.click("start-stop");
-        h.run_jobs();
-        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
-        assert!(!h.worker.engine.is_running(&row.id));
-
-        h.click("start-stop");
-        h.run_jobs();
-        assert_eq!(cell_status(&h.rt, &row.id), "Running");
-        assert!(h.worker.engine.is_running(&row.id));
-    }
-
-    #[test]
-    fn a_lan_row_asks_before_it_starts() {
-        let mut h = Harness::new(library());
-        h.load();
-        let row = h.row("Beta");
-        let description = lan_confirm_text(&row.name, &row.bind_ip);
-        h.click(&format!("row-{}", row.id));
-        h.click("start-stop");
-        assert!(
-            h.jobs.try_recv().is_err(),
-            "nothing starts before the answer"
-        );
-
-        let dialog =
-            h.rt.elements()
-                .into_iter()
-                .find(|e| e.role == "dialog")
-                .expect("the confirm is open");
-        assert_eq!(dialog.label.as_deref(), Some(LAN_CONFIRM_TITLE));
-        assert_eq!(dialog.description.as_deref(), Some(description.as_str()));
-
-        h.click("lan-confirm-cancel");
-        assert!(h.rt.state.confirm.is_none(), "Cancel clears the confirm");
-        assert!(
-            h.rt.elements()
-                .iter()
-                .all(|e| e.role != "dialog" || e.exiting),
-            "Cancel closes it"
-        );
-        assert!(h.jobs.try_recv().is_err(), "Cancel starts nothing");
-        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
-
-        h.click("start-stop");
-        h.rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        h.frame();
-        assert!(h.rt.state.confirm.is_none(), "Escape clears the confirm");
-        assert!(
-            h.rt.elements()
-                .iter()
-                .all(|e| e.role != "dialog" || e.exiting),
-            "Escape closes it"
-        );
-        assert!(h.jobs.try_recv().is_err(), "Escape starts nothing");
-
-        h.click("start-stop");
-        h.click("lan-confirm-start");
-        h.run_jobs();
-        assert_eq!(cell_status(&h.rt, &row.id), "Running");
-        assert!(h.worker.engine.is_running(&row.id));
-    }
-
-    #[test]
-    fn a_stale_start_reply_never_overwrites_a_later_stop() {
-        let mut h = Harness::new(library());
-        h.load();
-        let row = h.row("Alpha");
-        h.rt.update(|app, _| {
-            app.start(row.clone());
-            app.stop(&row.id);
-        });
-
-        let mut replies = Vec::new();
-        while let Ok(job) = h.jobs.try_recv() {
-            replies.push(h.worker.exec(job));
-        }
-        assert_eq!(replies.len(), 2, "Start and Stop both ran");
-        replies.reverse();
-        for reply in replies {
-            h.rt.update_if(|app, tx| apply(app, tx, reply));
-            h.frame();
-        }
-
-        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
-        assert!(
-            !h.worker.engine.is_running(&row.id),
-            "the engine is stopped"
-        );
-    }
-
-    #[test]
-    fn an_engine_refusal_names_the_row_and_leaves_it_stopped() {
-        let mut h = Harness::new(library());
-        h.load();
-        let row = h.row("Delta");
-        h.click(&format!("row-{}", row.id));
-        h.click("start-stop");
-        h.run_jobs();
-
-        let status = status_text(&h.rt);
-        assert!(status.contains("Delta"), "{status}");
-        assert!(status.contains("outbounds"), "{status}");
-        assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
-        assert!(!h.worker.engine.is_running(&row.id));
-    }
-}
+#[path = "tests.rs"]
+mod tests;
