@@ -27,8 +27,8 @@ There is no web, mobile, or CLI edition - only the native desktop app.
    [GitHub Releases](https://github.com/mahyartdb/ManyProxy/releases) and unzip it
    anywhere you like (a normal folder, another drive, a USB stick).
 2. Keep the unzipped files together in one folder. The ZIP holds exactly
-   `manyproxy.exe`, `sing-box.exe`, `sing-box-awg.exe`, `xray.exe`,
-   `README.md`, `THIRD-PARTY-NOTICES.md` and `licenses/`.
+   `manyproxy.exe`, `mihomo.exe`, `README.md`, `THIRD-PARTY-NOTICES.md` and
+   `licenses/`.
 3. Run `manyproxy.exe`. No installer, no administrator rights, no AppData or
    Program Files writes - the defaults bind to loopback only.
 
@@ -142,7 +142,7 @@ covered by the `assert_no_system_mutation` test family.
 - **Engine binary not found.** Start fails with an error naming the affected
   rows, the expected file name, and every directory searched, ending with
   `ManyProxy never downloads executables silently`. Put the named exe
-  (`sing-box.exe`, `sing-box-awg.exe`, `xray.exe`, or your extra-core exe) next
+  (`mihomo.exe`, or your extra-core exe) next
   to `manyproxy.exe` and start again. A file quarantined by antivirus surfaces
   the same way - never a silent fallback.
 - **Port already in use.** The second start fails naming both configs; the first
@@ -232,8 +232,8 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked        # live proofs are opt-in and skipped by default
 ```
 
-Live proofs need a local `sing-box.exe` plus `MANYPROXY_SINGBOX_BIN`,
-`MANYPROXY_LIVE_CHECK=1` and (for traffic) `MANYPROXY_LIVE_TRAFFIC=1`; CI runs
+Live proofs need a local `mihomo.exe` plus `MANYPROXY_MIHOMO_BIN`
+and `MANYPROXY_LIVE_CHECK=1`; CI runs
 them from `.github/workflows/live.yml` only.
 
 ## Reference: claim > code map (audit)

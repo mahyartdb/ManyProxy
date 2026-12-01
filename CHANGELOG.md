@@ -4,13 +4,19 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
+- The three engines (sing-box, the AmneziaWG fork of it, and Xray) are replaced by one, mihomo. Every protocol they served is still served, and Mieru and TrustTunnel are served too. The engine files in the release ZIP go from about 81 MB to about 22 MB. On first start after the upgrade, ManyProxy closes any engine process the previous version left running, and the three old executables can be deleted.
+- Chains no longer reserve a bridge port behind each hop. A chain is one config with one endpoint.
+- Routing presets can still be imported, edited and attached, but their rules are not applied yet: every config uses its own connection. The preset manager and the attach dialog say so. Making presets apply is planned.
+- VLESS configs that use `encryption` connect much less often than before. Import and start still work; expect most connection attempts through such a config to fail.
+- A config of the custom-config kind, which held a hand-written sing-box or Xray config, is accepted by ManyProxy but fails the engine's config check: mihomo does not read that format. The config stays in the library and can be deleted or exported.
+
 ### Fixed
 
 - A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
 - The accent presets kept every primary button at one lightness, which left the Teal and Amber labels unreadable in Light and Indigo and Violet below contrast in Dark. Each accent now sets its fill lightness per appearance so the label stays legible at rest, on hover and when pressed.
-
-### Changed
-- Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
 
 ## [0.2.1] - 2026-11-22
 

@@ -1,41 +1,55 @@
-# Engines ManyProxy runs
+# The engine ManyProxy runs
 
-ManyProxy does not include a proxy engine of its own. It starts executables
-and gives each one configs to serve. The release ZIP ships three of them, so
-a fresh download runs every config it can import without any setup.
+ManyProxy does not contain a proxy engine. It starts one program and gives it
+your configs to serve: **mihomo** (`mihomo.exe` on Windows). The release ZIP
+ships it beside `manyproxy.exe`, so a fresh download runs every config it can
+import without any setup.
 
-## What ships in the ZIP
+## Keeping the engine
 
-- **sing-box** (`sing-box.exe`) - stock sing-box 1.14.2. It serves the plain
-  protocols: vless, vmess, trojan, shadowsocks, hysteria, tuic, socks, http,
-  anytls, naive and more.
-- **sing-box-awg** (`sing-box-awg.exe`) - `Leadaxe/sing-box-lx` v1.14.3-lx.21,
-  a sing-box fork with AmneziaWG support. Only AmneziaWG, Noise and XHTTP
-  rows need it.
-- **xray** (`xray.exe`) - Xray-core 26.3.27. Only rows that need Xray's own
-  features need it.
+The engine is read from ManyProxy's own folder only. ManyProxy never searches
+`PATH`, and it never downloads an executable.
 
-They sit beside `manyproxy.exe` in the folder you unzipped. Keep them there.
+If the file is missing, starting a config fails with a message that names the
+configs affected, the file it expected, and the folder it looked in. The
+Settings dialog lists the engine as `ready` or `not found`. To get it back,
+take `mihomo.exe` from a fresh release ZIP, or from
+[mihomo's releases](https://github.com/MetaCubeX/mihomo/releases), and put it
+beside `manyproxy.exe`. You can replace a shipped engine with a newer build of
+the same program; keep the file name.
 
 ## An engine of your own
 
-You can also serve a config through an executable ManyProxy does not ship.
-Add a config of the `extra-core` kind, name the executable, and give it its
-own config. Several such configs can serve at once, each on its own. The
+You can also serve a config through an executable ManyProxy does not ship. Add
+a config of the `extra-core` kind, name the executable, and give it its own
+config. Several such configs can serve at once, each on its own. The
 executable must be in the app folder, and you refer to it by its plain file
 name: a path is refused.
 
-## If an engine is missing
+## What changed in this version
 
-ManyProxy reads engines from its own folder only. It never searches `PATH`,
-and it never downloads an executable.
+ManyProxy used to ship three engines: sing-box, an AmneziaWG fork of it, and
+Xray. One mihomo process now does the work of all three, and the engine files
+in the ZIP go from about 81 MB to about 22 MB.
 
-Starting a config whose engine is missing fails with a message that names
-the configs affected, the file it expected, and the folder it looked in. The
-Settings dialog lists each engine as `ready` or `not found`.
+- Every protocol the three engines served is still served, and two more are:
+  Mieru and TrustTunnel.
+- Xray configs are served by mihomo as ordinary VLESS. The `xray` protocol is
+  still a valid choice.
+- Chains no longer use bridge ports, so a chain is one config with one
+  endpoint and nothing reserved behind it.
+- Routing presets can still be imported, edited and attached, but the engine
+  does not apply their rules. Each config always uses its own connection. The
+  presets are kept so they can be used again later.
 
-## Replacing an engine
+## Upgrading from an earlier version
 
-You can replace a shipped engine by overwriting its file with a build of the
-same program. Keep the file name: ManyProxy looks for `sing-box.exe`,
-`sing-box-awg.exe` and `xray.exe` by those exact names.
+When ManyProxy starts after the upgrade it closes any sing-box, fork or Xray
+process that the previous version left running. You can delete those three
+executables; ManyProxy no longer uses them.
+
+## Reserved ports
+
+Two port ranges are still reserved and cannot be assigned to a config:
+11801 to 11999 and 18501 to 18999. They were set aside for the old engines'
+own use. The current engine does not need them.
