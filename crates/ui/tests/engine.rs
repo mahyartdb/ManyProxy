@@ -118,7 +118,7 @@ fn tick_reprobe_skips_rows_on_crashed_shards(cx: &mut TestAppContext) {
     let (prober, handle) = FakeHealthProber::shared();
     let stock = cx.update(|_, cx| {
         view.update(cx, |view, _| {
-            let (engine, stock, _fork) = EngineController::fake_pair();
+            let (engine, stock) = EngineController::fake();
             view.engine = engine;
             view.engine.set_auto_restart(AutoRestartConfig {
                 enabled: false,
@@ -224,7 +224,7 @@ fn c6_health_map_omits_rows_on_crashed_shards(cx: &mut TestAppContext) {
     let (prober, _handle) = FakeHealthProber::shared();
     let stock = cx.update(|_, cx| {
         view.update(cx, |view, _| {
-            let (engine, stock, _fork) = EngineController::fake_pair();
+            let (engine, stock) = EngineController::fake();
             view.engine = engine;
             view.engine.set_auto_restart(AutoRestartConfig {
                 enabled: false,
@@ -1517,7 +1517,7 @@ fn live_sidecar_lines_appear_under_right_config_redacted(cx: &mut TestAppContext
 
     let stock = cx.update(|_, cx| {
         view.update(cx, |view, _| {
-            let (controller, stock, _fork, _xray, _extra) = EngineController::fake_quartet();
+            let (controller, stock) = EngineController::fake();
             view.engine = controller;
             stock
         })
@@ -1675,12 +1675,11 @@ fn engine_start_all_and_stop_all_via_fake(cx: &mut TestAppContext) {
     let recorded: serde_json::Value =
         serde_json::from_str(&handle.last_config().expect("mock recorded the config"))
             .expect("generated config is JSON");
-    assert_eq!(recorded["inbounds"].as_array().expect("inbounds").len(), 3);
     assert_eq!(
-        recorded["route"]["rules"].as_array().expect("rules").len(),
+        recorded["listeners"].as_array().expect("listeners").len(),
         3
     );
-    assert_eq!(recorded["route"]["final"], serde_json::json!("direct"));
+    assert_eq!(recorded["rules"], serde_json::json!(["MATCH,REJECT"]));
 
     cx.simulate_resize(size(px(1000.), px(700.)));
     cx.update(|window, cx| {
@@ -5763,9 +5762,9 @@ fn ticket43_chrome_paints(cx: &mut TestAppContext) {
     // K9: no mid-body Save; the one footer Save commits this section too.
     assert_absent(cx, "settings-save-test-url".to_string());
     assert_absent(cx, "settings-footer-probing".to_string());
-    scroll_settings_into_view(cx, "settings-row-engine-sing-box");
-    // K9/A7-5: lean engine rows + Details; no timer jargon.
-    assert_painted(cx, "settings-engine-details-sing-box");
+    scroll_settings_into_view(cx, "settings-row-engine-mihomo");
+    // K9/A7-5: the lean engine row + Details; no timer jargon.
+    assert_painted(cx, "settings-engine-details-mihomo");
     assert_absent(cx, "settings-ticks".to_string());
     scroll_settings_into_view(cx, "settings-section-addresses");
     assert_painted(cx, "settings-section-addresses");

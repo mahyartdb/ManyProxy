@@ -80,9 +80,8 @@ use gpui_kit::*;
 use qrcodegen::{QrCode, QrCodeEcc};
 
 pub use manyproxy_core::engine::{
-    engine_binary_file_name, fork_binary_file_name, is_custom_config_protocol,
-    requires_lan_confirm, resolve_engine_binary, resolve_fork_binary, resolve_xray_binary,
-    xray_binary_file_name, AutoRestartConfig, EngineController, EngineError,
+    engine_binary_file_name, is_custom_config_protocol, requires_lan_confirm,
+    resolve_engine_binary, AutoRestartConfig, EngineController, EngineError,
 };
 pub use manyproxy_core::health::{
     clamp_log_max_lines, outcome_is_neutral, ping_all, redact_secrets, sparkline_caption_tone,

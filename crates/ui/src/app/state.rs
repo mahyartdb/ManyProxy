@@ -633,14 +633,10 @@ impl AppView {
             crate::engine::production_startup_reap(&our_ports);
         }
 
-        let sidecar_presence = [
-            (engine_binary_file_name(), resolve_engine_binary().is_ok()),
-            (fork_binary_file_name(), resolve_fork_binary().is_ok()),
-            (xray_binary_file_name(), resolve_xray_binary().is_ok()),
-        ]
-        .into_iter()
-        .map(|(file, found)| sidecar_presence_line(&file, found))
-        .collect::<Vec<_>>();
+        let sidecar_presence = [(engine_binary_file_name(), resolve_engine_binary().is_ok())]
+            .into_iter()
+            .map(|(file, found)| sidecar_presence_line(&file, found))
+            .collect::<Vec<_>>();
         let log_cap = store.log_max_lines();
         // T-08: the first honest question after the store opens is whether its
         // folder accepts a write — a read-only folder reads fine and lets a

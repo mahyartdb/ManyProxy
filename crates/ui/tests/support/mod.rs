@@ -1838,11 +1838,11 @@ pub fn endpoint_served_ports(handle: &manyproxy_ui::engine::FakeHandle) -> Vec<u
         .expect("the fake engine served a config");
     let value: serde_json::Value =
         serde_json::from_str(&config).expect("the served config is JSON");
-    value["inbounds"]
+    value["listeners"]
         .as_array()
-        .expect("inbounds is an array")
+        .expect("listeners is an array")
         .iter()
-        .filter_map(|inbound| inbound["listen_port"].as_u64())
+        .filter_map(|listener| listener["port"].as_u64())
         .collect()
 }
 

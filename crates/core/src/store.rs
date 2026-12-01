@@ -3129,34 +3129,52 @@ pub enum ChainHopRule {
 /// predicates decide, so the editor can never offer a row Start refuses.
 /// `Err` is the refusal a `NeverAHop` carries, naming why.
 pub fn chain_hop_rule(row: &ProxyConfig) -> Result<ChainHopRule, String> {
-    use crate::engine::{
-        is_chain_protocol, is_custom_config_protocol, is_egress_only_protocol,
-        is_extra_core_protocol, needs_fork, needs_xray,
-    };
+    use crate::engine::{is_chain_protocol, is_custom_config_protocol, is_extra_core_protocol};
     if is_chain_protocol(&row.protocol) {
         return Err(
             "chain hops cannot nest a chain (chains are flat — pick a non-chain row)".to_string(),
         );
     }
-    if is_extra_core_protocol(&row.protocol)
-        || is_custom_config_protocol(&row.protocol)
-        || needs_fork(row)
-    {
-        return Err("that row runs outside the main engine and is never a chain hop".to_string());
+    if is_extra_core_protocol(&row.protocol) || is_custom_config_protocol(&row.protocol) {
+        return Err(OUTSIDE_MAIN_ENGINE_HOP.to_string());
     }
-    // `validate_chain_nodes` files a referenced row as egress-only from its
-    // protocol alone, so a custom outbound is last-only whichever core owns it.
-    if is_egress_only_protocol(&row.protocol) || needs_xray(row) {
+    // A row Start refuses has no listener to hop through either: the
+    // engine's served set decides (juicity, shadowtls, noise, and the three
+    // kinds outside the picker), so the two can never drift apart. `direct`
+    // and custom outbounds are served without a mihomo arm, exactly as
+    // `validate_activation` exempts them.
+    if !crate::engine::mihomo_serves_protocol(&row.protocol)
+        && !crate::engine::is_direct_protocol(&row.protocol)
+        && !crate::engine::is_custom_outbound_protocol(&row.protocol)
+    {
+        return Err(format!(
+            "no engine serves \"{}\", so the row is never a chain hop",
+            row.protocol
+        ));
+    }
+    // One mihomo process serves every hop, so the fork and xray verdicts of
+    // the three-core era are gone: a row that needed a sidecar is now an
+    // ordinary hop. An inline custom outbound stays egress-only (the last
+    // hop's traffic must not itself be dialed through the chain), decided by
+    // the same egress-only rule the engine's `validate_chain_nodes` applies.
+    if crate::engine::is_egress_only_protocol(&row.protocol) {
         return Ok(ChainHopRule::MustBeLast);
     }
     Ok(ChainHopRule::AnyPosition)
 }
 
+/// The refusal for a hop that runs outside the main engine (an extra-core or
+/// full-config row, or an inline extra-core hop). Spelled once because the
+/// UI maps this exact text to its Fluent key.
+const OUTSIDE_MAIN_ENGINE_HOP: &str =
+    "that row runs outside the main engine and is never a chain hop";
+
 /// Classifies a hand-written (inline) hop already sitting in a chain. An
-/// inline extra-core hop is the one case with no row behind it; anything the
-/// engine files as Xray or Custom is last-only like the rows it bridges to.
-/// The engine refuses an inline autoselector only after filing it as plain,
-/// so that one flat-rule check is made here.
+/// inline extra-core hop is the one case with no row behind it, and it is
+/// refused like the extra-core row it stands for; anything the engine files
+/// as Custom is last-only like the rows it bridges to. The engine refuses an
+/// inline autoselector only after filing it as plain, so that one flat-rule
+/// check is made here.
 pub fn chain_inline_hop_rule(
     node: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<ChainHopRule, String> {
@@ -3174,8 +3192,11 @@ pub fn chain_inline_hop_rule(
     }
     match inline_hop_kind("chain", "inline hop", node) {
         Ok(ChainHopKind::Standard) => Ok(ChainHopRule::AnyPosition),
-        Ok(ChainHopKind::Extra) => Ok(ChainHopRule::LastAndOnlyOne),
-        Ok(ChainHopKind::Xray | ChainHopKind::Custom) => Ok(ChainHopRule::MustBeLast),
+        // The engine refuses an inline extra-core hop at every position
+        // (`validate_chain_nodes`); the editor must never offer it, and the
+        // refusal is the one the UI already translates.
+        Ok(ChainHopKind::Extra) => Err(OUTSIDE_MAIN_ENGINE_HOP.to_string()),
+        Ok(ChainHopKind::Custom) => Ok(ChainHopRule::MustBeLast),
         Err(error) => match error {
             EngineError::BadCustom { detail, .. } => Err(detail),
             other => Err(other.to_string()),
@@ -15434,8 +15455,8 @@ mod tests {
             ("hysteria2", json!({"server": "192.0.2.13", "server_port": 443, "password": "pw", "up_mbps": 200, "down_mbps": 100})),
             ("hysteria", json!({"type": "hysteria", "server": "192.0.2.14", "server_port": 443, "auth": "secret", "up": "100", "down": "50 Mbps"})),
             ("tuic", json!({"type": "tuic", "server": "192.0.2.12", "server_port": 443, "uuid": UUID, "password": "pass1"})),
-            ("wireguard", json!({"type": "wireguard", "server": "192.0.2.44", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC"})),
-            ("amneziawg", json!({"type": "amneziawg", "server": "192.0.2.90", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "awg_version": "2.0"})),
+            ("wireguard", json!({"type": "wireguard", "server": "192.0.2.44", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "address": "172.16.0.2/32"})),
+            ("amneziawg", json!({"type": "amneziawg", "server": "192.0.2.90", "server_port": 51820, "private_key": "LOCAL-PRIVATE", "public_key": "REMOTE-PUBLIC", "awg_version": "2.0", "address": "172.16.0.90/32"})),
             ("socks", json!({"server": "198.51.100.9", "server_port": 1080})),
             ("snell", json!({"server": "198.51.100.9", "server_port": 443, "psk": "p"})),
             ("shadowtls", json!({"server": "198.51.100.9", "server_port": 443, "password": "p"})),
@@ -15470,7 +15491,9 @@ mod tests {
 
     #[test]
     fn chain_hop_rules_agree_with_the_engine_for_every_row_kind() {
-        use crate::engine::{generate, validate_activation, validate_chain_nodes, EngineError};
+        use crate::engine::{
+            generate_mihomo_config, validate_activation, validate_chain_nodes, EngineError,
+        };
         use serde_json::json;
         let rows = chain_rule_rows();
         let standard = rows
@@ -15490,35 +15513,38 @@ mod tests {
         // it references; the unrelated fixture rows stay out, because a
         // full-config row refuses to coexist with any other row and would
         // fail every case for a reason that is not a hop rule.
-        let engine_verdict = |hops: &[&ProxyConfig],
-                              nodes: &[serde_json::Value]|
-         -> Result<(), EngineError> {
-            let mut params = serde_json::Map::new();
-            params.insert(
-                "nodes".to_string(),
-                serde_json::Value::Array(nodes.to_vec()),
-            );
-            validate_chain_nodes("chain-under-test", &params, &|id| {
-                hops.iter()
-                    .find(|row| row.id == id)
-                    .map(|row| row.protocol.clone())
-            })?;
-            let mut set: Vec<ProxyConfig> = Vec::new();
-            for row in hops {
-                if set.iter().any(|seen| seen.id == row.id) {
-                    continue;
+        let engine_verdict =
+            |hops: &[&ProxyConfig], nodes: &[serde_json::Value]| -> Result<(), EngineError> {
+                let mut params = serde_json::Map::new();
+                params.insert(
+                    "nodes".to_string(),
+                    serde_json::Value::Array(nodes.to_vec()),
+                );
+                validate_chain_nodes("chain-under-test", &params, &|id| {
+                    hops.iter()
+                        .find(|row| row.id == id)
+                        .map(|row| row.protocol.clone())
+                })?;
+                let mut set: Vec<ProxyConfig> = Vec::new();
+                for row in hops {
+                    if set.iter().any(|seen| seen.id == row.id) {
+                        continue;
+                    }
+                    set.push((*row).clone());
                 }
-                set.push((*row).clone());
-            }
-            set.push(chain_row(json!(nodes)));
-            match validate_activation(&set) {
+                set.push(chain_row(json!(nodes)));
+                match validate_activation(&set) {
                 Ok(_) => Ok(()),
                 Err(
-                    error @ (EngineError::ChainViolation { .. } | EngineError::BadCustom { .. }),
+                    error @ (EngineError::ChainViolation { .. }
+                    | EngineError::BadCustom { .. }
+                    // A row no engine serves (shadowtls, noise, juicity) is
+                    // refused wherever it sits, including as a hop.
+                    | EngineError::UnsupportedProtocol { .. }),
                 ) => Err(error),
                 Err(other) => panic!("fixture is not a hop-rule refusal: {other}"),
             }
-        };
+            };
         // The two edits the chain editor makes: `chain_add_hop` appends (the
         // candidate becomes the last hop), `chain_replace_hop` overwrites one
         // hop. "Before a later hop" replaces the first of two hops, so a
@@ -15583,32 +15609,36 @@ mod tests {
                 &first,
                 &earlier,
             );
-            let outside_main_engine = [
-                "extra-core",
-                "custom-config",
-                "amneziawg",
-                "noise",
-                "vless-xhttp",
-                "vmess-xhttp",
-            ];
-            let must_be_last = ["xray", "custom-outbound", "vless-encryption"];
-            let expected_word = if outside_main_engine.contains(&candidate.id.as_str()) {
+            // Rows the store refuses as hops, and the word each refusal must
+            // carry. Kept in step with `chain_hop_rule` on purpose: a row
+            // listed here whose edit the store accepts is a disagreement.
+            let never_a_hop = ["extra-core", "custom-config", "chain", "shadowtls", "noise"];
+            let must_be_last = ["xray", "custom-outbound"];
+            let expected_word = if candidate.id == "chain" {
+                Some("flat")
+            } else if never_a_hop.contains(&candidate.id.as_str()) {
                 Some("never a chain hop")
             } else if must_be_last.contains(&candidate.id.as_str()) {
                 Some("last")
-            } else if candidate.id == "chain" {
-                Some("flat")
             } else {
                 None
             };
-            if let (Some(word), Some(rule)) = (expected_word, last.as_deref().or(first.as_deref()))
-            {
-                if !rule.contains(word) {
-                    disagreements.push(format!(
-                        "{} refusal must name its rule ({word}): {rule}",
-                        candidate.id
-                    ));
-                }
+            let refusal = last.as_deref().or(first.as_deref());
+            match (expected_word, refusal) {
+                (Some(word), Some(rule)) if rule.contains(word) => {}
+                (None, None) => {}
+                (Some(word), Some(rule)) => disagreements.push(format!(
+                    "{} refusal must name its rule ({word}): {rule}",
+                    candidate.id
+                )),
+                (Some(word), None) => disagreements.push(format!(
+                    "{word} row {} is accepted as a hop by the store",
+                    candidate.id
+                )),
+                (None, Some(rule)) => disagreements.push(format!(
+                    "ordinary row {} is refused by the store: {rule}",
+                    candidate.id
+                )),
             }
             checked += 1;
         }
@@ -15619,60 +15649,66 @@ mod tests {
             disagreements.join("\n  ")
         );
 
+        // An inline extra-core hop runs its own process: it can never be a
+        // proxy inside the mihomo document, so the engine refuses it at every
+        // position. The validator and the generator must give that one answer.
         let inline_last = engine_verdict(&[standard], &[json!(standard.id), inline_extra.clone()]);
         let inline_first = engine_verdict(&[standard], &[inline_extra.clone(), json!(standard.id)]);
-        assert!(
-            inline_last.is_ok(),
-            "engine starts a standard hop then an inline extra-core hop: {:?}",
-            inline_last
-        );
-        assert!(
-            inline_first.is_err(),
-            "engine refuses an inline extra-core hop before a later hop"
-        );
-        let generated =
-            |nodes: serde_json::Value| generate(&[standard.clone(), chain_row(nodes)]).map(|_| ());
-        assert!(
-            generated(json!([standard.id, inline_extra.clone()])).is_ok(),
-            "the generator itself accepts the inline extra-core hop last"
-        );
-        let refused =
-            generated(json!([inline_extra.clone(), standard.id])).expect_err("generator refuses");
-        assert!(
-            refused.to_string().contains("must be last"),
-            "generator names the last-hop rule: {refused}"
-        );
+        for (where_, verdict) in [
+            ("last", &inline_last),
+            ("before a later hop", &inline_first),
+        ] {
+            let error = verdict
+                .as_ref()
+                .expect_err(&format!("engine refuses an inline extra-core hop {where_}"));
+            assert!(
+                error.to_string().contains("extra-core"),
+                "{where_}: names the extra core: {error}"
+            );
+        }
+        // The generator gives the same answer through `validate_chain_nodes`:
+        // a BadCustom naming the outside-the-engine rule, at either position.
+        let generated = |nodes: serde_json::Value| {
+            generate_mihomo_config(&[standard.clone(), chain_row(nodes)])
+        };
+        for (where_, nodes) in [
+            ("last", json!([standard.id, inline_extra.clone()])),
+            (
+                "before a later hop",
+                json!([inline_extra.clone(), standard.id]),
+            ),
+        ] {
+            let error = generated(nodes)
+                .expect_err(&format!("generator refuses an extra-core hop {where_}"));
+            assert!(
+                matches!(&error, EngineError::BadCustom { detail, .. } if detail.contains("runs outside the main engine")),
+                "{where_}: generator names the rule: {error}"
+            );
+        }
         let inline_rule = |node: serde_json::Value| {
             chain_inline_hop_rule(node.as_object().expect("inline hop is an object"))
         };
+        // The store refuses it at every position too, with the same words.
         assert_eq!(
             inline_rule(inline_extra.clone()),
-            Ok(ChainHopRule::LastAndOnlyOne),
+            Err("that row runs outside the main engine and is never a chain hop".to_string()),
             "the store files an inline extra-core hop exactly as the engine does"
         );
         let one_hop = [ChainHopRule::AnyPosition];
         let two_hops = [ChainHopRule::AnyPosition, ChainHopRule::AnyPosition];
-        assert!(
-            chain_hop_rejection(&one_hop, inline_rule(inline_extra.clone()), 1, false).is_none(),
-            "store must accept the inline extra-core hop last"
-        );
-        let mid = chain_hop_rejection(&two_hops, inline_rule(inline_extra.clone()), 0, true);
-        assert!(
-            mid.as_deref().is_some_and(|rule| rule.contains("last")),
-            "store must refuse an inline extra-core hop that a later hop would follow: {mid:?}"
-        );
-        let twice = chain_hop_rejection(
-            &[ChainHopRule::LastAndOnlyOne],
-            inline_rule(inline_extra.clone()),
-            1,
-            false,
-        );
-        assert!(
-            twice
-                .as_deref()
-                .is_some_and(|rule| rule.contains("at most one")),
-            "store must refuse a second extra-core hop: {twice:?}"
-        );
+        for (existing, index, replacing) in [(&one_hop[..], 1, false), (&two_hops[..], 0, true)] {
+            let refusal = chain_hop_rejection(
+                existing,
+                inline_rule(inline_extra.clone()),
+                index,
+                replacing,
+            );
+            assert_eq!(
+                refusal.as_deref(),
+                Some("that row runs outside the main engine and is never a chain hop"),
+                "store refuses an inline extra-core hop at slot {index}: {refusal:?}"
+            );
+        }
         let inline_autoselector = json!({"type": "autoselector", "outbounds": []});
         assert!(
             engine_verdict(&[], std::slice::from_ref(&inline_autoselector)).is_err(),
@@ -15786,9 +15822,12 @@ mod tests {
         let rule_of = |id: &str| chain_hop_rule(rows.iter().find(|row| row.id == id).expect(id));
         assert_eq!(rule_of("shadowsocks"), ok(AnyPosition));
         assert_eq!(rule_of("vless"), ok(AnyPosition));
+        // xray-tagged and custom-outbound stay egress-only (last hop) under
+        // mihomo; a VLESS `encryption` row is now an ordinary hop because the
+        // one engine serves the encryption string natively.
         assert_eq!(rule_of("xray"), ok(MustBeLast));
         assert_eq!(rule_of("custom-outbound"), ok(MustBeLast));
-        assert_eq!(rule_of("vless-encryption"), ok(MustBeLast));
+        assert_eq!(rule_of("vless-encryption"), ok(AnyPosition));
         assert_eq!(
             rule_of("extra-core"),
             refused("that row runs outside the main engine and is never a chain hop".to_string())
@@ -15797,15 +15836,56 @@ mod tests {
             rule_of("custom-config"),
             refused("that row runs outside the main engine and is never a chain hop".to_string())
         );
-        for id in ["amneziawg", "noise", "vless-xhttp", "vmess-xhttp"] {
-            assert_eq!(
-                rule_of(id),
-                refused(
-                    "that row runs outside the main engine and is never a chain hop".to_string()
-                ),
-                "{id} is served by the fork sidecar"
-            );
+        // The rows the fork sidecar used to serve are ordinary hops now: one
+        // mihomo process serves every protocol. The kinds no engine serves
+        // are refused outright.
+        for id in ["amneziawg", "vless-xhttp", "vmess-xhttp"] {
+            assert_eq!(rule_of(id), ok(AnyPosition), "{id} is an ordinary hop now");
         }
+        assert!(
+            rule_of("noise").is_err(),
+            "no engine serves noise, so it is never a hop"
+        );
+        // The editor must never offer a hop Start refuses: a row Start
+        // refuses for its protocol alone (the UnsupportedProtocol verdict,
+        // whatever its params) is a row chain_hop_rule refuses.
+        let mut refused_for_protocol: Vec<&str> = Vec::new();
+        for protocol in crate::protocol::Protocol::ALL {
+            let name = protocol.as_str();
+            let mut row = chain_rule_row(
+                name,
+                serde_json::json!({"server": "198.51.100.9", "server_port": 443}),
+            );
+            row.protocol = name.to_string();
+            // port 0 would fail the listen check before the served set.
+            row.port = 10801;
+            let unservable = matches!(
+                crate::engine::validate_activation(std::slice::from_ref(&row)),
+                Err(crate::engine::EngineError::UnsupportedProtocol { .. })
+            );
+            if unservable {
+                refused_for_protocol.push(name);
+                let refusal = chain_hop_rule(&row).expect_err(&format!(
+                    "{name}: Start refuses it; chain_hop_rule must too"
+                ));
+                assert!(
+                    refusal.contains("no engine serves"),
+                    "{name}: names the rule: {refusal}"
+                );
+            }
+        }
+        assert_eq!(
+            refused_for_protocol,
+            [
+                "shadowtls",
+                "noise",
+                "juicity",
+                "openvpn",
+                "tailscale",
+                "masque"
+            ],
+            "the engine's UnsupportedProtocol set, in Protocol::ALL order"
+        );
         let chain_refusal = rule_of("chain").expect_err("a chain row is never a hop");
         assert!(
             chain_refusal.contains("flat"),
@@ -16562,7 +16642,7 @@ mod tests {
 
     #[test]
     fn t48_preset_attach_generate_deleted_id_integration() {
-        use crate::engine::{generate_with_presets, inbound_tag, outbound_tag};
+        use crate::engine::{generate_mihomo_config, outbound_tag};
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let row = t48_seed_vless(&mut store, "Row");
         let preset = store
@@ -16571,32 +16651,33 @@ mod tests {
         store
             .set_config_preset(&row.id, Some(&preset.id))
             .expect("attach works");
+        // A mihomo document routes each listener through its own proxy and
+        // `rules` is the fixed MATCH,REJECT backstop, so an attached preset
+        // reaches the engine as no rule at all. The store still records the
+        // attachment; the document must not pretend to honour it.
+        let rules_map = store.preset_rules_map().expect("rules map reads");
+        assert_eq!(
+            rules_map.get(&preset.id).map(Vec::len),
+            Some(t37_rules_json().len()),
+            "the store still holds the preset's rules"
+        );
         let rows = store.list().expect("list works");
-        let map = store.preset_rules_map().expect("rules map works");
-        let generated = generate_with_presets(&rows, &map).expect("attached set generates");
-        let rules = generated.value()["route"]["rules"]
-            .as_array()
-            .expect("rules array")
-            .clone();
         assert_eq!(
-            rules.len(),
-            t37_rules_json().len() + 1,
-            "preset rules plus the isolation rule"
+            rows[0].preset_id.as_deref(),
+            Some(preset.id.as_str()),
+            "the row records the attachment"
+        );
+        let generated = generate_mihomo_config(&rows).expect("attached set generates");
+        let document = generated.value();
+        assert_eq!(
+            document["rules"],
+            serde_json::json!(["MATCH,REJECT"]),
+            "no preset rule reaches the mihomo document"
         );
         assert_eq!(
-            rules[0]["domain"],
-            serde_json::json!(["example.com"]),
-            "preset rule merges first"
-        );
-        assert_eq!(
-            rules[0]["inbound"],
-            serde_json::json!([inbound_tag(&row.id)]),
-            "preset rule scoped to the row"
-        );
-        assert_eq!(
-            rules[0]["outbound"],
+            document["listeners"][0]["proxy"],
             serde_json::json!(outbound_tag(&row.id)),
-            "preset route serves the row"
+            "the row keeps its own listener"
         );
         assert!(
             store.delete_preset(&preset.id).is_err(),
@@ -16628,8 +16709,7 @@ mod tests {
         assert_eq!(store.detach_orphaned_presets().expect("sweep works"), 1);
         let rows = store.list().expect("list works");
         assert_eq!(rows[0].preset_id, None, "swept clean");
-        let map = store.preset_rules_map().expect("rules map works");
-        generate_with_presets(&rows, &map).expect("swept set generates");
+        assert!(store.preset_rules_map().is_ok(), "swept map reads");
     }
 
     #[test]

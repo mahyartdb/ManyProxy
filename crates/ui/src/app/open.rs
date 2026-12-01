@@ -6,8 +6,7 @@ use crate::*;
 use crate::app::columns::ColumnsSheetBody;
 use gpui_kit::component::list::ListState;
 
-pub const SING_BOX_RELEASES_URL: &str = "https://github.com/SagerNet/sing-box/releases";
-pub const XRAY_RELEASES_URL: &str = "https://github.com/XTLS/Xray-core/releases";
+pub const MIHOMO_RELEASES_URL: &str = "https://github.com/MetaCubeX/mihomo/releases";
 
 /// F10: the footer hint the palette carries, in one place so the test pins the
 /// same string the user reads.
@@ -481,7 +480,7 @@ impl AppView {
 
     /// F4: the missing-core hint needs somewhere actionable after its toast
     /// hides. No markdown viewer exists in the kit, so this dialog renders
-    /// `docs/user/cores.md`'s three facts in place, with the project pages one
+    /// `docs/user/cores.md`'s facts in place, with the project page one
     /// browser-open away — the same affordance the update dialog uses.
     pub fn open_cores_help_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         open_app_dialog(window, cx, move |dialog: Dialog, _, cx| {
@@ -492,33 +491,14 @@ impl AppView {
                 .flex_col()
                 .gap_2()
                 .text_sm()
-                .child(t!(
-                    "cores-body",
-                    stock = engine_binary_file_name(),
-                    fork = fork_binary_file_name(),
-                    xray = xray_binary_file_name(),
-                ))
+                .child(t!("cores-body", engine = engine_binary_file_name(),))
                 .child(
-                    Button::new("cores-help-open-sing-box")
+                    Button::new("cores-help-open-mihomo")
                         .small()
-                        .label(t!("cores-open-singbox"))
-                        .tooltip(t!("cores-open-singbox-tip", url = SING_BOX_RELEASES_URL))
+                        .label(t!("cores-open-mihomo"))
+                        .tooltip(t!("cores-open-mihomo-tip", url = MIHOMO_RELEASES_URL))
                         .on_click({
-                            let url = SING_BOX_RELEASES_URL.to_string();
-                            move |_, window, cx| {
-                                if let Err(why) = open_release_in_browser(&url) {
-                                    window.push_notification(Notification::error(why), cx);
-                                }
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("cores-help-open-xray")
-                        .small()
-                        .label(t!("cores-open-xray"))
-                        .tooltip(t!("cores-open-xray-tip", url = XRAY_RELEASES_URL))
-                        .on_click({
-                            let url = XRAY_RELEASES_URL.to_string();
+                            let url = MIHOMO_RELEASES_URL.to_string();
                             move |_, window, cx| {
                                 if let Err(why) = open_release_in_browser(&url) {
                                     window.push_notification(Notification::error(why), cx);
@@ -2097,6 +2077,18 @@ impl AppView {
                     .text_sm()
                     .child(preset_summary_text(Some(presets.len()))),
             );
+            // The engine does not apply preset rules. The presets and their
+            // attach relationships are kept, so the surfaces say the preset
+            // has no effect rather than let "attached" read as "applied".
+            body = body.child(
+                div()
+                    .id("preset-manager-not-applied-note")
+                    .test_support()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .aria_label(t!("preset-not-applied-note"))
+                    .child(t!("preset-not-applied-note")),
+            );
             if presets.is_empty() {
                 body = body.child(t!("preset-manager-empty"));
             }
@@ -2224,7 +2216,7 @@ impl AppView {
         };
         let commit: DialogCommit = Rc::new(|_, _| true);
         let commit_key = commit.clone();
-        open_app_dialog(window, cx, move |dialog: Dialog, _, _| {
+        open_app_dialog(window, cx, move |dialog: Dialog, _, cx| {
             let commit_key = commit_key.clone();
             let commit_click = commit.clone();
             let mut body = div().flex().flex_col().gap_2();
@@ -2269,6 +2261,15 @@ impl AppView {
                         )),
                 );
             }
+            body = body.child(
+                div()
+                    .id("preset-attach-not-applied-note")
+                    .test_support()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .aria_label(t!("preset-not-applied-note"))
+                    .child(t!("preset-not-applied-note")),
+            );
             if presets.is_empty() {
                 body = body.child(t!("preset-attach-empty"));
             }

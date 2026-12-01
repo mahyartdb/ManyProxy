@@ -348,14 +348,14 @@ fn about_body_carries_version_sidecars_paths_shortcuts() {
     let body = manyproxy_ui::about_body(
         "0.1.0",
         "abc123",
-        &["sing-box.exe: found (app dir)".to_string()],
+        &["mihomo.exe: found (app dir)".to_string()],
         "C:\\data\\library.db",
         "C:\\data\\manyproxy-export.json",
     );
     for needle in [
         "0.1.0",
         "abc123",
-        "sing-box.exe",
+        "mihomo.exe",
         "library.db",
         "manyproxy-export.json",
         "F5",
@@ -4617,19 +4617,13 @@ fn t07_chain_page_paints_empty_and_rules(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(
         accepted,
-        vec!["add a", "add f", "add e"],
-        "an ordinary row lands anywhere; an Xray-served row lands as the last hop"
+        vec!["add d", "add a", "add f", "add e"],
+        "ordinary rows (amneziawg now included) land anywhere; an xray row is last-only"
     );
     assert_eq!(
         refused,
-        vec![
-            "add b",
-            "add c",
-            "add d",
-            "replace 1 with c",
-            "replace 0 with e"
-        ],
-        "chain, extra-core and AmneziaWG rows are never hops; an Xray-served row is last-only"
+        vec!["add b", "add c", "replace 1 with c", "replace 0 with e"],
+        "chain and extra-core rows are never hops; an out-of-range or non-last egress row is refused"
     );
     for (what, _, toasts) in &outcomes {
         assert_eq!(
@@ -4641,6 +4635,7 @@ fn t07_chain_page_paints_empty_and_rules(cx: &mut TestAppContext) {
     assert_eq!(
         final_hops,
         vec![
+            serde_json::json!("d"),
             serde_json::json!("a"),
             serde_json::json!("f"),
             serde_json::json!("e"),
@@ -4652,13 +4647,14 @@ fn t07_chain_page_paints_empty_and_rules(cx: &mut TestAppContext) {
         vec![
             manyproxy_ui::ChainHopRule::AnyPosition,
             manyproxy_ui::ChainHopRule::AnyPosition,
+            manyproxy_ui::ChainHopRule::AnyPosition,
             manyproxy_ui::ChainHopRule::MustBeLast,
         ],
         "existing hops carry the same rule the candidate was judged by"
     );
     assert_eq!(
         manyproxy_ui::chain_hop_label(&final_hops[0], 0, &library.borrow()),
-        "1. VlessOne (vless)"
+        "1. AwgOne (amneziawg)"
     );
 }
 
@@ -4717,14 +4713,15 @@ fn chain_refusal_toasts_say_why_in_the_users_language() {
 }
 
 #[gpui_kit::test]
-fn chain_fork_served_rows_are_refused_as_hops_with_a_warning(cx: &mut TestAppContext) {
+fn chain_former_fork_rows_are_ordinary_hops(cx: &mut TestAppContext) {
     use manyproxy_ui::{ChainHopRule, ChainLibraryEntry};
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let store = Store::open_in_memory().expect("in-memory store opens");
     let (view, cx) = mount_view(store, cx);
     let awg = t07_chain_row("awg", "AwgOne", "amneziawg", r#"{"awg_version":"2.0"}"#);
-    // A plain `vless` protocol string: only its transport says it runs on the fork.
+    // A plain `vless` protocol string: only its transport says it ran on the fork
+    // core once; under mihomo both are ordinary hops.
     let xhttp = t07_chain_row(
         "xhttp",
         "XhttpOne",
@@ -4745,13 +4742,10 @@ fn chain_fork_served_rows_are_refused_as_hops_with_a_warning(cx: &mut TestAppCon
     ]));
     let hops: Rc<RefCell<Vec<serde_json::Value>>> = Rc::new(RefCell::new(Vec::new()));
 
-    for entry in library.borrow().iter().take(2) {
+    for entry in library.borrow().iter() {
         assert!(
-            entry
-                .rule
-                .as_ref()
-                .is_err_and(|rule| rule.contains("never a chain hop")),
-            "{} ({}) is never a hop: {:?}",
+            entry.rule.as_ref().is_ok(),
+            "{} ({}) is an ordinary hop now: {:?}",
             entry.name,
             entry.protocol,
             entry.rule
@@ -4767,29 +4761,26 @@ fn chain_fork_served_rows_are_refused_as_hops_with_a_warning(cx: &mut TestAppCon
             )
         })
     });
-    let mut refused_toasts = Vec::new();
-    for id in ["awg", "xhttp"] {
+    let mut picks = Vec::new();
+    for id in ["awg", "xhttp", "plain"] {
         let before = notification_count(cx);
         let accepted = cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.chain_add_hop(&hops, &library, &pick, id, window, cx)
             })
         });
-        refused_toasts.push((id, accepted, notification_count(cx) - before));
+        picks.push((id, accepted, notification_count(cx) - before));
     }
     assert_eq!(
-        refused_toasts,
-        vec![("awg", false, 1), ("xhttp", false, 1)],
-        "each fork-served row is refused as a hop with exactly one warning toast"
-    );
-    assert!(
-        hops.borrow().is_empty(),
-        "a refused pick leaves the chain untouched: {:?}",
-        hops.borrow()
+        picks,
+        vec![("awg", true, 1), ("xhttp", true, 1), ("plain", true, 1)],
+        "each former fork-served row is accepted as an ordinary hop, with one toast"
     );
     assert_eq!(
-        manyproxy_ui::chain_existing_rules(&hops.borrow(), &library.borrow()),
-        Vec::<ChainHopRule>::new()
+        hops.borrow().len(),
+        3,
+        "all three picks land in the chain: {:?}",
+        hops.borrow()
     );
 }
 
@@ -5256,7 +5247,7 @@ fn about_body_renders_line_breaks() {
     let body = manyproxy_ui::about_body(
         "0.1.0",
         "abc123",
-        &["sing-box.exe: found (app dir)".to_string()],
+        &["mihomo.exe: found (app dir)".to_string()],
         "C:\\data\\library.db",
         "C:\\data\\manyproxy-export.json",
     );

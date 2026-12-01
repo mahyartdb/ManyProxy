@@ -1241,6 +1241,55 @@ fn presets_dialog_opens_with_footer(cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// The one-engine truth: an attached routing preset is kept but not applied,
+/// and both surfaces that offer attaching say so.
+#[gpui_kit::test]
+fn preset_surfaces_say_attached_presets_are_not_applied(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    let row = store.add(seed_input("Work")).expect("seed works");
+    store
+        .create_preset(
+            "ads",
+            "manual",
+            None,
+            &[serde_json::json!({"action": "block"})],
+        )
+        .expect("preset seeds");
+    let (view, cx) = mount_view(store, cx);
+
+    // The Routing presets manager carries the note near its inventory.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_presets_dialog(window, cx));
+    });
+    paint_dialog_open(cx);
+    assert_painted(cx, "preset-manager-not-applied-note");
+    assert_eq!(
+        label_of("preset-manager-not-applied-note", cx),
+        "Attached routing presets are not applied by the mihomo engine — each config always uses its own connection. The presets are kept so they can be used again later.",
+        "the manager names the engine that ignores attached presets"
+    );
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+    cx.run_until_parked();
+
+    // The attach dialog carries the same note where Attach is offered.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let config = view.row_config(&row.id).expect("row reads");
+            view.open_preset_attach_dialog(config.clone(), vec![config.id.clone()], window, cx);
+        });
+    });
+    paint_dialog_open(cx);
+    assert_painted(cx, "preset-attach-not-applied-note");
+    assert_eq!(
+        label_of("preset-attach-not-applied-note", cx),
+        "Attached routing presets are not applied by the mihomo engine — each config always uses its own connection. The presets are kept so they can be used again later.",
+        "the attach dialog states the no-op before the Attach click"
+    );
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+}
+
 #[test]
 fn appearance_mapping_and_summaries() {
     use gpui_kit::component::ThemeMode;
@@ -1622,8 +1671,9 @@ fn k9_maintenance_grid_is_two_by_two(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.close_all_dialogs(cx));
 }
 
-/// K9/A7-5: Engine rows are lean summaries (`sing-box · ready`) with one
+/// K9/A7-5: the one engine row is a lean summary (`mihomo · ready`) with one
 /// `Details` tooltip carrying the full path; no path line, no timer jargon.
+/// The fork and xray rows from the three-engine installs are gone.
 #[gpui_kit::test]
 fn k9_engine_rows_are_lean_summaries(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -1635,36 +1685,40 @@ fn k9_engine_rows_are_lean_summaries(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| view.open_settings_dialog(window, cx));
     });
     paint_dialog_open(cx);
-    scroll_settings_into_view(cx, "settings-row-engine-xray");
+    scroll_settings_into_view(cx, "settings-row-engine-mihomo");
 
-    for (row, name) in [
-        ("settings-row-engine-sing-box", "sing-box"),
-        ("settings-row-engine-sing-box-awg", "sing-box-awg"),
-        ("settings-row-engine-xray", "xray"),
-    ] {
-        assert_painted(cx, row);
-        assert_painted(cx, &format!("settings-engine-details-{name}"));
-        assert_painted(cx, &format!("settings-engine-summary-{name}"));
-        let height = cx.update(|window, _| window.find(row).bounds().size.height);
-        assert!(
-            height <= px(40.),
-            "{name}'s row is one lean line, not a path block: {height:?}"
-        );
-    }
+    assert_painted(cx, "settings-row-engine-mihomo");
+    assert_painted(cx, "settings-engine-details-mihomo");
+    assert_painted(cx, "settings-engine-summary-mihomo");
+    let height = cx.update(|window, _| {
+        window
+            .find("settings-row-engine-mihomo")
+            .bounds()
+            .size
+            .height
+    });
+    assert!(
+        height <= px(40.),
+        "mihomo's row is one lean line, not a path block: {height:?}"
+    );
+    // The removed fork and xray rows must not come back.
+    assert_absent(cx, "settings-row-engine-sing-box".to_string());
+    assert_absent(cx, "settings-row-engine-sing-box-awg".to_string());
+    assert_absent(cx, "settings-row-engine-xray".to_string());
     assert_absent(cx, "settings-ticks".to_string());
 
     use manyproxy_ui::app::settings::{engine_details_tooltip, engine_summary};
-    assert_eq!(engine_summary("sing-box", true), "sing-box · ready");
-    assert_eq!(engine_summary("xray", false), "xray · not found");
+    assert_eq!(engine_summary("mihomo", true), "mihomo · ready");
+    assert_eq!(engine_summary("mihomo", false), "mihomo · not found");
     let ready = engine_details_tooltip(
-        "sing-box",
-        Some(std::path::Path::new(r"C:\Apps\ManyProxy\sing-box.exe")),
+        "mihomo",
+        Some(std::path::Path::new(r"C:\Apps\ManyProxy\mihomo.exe")),
     );
     assert!(
-        ready.contains(r"C:\Apps\ManyProxy\sing-box.exe"),
+        ready.contains(r"C:\Apps\ManyProxy\mihomo.exe"),
         "Details carries the full path: {ready}"
     );
-    let missing = engine_details_tooltip("xray", None);
+    let missing = engine_details_tooltip("mihomo", None);
     assert!(
         missing.contains("PATH is never searched"),
         "a missing engine states the lookup rule: {missing}"
@@ -1984,7 +2038,7 @@ fn window_corner_choice_persists_and_paints_in_settings(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn attached_start_serves_preset_rules_first(cx: &mut TestAppContext) {
+fn attached_preset_starts_and_the_document_stays_listener_pinned(cx: &mut TestAppContext) {
     use manyproxy_ui::engine::EngineController;
 
     cx.update(gpui_kit::init);
@@ -2015,7 +2069,7 @@ fn attached_start_serves_preset_rules_first(cx: &mut TestAppContext) {
         .set_config_preset(&row.id, Some(&preset.id))
         .expect("attach works");
     let (view, cx) = mount_view(store, cx);
-    let (engine, stock, _, _, _) = EngineController::fake_quartet();
+    let (engine, stock) = EngineController::fake();
     cx.update(|_, cx| {
         view.update(cx, |view, _| {
             view.engine = engine;
@@ -2037,13 +2091,26 @@ fn attached_start_serves_preset_rules_first(cx: &mut TestAppContext) {
     let served: serde_json::Value =
         serde_json::from_str(&stock.last_config().expect("sidecar served a config"))
             .expect("served JSON parses");
-    let rules = served["route"]["rules"].as_array().expect("rules array");
-    assert_eq!(rules.len(), 2, "preset rule + isolation, got {rules:?}");
-    assert_eq!(rules[0]["action"], serde_json::json!("route"));
-    assert_eq!(rules[0]["domain"], serde_json::json!(["example.com"]));
+    // mihomo routes each listener through its own proxy; a routing preset
+    // cannot reshape that, and none of the forbidden sections appear.
+    assert_eq!(
+        served["listeners"]
+            .as_array()
+            .expect("listeners array")
+            .len(),
+        1
+    );
     assert!(
-        rules[1].get("domain").is_none(),
-        "isolation closes the table"
+        served["listeners"][0]["proxy"]
+            .as_str()
+            .expect("listener pins its proxy")
+            .starts_with("out-"),
+        "the listener names the row's proxy"
+    );
+    assert_eq!(served["rules"], serde_json::json!(["MATCH,REJECT"]));
+    assert!(
+        served.get("route").is_none(),
+        "no engine route block in the mihomo document"
     );
 }
 
@@ -5954,12 +6021,16 @@ fn f04_last_engine_error_paints_after_the_toast(cx: &mut TestAppContext) {
 fn f04_missing_binary_error_carries_the_install_hint() {
     use manyproxy_ui::engine::EngineError;
     let error = EngineError::MissingBinary {
-        binary: "sing-box.exe".to_string(),
+        binary: "mihomo.exe".to_string(),
         searched: "C:\\app".to_string(),
     };
     let text = error.to_string();
     assert!(text.contains("engine binary not found"), "{text}");
-    assert!(text.contains("install sing-box"), "{text}");
+    assert!(text.contains("install mihomo"), "{text}");
+    assert!(
+        !text.contains("sing-box"),
+        "the hint names the one engine the app ships: {text}"
+    );
     assert!(
         text.contains("never downloads executables silently"),
         "{text}"
@@ -5987,8 +6058,10 @@ fn f04_settings_offer_the_core_guide(cx: &mut TestAppContext) {
     cx.run_until_parked();
     paint_dialog_open(cx);
     assert_painted(cx, "cores-help-body");
-    assert_painted(cx, "cores-help-open-sing-box");
-    assert_painted(cx, "cores-help-open-xray");
+    assert_painted(cx, "cores-help-open-mihomo");
+    // The removed per-core buttons must not come back.
+    assert_absent(cx, "cores-help-open-sing-box".to_string());
+    assert_absent(cx, "cores-help-open-xray".to_string());
     assert_painted(cx, "cores-help-dialog-close");
 }
 
@@ -9829,15 +9902,21 @@ fn t80_runtime_stats_render_per_shard(cx: &mut TestAppContext) {
         "console-runtime-stat-0",
         "console-runtime-stat-8",
         "console-runtime-shards",
-        "shard-stat-stock",
-        "shard-label-stock",
-        "shard-chart-stock",
-        "shard-caption-fork",
+        "shard-stat-mihomo",
+        "shard-caption-mihomo",
         "shard-caption-extra-0",
     ] {
         assert!(
             cx.update(|window, _| window.try_find(id).is_some()),
             "{id} paints in the console's Runtime group"
+        );
+    }
+    // A shard row is captioned or carries figures, never both: the mihomo row
+    // is captioned here, so its label and chart ids must not paint.
+    for id in ["shard-label-mihomo", "shard-chart-mihomo"] {
+        assert!(
+            cx.update(|window, _| window.try_find(id).is_none()),
+            "{id} yields to the caption on the same row"
         );
     }
     // Content, not just presence: the lines read their figures from the

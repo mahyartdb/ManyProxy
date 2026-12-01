@@ -4057,22 +4057,18 @@ mod tests {
             identity_key: None,
             preset_id: None,
         };
-        assert!(
-            crate::engine::needs_fork(&row),
-            "AWG rows route to the fork core"
-        );
-        let generated = crate::engine::generate(std::slice::from_ref(&row))
+        let generated = crate::engine::generate_mihomo_config(std::slice::from_ref(&row))
             .expect("live AWG row passes the version matrix");
-        let endpoints = generated.value()["endpoints"]
+        let proxies = generated.value()["proxies"]
             .as_array()
-            .expect("endpoints array")
+            .expect("proxies array")
             .clone();
-        assert_eq!(endpoints.len(), 1);
-        assert_eq!(endpoints[0]["type"], serde_json::json!("wireguard"));
-
-        assert_eq!(endpoints[0]["jc"], serde_json::json!(5));
-        assert_eq!(endpoints[0]["jmin"], serde_json::json!(30));
-        assert_eq!(endpoints[0]["jmax"], serde_json::json!(1000));
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0]["type"], serde_json::json!("wireguard"));
+        let option = &proxies[0]["amnezia-wg-option"];
+        assert_eq!(option["jc"], serde_json::json!(5));
+        assert_eq!(option["jmin"], serde_json::json!(30));
+        assert_eq!(option["jmax"], serde_json::json!(1000));
     }
 
     #[test]
@@ -6112,6 +6108,8 @@ mod tests {
             "socks://user:pass@192.0.2.20:1080#socks-one",
             "http://user:pass@192.0.2.21:8080#http-one",
             "snell://psk-secret@192.0.2.23:8388?version=4#snell-one",
+            // shadowtls imports but no core serves it (mihomo has no such
+            // outbound type), so it commits and is refused at Start.
             "shadowtls://shadowpw@192.0.2.24:443?sni=example.com&version=3#st-one",
             "naive+https://user:pass@192.0.2.25:8443#naive-one",
             "hysteria2://letmein@192.0.2.26:8443?sni=example.com#hy2-one",
@@ -6125,15 +6123,37 @@ mod tests {
         assert_eq!(outcome.imported, 6, "all six commit");
         let rows = store.list().expect("list works");
         assert_eq!(rows.len(), 6);
-        let generated = crate::engine::generate(&rows).expect("all six generate");
-        let outbounds = generated.value()["outbounds"]
+        // shadowtls commits like the rest, and Start refuses it: mihomo has
+        // no such outbound type. Pinned, not filtered away.
+        let shadowtls = rows
+            .iter()
+            .find(|row| row.protocol == "shadowtls")
+            .expect("shadowtls committed");
+        let refused = crate::engine::validate_activation(std::slice::from_ref(shadowtls))
+            .expect_err("Start refuses shadowtls");
+        assert!(
+            matches!(
+                refused,
+                crate::engine::EngineError::UnsupportedProtocol { .. }
+            ),
+            "typed refusal naming the protocol: {refused}"
+        );
+        let served: Vec<crate::store::ProxyConfig> = rows
+            .iter()
+            .filter(|row| row.protocol != "shadowtls")
+            .cloned()
+            .collect();
+        assert_eq!(served.len(), 5, "the other five are served");
+        let generated = crate::engine::generate_mihomo_config(&served).expect("five generate");
+        let proxies = generated.value()["proxies"]
             .as_array()
-            .expect("outbounds")
+            .expect("proxies")
             .clone();
-        for want in ["socks", "http", "snell", "shadowtls", "naive", "hysteria2"] {
+        assert_eq!(proxies.len(), 5, "one proxy per served row");
+        for want in ["socks5", "http", "snell", "hysteria2"] {
             assert!(
-                outbounds.iter().any(|node| node["type"] == want),
-                "native {want} outbound present"
+                proxies.iter().any(|node| node["type"] == want),
+                "native {want} proxy present"
             );
         }
         assert!(
@@ -6419,19 +6439,20 @@ mod tests {
             !params.as_object().expect("object").contains_key("ws-opts"),
             "empty parent key must not leak: {params}"
         );
-        let generated = crate::engine::generate(std::slice::from_ref(&row_of(config, 10801)))
-            .expect("clash ws row generates without a leaked parent");
-        let node = generated.value()["outbounds"]
+        let generated =
+            crate::engine::generate_mihomo_config(std::slice::from_ref(&row_of(config, 10801)))
+                .expect("clash ws row generates without a leaked parent");
+        let node = generated.value()["proxies"]
             .as_array()
-            .expect("outbounds")
+            .expect("proxies")
             .iter()
             .find(|node| node["type"] == serde_json::json!("vless"))
-            .expect("vless egress")
+            .expect("vless proxy")
             .clone();
-        assert_eq!(node["transport"]["type"], serde_json::json!("ws"));
-        assert_eq!(node["transport"]["path"], serde_json::json!("/p"));
+        assert_eq!(node["network"], serde_json::json!("ws"));
+        assert_eq!(node["ws-opts"]["path"], serde_json::json!("/p"));
         assert_eq!(
-            node["transport"]["headers"]["Host"],
+            node["ws-opts"]["headers"]["Host"],
             serde_json::json!("h.example.com")
         );
 
@@ -6440,7 +6461,7 @@ mod tests {
             r#"{"type":"vless","server":"1.2.3.4","server_port":443,"uuid":"<UUID>","ws-opts":""}"#
                 .replace("<UUID>", UUID)
                 .into();
-        let error = crate::engine::generate(std::slice::from_ref(&leaky))
+        let error = crate::engine::generate_mihomo_config(std::slice::from_ref(&leaky))
             .expect_err("an unmapped parent key is a named error, not a silent leak");
         assert!(
             error.to_string().contains("ws-opts"),
@@ -6490,16 +6511,17 @@ mod tests {
         assert_eq!(params["up"], "100");
         assert_eq!(params["down"], "50");
 
-        let generated = crate::engine::generate(std::slice::from_ref(&row_of(&config, 10802)))
-            .expect("hy1 row generates with folded speed keys");
-        let node = generated.value()["outbounds"]
+        let generated =
+            crate::engine::generate_mihomo_config(std::slice::from_ref(&row_of(&config, 10802)))
+                .expect("hy1 row generates with folded speed keys");
+        let node = generated.value()["proxies"]
             .as_array()
-            .expect("outbounds")
+            .expect("proxies")
             .iter()
             .find(|node| node["type"] == serde_json::json!("hysteria"))
-            .expect("hysteria egress")
+            .expect("hysteria proxy")
             .clone();
-        assert_eq!(node["auth_str"], serde_json::json!("pw"));
+        assert_eq!(node["auth-str"], serde_json::json!("pw"));
         assert_eq!(node["up"], serde_json::json!("100"));
         assert_eq!(node["down"], serde_json::json!("50"));
     }
