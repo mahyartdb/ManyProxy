@@ -3,13 +3,13 @@
 //! Both go through [`dialog`], the one place a `Dialog` is built into the kit's
 //! overlay layer, so scrim, focus trap and Escape dismissal are wired once.
 
-use manyproxy_core::{lan_confirm_text, ColumnLayout, ProxyConfig, LAN_CONFIRM_TITLE};
+use manyproxy_core::{lan_confirm_description, lan_confirm_text, ColumnLayout, LAN_CONFIRM_TITLE};
 use rune::{col, row, El};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
 };
 
-use crate::App;
+use crate::{batch::BatchVerb, App, Confirm};
 
 /// Builds `dialog` into the overlay `layer`: the one shared piece of overlay
 /// plumbing, so scrim and focus trap are never wired twice.
@@ -17,9 +17,15 @@ fn dialog(dialog: Dialog, kit: &Kit, layer: &mut Vec<El>) {
     dialog.build(kit, layer);
 }
 
-/// The confirm shown before a row binds to a non-loopback address.
-fn lan_confirm(config: &ProxyConfig, kit: &Kit, layer: &mut Vec<El>) {
-    let description = lan_confirm_text(&config.name, &config.bind_ip);
+/// The confirm shown before a bind reaches beyond the loopback: one row, or
+/// the batch whose snapshot holds at least one such row. In both, Start goes
+/// ahead with what was asked and Cancel starts nothing, so a cancelled batch
+/// starts none of its loopback rows either.
+fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
+    let description = match confirm {
+        Confirm::One { config } => lan_confirm_text(&config.name, &config.bind_ip),
+        Confirm::Batch { lan, .. } => lan_confirm_description(lan),
+    };
     dialog(
         Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
             .open(true)
@@ -40,10 +46,12 @@ fn lan_confirm(config: &ProxyConfig, kit: &Kit, layer: &mut Vec<El>) {
                     .child(
                         Button::new("Start")
                             .variant(ButtonVariant::Contrast)
-                            .on_press(|app: &mut App| {
-                                if let Some(config) = app.confirm.take() {
-                                    app.start(config);
+                            .on_press(|app: &mut App| match app.confirm.take() {
+                                Some(Confirm::One { config }) => app.start(config),
+                                Some(Confirm::Batch { ids, .. }) => {
+                                    app.send_batch(BatchVerb::Start, ids)
                                 }
+                                None => {}
                             })
                             .build(kit)
                             .key("lan-confirm-start"),
@@ -162,8 +170,8 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
 
 /// Builds whichever dialogs `app` has open into the kit's overlay `layer`.
 pub fn overlays(app: &App, kit: &Kit, layer: &mut Vec<El>) {
-    if let Some(config) = &app.confirm {
-        lan_confirm(config, kit, layer);
+    if let Some(confirm) = &app.confirm {
+        lan_confirm(confirm, kit, layer);
     }
     if app.sheet {
         columns(app.layout, kit, layer);

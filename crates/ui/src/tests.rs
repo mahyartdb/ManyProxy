@@ -1,7 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use manyproxy_core::{
-    lan_confirm_text, EngineController, NewConfig, RowMetrics, Secret, Store, LAN_CONFIRM_TITLE,
+    lan_confirm_description, lan_confirm_text, EngineController, NewConfig, RowMetrics, Secret,
+    Store, LAN_CONFIRM_TITLE,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -12,13 +13,21 @@ const SS_PARAMS: &str = r#"{"type":"shadowsocks","server":"203.0.113.7","server_
 /// Four rows: two loopback (Alpha, Gamma), one LAN (Beta), one the engine
 /// refuses (Delta). Inserted out of name order and with distinct groups,
 /// so a sort has something to do and a test cannot pass on insertion order.
+///
+/// A batch start probes its rows' ports on the real socket (core's
+/// `start_many_additive`), so tests that start batches each take their own
+/// `base`: two of them probing one port at once refuse the row.
 fn library() -> Store {
+    library_at(10801)
+}
+
+fn library_at(base: u16) -> Store {
     let mut store = Store::open_in_memory().expect("in-memory store opens");
-    for (name, bind, port, group) in [
-        ("Gamma", "127.0.0.1", "10803", "work"),
-        ("Alpha", "127.0.0.1", "10801", "personal"),
-        ("Delta", "127.0.0.1", "10804", "work"),
-        ("Beta", "0.0.0.0", "10802", "personal"),
+    for (name, bind, offset, group) in [
+        ("Gamma", "127.0.0.1", 2, "work"),
+        ("Alpha", "127.0.0.1", 0, "personal"),
+        ("Delta", "127.0.0.1", 3, "work"),
+        ("Beta", "0.0.0.0", 1, "personal"),
     ] {
         let (protocol, params) = if name == "Delta" {
             ("custom-config", "{}")
@@ -32,7 +41,7 @@ fn library() -> Store {
                 params: Secret::new(params),
                 group: group.to_owned(),
                 bind_ip: bind.to_owned(),
-                port: port.to_owned(),
+                port: (base + offset).to_string(),
             })
             .expect("the row adds");
     }
@@ -958,3 +967,6 @@ fn a_loopback_endpoint_renders_whole() {
     }
     assert_eq!(texts, ["127.0.0.1:10801", "[::1]:10801"]);
 }
+
+#[path = "tests_batch.rs"]
+mod batch_tests;

@@ -4,8 +4,10 @@
 //! One dedicated thread owns the engine and touches the database, because
 //! `EngineController` is not `Send` and the frame loop must not block.
 
+mod batch;
 mod columns;
 mod palette;
+mod selection;
 mod sheet;
 
 use std::borrow::Cow;
@@ -13,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
+use batch::{BatchRun, BatchVerb};
+
 #[cfg(not(test))]
 use manyproxy_core::production_startup_reap;
 use manyproxy_core::{
-    requires_lan_confirm, ColumnId, ColumnLayout, EngineController, ProxyConfig, RowMetrics,
-    RowPhase, Secret, Store,
+    ColumnId, ColumnLayout, EngineController, ProxyConfig, RowMetrics, RowPhase, Secret, Store,
 };
 use rune::{col, el, row, text, AppSpec, Cx, El, Tx};
 use rune_kit::{
@@ -54,6 +57,13 @@ enum Job {
         id: String,
         generation: u64,
     },
+    Batch {
+        verb: BatchVerb,
+        ids: Vec<String>,
+        /// Each id's fence generation, sent back with the reply so the UI
+        /// can tell a verdict a later Start or Stop outran.
+        generations: HashMap<String, u64>,
+    },
     SaveLayout {
         layout: ColumnLayout,
     },
@@ -79,8 +89,32 @@ enum Msg {
         running: bool,
         error: Option<String>,
     },
+    Batch {
+        verb: BatchVerb,
+        applied: Vec<String>,
+        /// The rows the engine refused, by id, with the engine's reason.
+        failed: Vec<(String, String)>,
+        /// The generations the job was sent with; fences the reply.
+        generations: HashMap<String, u64>,
+        running: HashSet<String>,
+    },
     LayoutSaved {
         error: Option<String>,
+    },
+}
+
+/// The confirm shown before a bind reaches beyond the loopback: one row, or
+/// the batch whose snapshot holds at least one such row.
+pub enum Confirm {
+    One {
+        config: ProxyConfig,
+    },
+    /// The rows to start, every one of them: the loopback rows go with the
+    /// LAN rows only once the user answers. `lan` holds the `(name, bind)`
+    /// pairs the dialog lists.
+    Batch {
+        ids: Vec<String>,
+        lan: Vec<(String, String)>,
     },
 }
 
@@ -106,6 +140,11 @@ impl Worker {
     fn exec(&mut self, job: Job) -> Msg {
         match job {
             Job::Load => self.rows(),
+            Job::Batch {
+                verb,
+                ids,
+                generations,
+            } => self.batch(verb, ids, generations),
             Job::Start { config, generation } => {
                 let result = self
                     .engine
@@ -142,6 +181,98 @@ impl Worker {
                     });
                 Msg::LayoutSaved { error: saved.err() }
             }
+        }
+    }
+
+    /// One batch, in one visit to the engine. A Start hands core's additive
+    /// path only the rows that are not serving yet, so a running row is
+    /// skipped rather than re-applied, and reports the rows the engine
+    /// applied; the rest are named as failed. A Stop goes row by row through
+    /// the one stop core offers for a set: `stop_all_result` would also stop
+    /// the rows the user did not select. Every snapshotted row no longer
+    /// serving counts as stopped, running or not before.
+    fn batch(
+        &mut self,
+        verb: BatchVerb,
+        ids: Vec<String>,
+        generations: HashMap<String, u64>,
+    ) -> Msg {
+        let open = |library: &mut Option<Result<Store, String>>| {
+            library
+                .get_or_insert_with(|| {
+                    Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+                })
+                .as_mut()
+                .map_err(|error| error.clone())
+                .and_then(|store| store.list().map_err(|error| error.to_string()))
+        };
+        let (applied, failed): (Vec<String>, Vec<(String, String)>) = match verb {
+            BatchVerb::Start => match open(&mut self.library) {
+                Err(error) => (
+                    Vec::new(),
+                    ids.iter().map(|id| (id.clone(), error.clone())).collect(),
+                ),
+                Ok(rows) => {
+                    let configs: Vec<ProxyConfig> = ids
+                        .iter()
+                        .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
+                        .collect();
+                    let outcome = self.engine.start_many_additive(&configs, true);
+                    let id_of = |name: &str| {
+                        configs
+                            .iter()
+                            .find(|row| row.name == name)
+                            .map_or(name, |row| row.id.as_str())
+                            .to_owned()
+                    };
+                    match outcome.error {
+                        // An engine-level refusal names no row: every row the
+                        // engine did not apply is refused, for that reason.
+                        Some(error) => (
+                            outcome.applied.clone(),
+                            ids.iter()
+                                .filter(|id| !outcome.applied.contains(id))
+                                .map(|id| (id.clone(), error.to_string()))
+                                .collect(),
+                        ),
+                        None => (
+                            outcome.applied.clone(),
+                            outcome
+                                .failed
+                                .iter()
+                                .map(|(name, error)| (id_of(name), error.to_string()))
+                                .collect(),
+                        ),
+                    }
+                }
+            },
+            BatchVerb::Stop => {
+                let mut applied = Vec::new();
+                let mut failed = Vec::new();
+                for id in &ids {
+                    let (_, error) = self.engine.stop_one_result(id);
+                    match error {
+                        // A refusal that left the row serving is a failure;
+                        // one against a row already stopped is still stopped.
+                        Some(error) if self.engine.is_running(id) => {
+                            failed.push((id.clone(), error.to_string()));
+                        }
+                        Some(_) | None => applied.push(id.clone()),
+                    }
+                }
+                (applied, failed)
+            }
+        };
+        Msg::Batch {
+            verb,
+            applied,
+            failed,
+            generations,
+            running: ids
+                .iter()
+                .filter(|id| self.engine.is_running(id))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -196,7 +327,8 @@ impl Worker {
 pub struct App {
     rows: Vec<ProxyConfig>,
     running: HashSet<String>,
-    selected: Option<String>,
+    /// The set, the anchor and the focus, as the kit keeps them: the set and
+    /// the anchor in `selected`, the focus in `cursor`.
     table: TableState,
     /// The one column layout: order, visibility and widths. Everything the
     /// table shows about its columns is derived from this on every view.
@@ -210,7 +342,16 @@ pub struct App {
     /// The Columns sheet is open.
     sheet: bool,
     notice: Option<Notice>,
-    confirm: Option<ProxyConfig>,
+    confirm: Option<Confirm>,
+    /// The last batch: in flight until its reply lands, then its result,
+    /// until the selection changes.
+    batch: Option<BatchRun>,
+    /// The batch bar's More menu is open.
+    more: bool,
+    /// The row under the pointer, whose reserve shows its actions.
+    hovered: Option<String>,
+    /// The row whose More menu is open, and the point its button was pressed.
+    row_menu: Option<(String, rune::PointerPress)>,
     /// Latest request generation per row id. A reply carries the generation it
     /// was sent with, and an older one loses: Start then Stop must end Stopped.
     fence: HashMap<String, u64>,
@@ -222,14 +363,17 @@ impl App {
         App {
             rows: Vec::new(),
             running: HashSet::new(),
-            selected: None,
-            table: TableState::new(),
+            table: TableState::new().multi_select(true),
             layout: ColumnLayout::default(),
             sorted: Vec::new(),
             sort_descending_on: None,
             sheet: false,
             notice: None,
             confirm: None,
+            batch: None,
+            more: false,
+            hovered: None,
+            row_menu: None,
             fence: HashMap::new(),
             jobs,
         }
@@ -366,22 +510,24 @@ impl App {
         }
     }
 
-    /// Start or stop the selected row; a non-loopback bind asks first.
+    /// Start or stop the one selected row; a non-loopback bind asks first.
+    /// This is the single Start button's path. With nothing selected the
+    /// button has no row to act on, even if the keyboard cursor still sits
+    /// on one: the set and the focus are independent reads.
     fn primary(&mut self) {
         self.commit_dragged_widths();
-        let Some(id) = self.selected.clone() else {
+        if self.table.selected_len() != 1 {
             return;
-        };
-        let Some(config) = self.row(&id).cloned() else {
-            return;
-        };
-        if self.running.contains(&id) {
-            self.stop(&id);
-        } else if requires_lan_confirm(&config.bind_ip) {
-            self.confirm = Some(config);
-        } else {
-            self.start(config);
         }
+        let Some(id) = self.focus() else {
+            return;
+        };
+        let verb = if self.running.contains(&id) {
+            BatchVerb::Stop
+        } else {
+            BatchVerb::Start
+        };
+        self.row_action(id, verb);
     }
 
     fn start(&mut self, config: ProxyConfig) {
@@ -449,6 +595,8 @@ pub const SCENES: &[Scene] = &[
     ("lan-confirm", scene_lan_confirm),
     ("columns", scene_columns),
     ("column-sheet", scene_column_sheet),
+    ("batch", scene_batch),
+    ("hover", scene_hover),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -509,8 +657,17 @@ fn scene_running(app: &mut App) {
 fn scene_empty(app: &mut App) {
     seed(app, Vec::new());
     app.running.clear();
-    app.selected = None;
-    app.table.clear_selection();
+    reset_app_selection(app);
+}
+
+/// Nothing selected, no cursor, no hover: the table as a fresh launch shows
+/// it. The kit's state is rebuilt whole, so the layout goes back in after.
+fn reset_app_selection(app: &mut App) {
+    app.table = TableState::new().multi_select(true);
+    app.batch = None;
+    app.hovered = None;
+    app.row_menu = None;
+    app.sync();
 }
 
 fn scene_one(app: &mut App) {
@@ -524,8 +681,7 @@ fn scene_one(app: &mut App) {
         )],
     );
     app.running.clear();
-    app.selected = None;
-    app.table.clear_selection();
+    reset_app_selection(app);
 }
 
 fn scene_many(app: &mut App) {
@@ -546,9 +702,7 @@ fn scene_many(app: &mut App) {
         .filter(|i| i % 2 == 0)
         .map(|i| format!("cfg-{i:03}"))
         .collect();
-    app.selected = None;
-    app.table = TableState::new();
-    app.sync();
+    reset_app_selection(app);
 }
 
 fn scene_long_text(app: &mut App) {
@@ -581,7 +735,25 @@ fn scene_lan_confirm(app: &mut App) {
         ],
     );
     app.running.clear();
-    app.confirm = app.rows.first().cloned();
+    app.confirm = app.rows.first().map(|config| Confirm::One {
+        config: config.clone(),
+    });
+}
+
+/// Three rows ready for a batch. The selection itself comes from the script
+/// that drives the scene: the kit's set is written only by its own input
+/// path, so a scene cannot seed three selected rows.
+fn scene_batch(app: &mut App) {
+    scene_columns(app);
+}
+
+/// One row hovered, so its reserve shows Start and More. The hover itself
+/// comes from the script's pointer: the runtime reports the real pointer
+/// position on its first frame, so a scene cannot seed it. The default four
+/// columns fit the viewport, which puts the row's trailing reserve on
+/// screen; a wider table scrolls it out to the right.
+fn scene_hover(app: &mut App) {
+    scene_running(app);
 }
 
 /// All seven columns, three rows with varied names, groups and protocols, one
@@ -638,18 +810,6 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let kit = kit(cx.system_dark());
     let mut overlays: Vec<El> = Vec::new();
 
-    let selected = app.selected.as_deref().and_then(|id| app.row(id));
-    let (status, status_color) = match &app.notice {
-        Some(Notice::Info(text)) => (text.clone(), kit.c.text_muted),
-        Some(Notice::Error(text)) => (text.clone(), kit.c.danger.fg),
-        None => (selection_text(app), kit.c.text_muted),
-    };
-    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
-        "Stop"
-    } else {
-        "Start"
-    };
-
     let mut main = col()
         .key("main")
         .w_full()
@@ -659,6 +819,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .gap(12.0)
         .px(20.0)
         .py(16.0)
+        .on_key_preview(selection::on_table_key_preview)
         .child(
             row()
                 .key("title-row")
@@ -683,7 +844,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                         .key("columns-action"),
                 ),
         )
-        .child(table(app, kit));
+        .child(table(app, kit, &mut overlays));
     if app.rows.is_empty() {
         main = main.child(
             text("No configurations yet")
@@ -692,7 +853,28 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .color(kit.c.text_muted),
         );
     }
-    main = main.child(
+    // Two or more selected: the batch bar takes the controls row's place, so
+    // the table above it never moves. One or none: the status line and the
+    // single Start.
+    let multi = app.table.selected_len() >= 2;
+    let controls = if multi {
+        row()
+            .key("controls")
+            .w_full()
+            .center_y()
+            .child(batch::bar(app, kit, &mut overlays))
+    } else {
+        let selected = app.single_selected();
+        let (status, status_color) = match &app.notice {
+            Some(Notice::Info(text)) => (text.clone(), kit.c.text_muted),
+            Some(Notice::Error(text)) => (text.clone(), kit.c.danger.fg),
+            None => (selection_text(app), kit.c.text_muted),
+        };
+        let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
+            "Stop"
+        } else {
+            "Start"
+        };
         row()
             .key("controls")
             .w_full()
@@ -714,8 +896,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                     .on_press(|app: &mut App| app.primary())
                     .build(kit)
                     .key("start-stop"),
-            ),
-    );
+            )
+    };
+    main = main.child(controls);
 
     sheet::overlays(app, kit, &mut overlays);
 
@@ -745,8 +928,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     root(body, overlays)
 }
 
+/// The status line for one selected row or none: the row's name and its
+/// phase, or nothing. A lingering keyboard cursor with an empty set reads as
+/// nothing selected.
 fn selection_text(app: &App) -> String {
-    match app.selected.as_deref().and_then(|id| app.row(id)) {
+    match app.single_selected() {
         Some(row) => format!(
             "{} · {}",
             row.name,
@@ -778,14 +964,48 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     "Could not read the library: {error}"
                 )));
             }
-            if app
-                .selected
-                .as_deref()
-                .is_some_and(|id| app.row(id).is_none())
-            {
-                app.selected = None;
+            // The kit's set is cleared whole: a removed selected row takes
+            // the rest with it, as a reload cannot leave ids that are gone.
+            let stale = app
+                .table
+                .selected()
+                .any(|key| app.row(domain_id(key)).is_none())
+                || app.focus().is_some_and(|id| app.row(&id).is_none());
+            if stale {
                 app.table.clear_selection();
+                app.selection_changed();
             }
+            true
+        }
+        Msg::Batch {
+            verb,
+            applied,
+            failed,
+            generations,
+            running,
+        } => {
+            let Some(mut batch) = app.batch.take().filter(|batch| batch.verb == verb) else {
+                return false;
+            };
+            // A row a later single Start or Stop outran reports for an older
+            // request: its verdict is not this batch's to count.
+            let fresh = |id: &String| generations.get(id) == app.fence.get(id);
+            let applied: Vec<String> = applied.into_iter().filter(fresh).collect();
+            let failed: Vec<String> = failed
+                .into_iter()
+                .filter(|(id, _)| fresh(id))
+                .map(|(id, _)| app.row(&id).map_or(id, |row| row.name.clone()))
+                .collect();
+            batch.applied = applied;
+            batch.failed = failed;
+            batch.finished = true;
+            for id in &running {
+                set_running(app, id, true);
+            }
+            for id in batch.ids.iter().filter(|id| !running.contains(*id)) {
+                set_running(app, id, false);
+            }
+            app.batch = Some(batch);
             true
         }
         Msg::Started {
@@ -845,12 +1065,16 @@ fn set_running(app: &mut App, id: &str, running: bool) {
     }
 }
 
-/// Table callbacks receive the element key, which is `row-{id}`; state tracks the domain id.
+/// The kit keys a row by its element key, `row-{id}`; state tracks the domain id.
+fn row_key(id: &str) -> String {
+    format!("row-{id}")
+}
+
 fn domain_id(key: &str) -> &str {
     key.strip_prefix("row-").unwrap_or(key)
 }
 
-fn table(app: &App, kit: &'static Kit) -> El {
+fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let mut table = Table::new(
         |app: &App| &app.table,
         |app: &mut App| &mut app.table,
@@ -874,11 +1098,27 @@ fn table(app: &App, kit: &'static Kit) -> El {
     for column in columns::table_columns(&app.layout) {
         table = table.column(column);
     }
+    // The row's More menu opens at the point its button was pressed, so it
+    // is built here, where the overlay layer is in reach; the row hook has none.
+    if let Some((id, point)) = &app.row_menu {
+        batch::row_menu(id, *point, kit, overlays);
+    }
     table
-        .row(|_app: &App, _i, row| {
-            // The trailing reserve hover actions will fill, always present so
-            // adding them never shifts the grid (`RowMetrics::ACTIONS`).
-            row.child(el().key("reserve").size(RowMetrics::ACTIONS, 0.0))
+        .row(move |app: &App, i, row| {
+            let id = app.sorted.get(i).cloned();
+            let hovered = id
+                .as_deref()
+                .is_some_and(|id| app.hovered.as_deref() == Some(id));
+            // The trailing reserve is always present, so the hover actions
+            // filling it never shift the grid (`RowMetrics::ACTIONS`).
+            let reserve = match &id {
+                Some(id) if hovered => batch::row_actions(app, id, kit),
+                _ => el().key("reserve").size(RowMetrics::ACTIONS, 0.0),
+            };
+            row.child(reserve)
+                .on_hover_change(move |app: &mut App, inside, _| {
+                    app.hovered = if inside { id.clone() } else { None };
+                })
         })
         .cell(move |app: &App, i, column| {
             // The kit indexes rows by position; `sorted` says which row that is.
@@ -902,14 +1142,18 @@ fn table(app: &App, kit: &'static Kit) -> El {
                 None => Cell::text(""),
             }
         })
-        .on_select(|app: &mut App, key, _| {
-            app.commit_dragged_widths();
-            app.selected = Some(domain_id(key).to_owned());
-            app.notice = None;
-        })
+        .on_select(|app: &mut App, _key, _| app.cursor_moved())
+        // Enter and a double-click act on the row they land on; the set stays.
         .on_open(|app: &mut App, key, _| {
-            app.selected = Some(domain_id(key).to_owned());
-            app.primary();
+            let id = domain_id(key).to_owned();
+            if app.row(&id).is_some() {
+                let verb = if app.running.contains(&id) {
+                    BatchVerb::Stop
+                } else {
+                    BatchVerb::Start
+                };
+                app.row_action(id, verb);
+            }
         })
         .on_sort(|app: &mut App, column, direction, _| {
             app.sort(ColumnId::from_id(column), direction)
@@ -920,6 +1164,7 @@ fn table(app: &App, kit: &'static Kit) -> El {
         // resets the column, which is the gesture the old table had. Fit is
         // the sheet's button.
         .build(app, kit)
+        .on_any_press(|app: &mut App, button, press, _| app.clear_on_chrome_press(&press, button))
         .grow(1.0)
         .min_h(0.0)
 }
