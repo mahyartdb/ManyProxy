@@ -1,0 +1,259 @@
+//! The headless tooling's named states: each one is the initial state with
+//! a setup applied, so a scene can be rendered and read back. `SCENES` is
+//! what `--list-scenes` prints and `--scene` selects.
+
+use manyproxy_core::{ColumnId, ColumnLayout, ProxyConfig, Secret};
+use rune_kit::TableState;
+
+use crate::{App, Confirm};
+
+pub type Scene = (&'static str, fn(&mut App));
+
+pub const SCENES: &[Scene] = &[
+    ("running", scene_running),
+    ("empty", scene_empty),
+    ("one", scene_one),
+    ("many", scene_many),
+    ("long-text", scene_long_text),
+    ("lan-confirm", scene_lan_confirm),
+    ("columns", scene_columns),
+    ("column-sheet", scene_column_sheet),
+    ("batch", scene_batch),
+    ("hover", scene_hover),
+    ("shell", scene_shell),
+    ("shell-console", scene_shell_console),
+    ("shell-inspector", scene_shell_inspector),
+    ("shell-minimum", scene_shell_minimum),
+    ("shell-banner", scene_shell_banner),
+];
+
+fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
+    ProxyConfig {
+        id,
+        name,
+        protocol: "shadowsocks".to_owned(),
+        params: Secret::default(),
+        group: "default".to_owned(),
+        enabled: true,
+        bind_ip: bind.to_owned(),
+        port,
+        subscription_id: None,
+        identity_key: None,
+        preset_id: None,
+    }
+}
+
+/// Replaces the library and re-derives what the table reads from it.
+pub(crate) fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
+    app.rows = rows;
+    app.sync();
+}
+
+const DEMO_NAMES: [&str; 6] = [
+    "Amsterdam edge",
+    "Frankfurt relay",
+    "London gateway",
+    "New York primary",
+    "Singapore relay",
+    "Tokyo edge",
+];
+
+pub(crate) fn scene_running(app: &mut App) {
+    seed(
+        app,
+        DEMO_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                demo(
+                    (i + 1).to_string(),
+                    (*name).to_owned(),
+                    "127.0.0.1",
+                    10801 + i as u16,
+                )
+            })
+            .collect(),
+    );
+    app.running = app
+        .rows
+        .iter()
+        .step_by(2)
+        .map(|row| row.id.clone())
+        .collect();
+}
+
+fn scene_empty(app: &mut App) {
+    seed(app, Vec::new());
+    app.running.clear();
+    reset_app_selection(app);
+}
+
+/// Nothing selected, no cursor, no hover: the table as a fresh launch shows
+/// it. The kit's state is rebuilt whole, so the layout goes back in after.
+fn reset_app_selection(app: &mut App) {
+    app.table = TableState::new().multi_select(true);
+    app.batch = None;
+    app.hovered = None;
+    app.row_menu = None;
+    app.sync();
+}
+
+fn scene_one(app: &mut App) {
+    seed(
+        app,
+        vec![demo(
+            "1".to_owned(),
+            "Amsterdam edge".to_owned(),
+            "127.0.0.1",
+            10801,
+        )],
+    );
+    app.running.clear();
+    reset_app_selection(app);
+}
+
+fn scene_many(app: &mut App) {
+    seed(
+        app,
+        (1..=200)
+            .map(|i| {
+                demo(
+                    format!("cfg-{i:03}"),
+                    format!("Configuration {i:03}"),
+                    "127.0.0.1",
+                    10801 + (i % 199) as u16,
+                )
+            })
+            .collect(),
+    );
+    app.running = (1..=200)
+        .filter(|i| i % 2 == 0)
+        .map(|i| format!("cfg-{i:03}"))
+        .collect();
+    reset_app_selection(app);
+}
+
+fn scene_long_text(app: &mut App) {
+    scene_running(app);
+    let mut name =
+        "Frankfurt relay, primary uplink, with failover to Amsterdam and back again ".repeat(4);
+    name.truncate(200);
+    if let Some(row) = app.rows.first_mut() {
+        row.name = name;
+    }
+    app.sync();
+}
+
+fn scene_lan_confirm(app: &mut App) {
+    seed(
+        app,
+        vec![
+            demo(
+                "1".to_owned(),
+                "Amsterdam edge".to_owned(),
+                "0.0.0.0",
+                10801,
+            ),
+            demo(
+                "2".to_owned(),
+                "Frankfurt relay".to_owned(),
+                "127.0.0.1",
+                10802,
+            ),
+        ],
+    );
+    app.running.clear();
+    app.confirm = app.rows.first().map(|config| Confirm::One {
+        config: config.clone(),
+    });
+}
+
+/// Three rows ready for a batch. The selection itself comes from the script
+/// that drives the scene: the kit's set is written only by its own input
+/// path, so a scene cannot seed three selected rows.
+fn scene_batch(app: &mut App) {
+    scene_columns(app);
+}
+
+/// One row hovered, so its reserve shows Start and More. The hover itself
+/// comes from the script's pointer: the runtime reports the real pointer
+/// position on its first frame, so a scene cannot seed it. The default four
+/// columns fit the viewport, which puts the row's trailing reserve on
+/// screen; a wider table scrolls it out to the right.
+fn scene_hover(app: &mut App) {
+    scene_running(app);
+}
+
+/// All seven columns, three rows with varied names, groups and protocols, one
+/// long name that truncates in Name.
+fn scene_columns(app: &mut App) {
+    let mut rows = vec![
+        demo(
+            "1".to_owned(),
+            "Amsterdam edge".to_owned(),
+            "127.0.0.1",
+            10801,
+        ),
+        demo(
+            "2".to_owned(),
+            "Frankfurt relay, primary uplink, with failover to Amsterdam and back again".to_owned(),
+            "0.0.0.0",
+            10802,
+        ),
+        demo("3".to_owned(), "Tokyo edge".to_owned(), "127.0.0.1", 10803),
+    ];
+    rows[0].protocol = "vless".to_owned();
+    rows[0].group = "work".to_owned();
+    rows[1].protocol = "trojan".to_owned();
+    rows[1].group = "personal".to_owned();
+    rows[2].protocol = "shadowsocks".to_owned();
+    rows[2].group = "work".to_owned();
+    seed(app, rows);
+    app.running.clear();
+    let mut layout = ColumnLayout::default();
+    for column in [ColumnId::Protocol, ColumnId::Upstream, ColumnId::Traffic] {
+        layout.set_hidden(column, false);
+    }
+    app.layout = layout;
+    app.sync();
+}
+
+/// The Columns sheet over the `columns` scene.
+fn scene_column_sheet(app: &mut App) {
+    scene_columns(app);
+    app.sheet = true;
+}
+
+/// The shell with both docks closed: the nav open at its default, the
+/// inspector and the console shut.
+fn scene_shell(app: &mut App) {
+    scene_running(app);
+}
+
+/// The console open at 240pt over the shell scene.
+fn scene_shell_console(app: &mut App) {
+    scene_shell(app);
+    app.console_open = true;
+    app.console_height = 240.0;
+}
+
+/// The inspector open at its default 300pt.
+fn scene_shell_inspector(app: &mut App) {
+    scene_shell(app);
+    app.inspector.set_open(true);
+}
+
+/// The shell at the window's minimum. A scene cannot set the viewport; the
+/// render passes `--size 1100x640` beside this scene.
+fn scene_shell_minimum(app: &mut App) {
+    scene_shell(app);
+}
+
+/// The shell with the engine-missing banner standing.
+fn scene_shell_banner(app: &mut App) {
+    scene_shell(app);
+    app.banner = Some(
+        "ManyProxy cannot start any config: mihomo.exe is not beside the app. ManyProxy looked in C:\\Tools\\ManyProxy\\ and never downloads an engine on its own."
+            .to_owned(),
+    );
+}

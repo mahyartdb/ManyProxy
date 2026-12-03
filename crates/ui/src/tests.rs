@@ -1,8 +1,8 @@
 use std::sync::mpsc::Receiver;
 
 use manyproxy_core::{
-    lan_confirm_description, lan_confirm_text, EngineController, NewConfig, RowMetrics, Secret,
-    Store, LAN_CONFIRM_TITLE,
+    lan_confirm_description, lan_confirm_text, EngineController, NewConfig, Secret, Store,
+    LAN_CONFIRM_TITLE,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -65,6 +65,9 @@ impl Harness {
             scale: 2.0,
         };
         let mut rt = Runtime::new(App::new(job_tx), view, (1100.0, 720.0), env);
+        // The window's own hooks, so a test drives what a user drives.
+        rt.on_key = Some(on_key);
+        rt.poll = Some(poll);
         rt.frame(0.0);
         Harness { rt, jobs, worker }
     }
@@ -115,6 +118,14 @@ impl Harness {
         store.library_column_layout()
     }
 
+    /// The panes the store holds, read the way the worker reads them.
+    fn stored_panes(&mut self) -> PaneLayout {
+        let Some(Ok(store)) = self.worker.library.as_ref() else {
+            panic!("the library is open");
+        };
+        store.pane_layout()
+    }
+
     /// A second harness over the same store, as a restart would open it.
     /// Takes the store; the first harness has no library afterwards.
     fn reopened(mut self) -> Harness {
@@ -132,6 +143,8 @@ impl Harness {
                 scale: 2.0,
             },
         );
+        rt.on_key = Some(on_key);
+        rt.poll = Some(poll);
         rt.frame(0.0);
         Harness { rt, jobs, worker }
     }
@@ -182,12 +195,19 @@ fn the_table_shows_the_store_rows_and_the_sidebar_counts_them() {
             row.name
         );
     }
-    let count =
+    // `All configs` carries the library total in its detail slot (the kit's
+    // `SidebarRow::detail`, an element keyed `detail` inside the row).
+    let row =
         h.rt.elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("count"))
-            .and_then(|e| e.text);
-    assert_eq!(count.as_deref(), Some("4"));
+            .find(|e| e.role == "listitem" && e.key.as_deref() == Some("nav-all"))
+            .expect("the nav's All configs row");
+    let detail =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("detail") && e.path.starts_with(&row.path))
+            .expect("the row's detail slot");
+    assert_eq!(detail.text.as_deref(), Some("4"));
 }
 
 #[test]
@@ -199,7 +219,7 @@ fn start_on_a_loopback_row_runs_it_in_the_engine() {
     h.click("start-stop");
     h.run_jobs();
 
-    assert_eq!(cell_status(&h.rt, &row.id), "Running");
+    assert_eq!(cell_status(&h.rt, &row.id), "Serving");
     assert!(h.worker.engine.is_running(&row.id), "the engine agrees");
     assert_eq!(status_text(&h.rt), format!("{} started", row.name));
 }
@@ -212,7 +232,7 @@ fn stop_stops_and_the_next_click_starts_again() {
     h.click(&format!("row-{}", row.id));
     h.click("start-stop");
     h.run_jobs();
-    assert_eq!(cell_status(&h.rt, &row.id), "Running");
+    assert_eq!(cell_status(&h.rt, &row.id), "Serving");
 
     h.click("start-stop");
     h.run_jobs();
@@ -221,7 +241,7 @@ fn stop_stops_and_the_next_click_starts_again() {
 
     h.click("start-stop");
     h.run_jobs();
-    assert_eq!(cell_status(&h.rt, &row.id), "Running");
+    assert_eq!(cell_status(&h.rt, &row.id), "Serving");
     assert!(h.worker.engine.is_running(&row.id));
 }
 
@@ -275,7 +295,7 @@ fn a_lan_row_asks_before_it_starts() {
     h.click("start-stop");
     h.click("lan-confirm-start");
     h.run_jobs();
-    assert_eq!(cell_status(&h.rt, &row.id), "Running");
+    assert_eq!(cell_status(&h.rt, &row.id), "Serving");
     assert!(h.worker.engine.is_running(&row.id));
 }
 
@@ -820,7 +840,13 @@ fn long_text_truncates_in_name_and_never_widens_the_column() {
     });
     h.frame();
     let before = header_width(&h.rt, "name");
-    let cell = cell_in(&h.rt, "kit-root/#0/main", "name").expect("a Name cell");
+    let row_path =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "row" && e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+            .expect("a row")
+            .path;
+    let cell = cell_in(&h.rt, &row_path, "name").expect("a Name cell");
     let text = text_under(&h.rt, &cell.path).expect("the name text");
     assert!(text.truncate, "Name truncates");
     assert!(text.text_cut, "the long name is cut short with an ellipsis");
@@ -872,7 +898,7 @@ fn the_lead_marks_running_and_stopped() {
     h.run_jobs();
 
     let running = lead_element(&h.rt, &alpha.id);
-    assert_eq!(running.label.as_deref(), Some("Running"));
+    assert_eq!(running.label.as_deref(), Some("Serving"));
     assert_eq!(lead_label(&h.rt, &beta.id).as_deref(), Some("Stopped"));
     for id in [&alpha.id, &beta.id] {
         assert!(
@@ -896,8 +922,8 @@ fn row_lead_reports_phase_without_being_clickable() {
     let cell = lead_cell(&h.rt, &alpha.id);
     assert_eq!(
         cell.rect[2],
-        RowMetrics::LEAD,
-        "the lead is exactly the gutter"
+        mark::GUTTER,
+        "the lead is exactly the gutter: the contract's 20pt, not core's 24"
     );
     let mark = lead_element(&h.rt, &alpha.id);
     assert_eq!(mark.role, "img", "a mark, not a button");
@@ -970,3 +996,6 @@ fn a_loopback_endpoint_renders_whole() {
 
 #[path = "tests_batch.rs"]
 mod batch_tests;
+
+#[path = "tests_shell.rs"]
+mod shell_tests;

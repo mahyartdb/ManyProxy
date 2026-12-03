@@ -4378,6 +4378,107 @@ impl WindowGeometry {
     }
 }
 
+/// The shell's panes as the user left them: each side pane's width and open
+/// state, and the console's height and open state. Nothing opens, closes or
+/// resizes on its own, so these are the only places a pane's shape comes
+/// from besides its default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneLayout {
+    pub nav_width: f32,
+    pub nav_open: bool,
+    pub inspector_width: f32,
+    pub inspector_open: bool,
+    pub console_open: bool,
+    pub console_height: f32,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl PaneLayout {
+    pub const NAV_WIDTH_DEFAULT: f32 = 220.;
+    pub const NAV_WIDTH_MIN: f32 = 176.;
+    pub const NAV_WIDTH_MAX: f32 = 320.;
+    pub const INSPECTOR_WIDTH_DEFAULT: f32 = 300.;
+    pub const INSPECTOR_WIDTH_MIN: f32 = 260.;
+    pub const INSPECTOR_WIDTH_MAX: f32 = 420.;
+    pub const CONSOLE_HEIGHT_DEFAULT: f32 = 240.;
+    pub const CONSOLE_HEIGHT_MIN: f32 = 160.;
+    pub const CONSOLE_HEIGHT_MAX: f32 = 480.;
+
+    pub const DEFAULT: PaneLayout = PaneLayout {
+        nav_width: Self::NAV_WIDTH_DEFAULT,
+        nav_open: true,
+        inspector_width: Self::INSPECTOR_WIDTH_DEFAULT,
+        inspector_open: false,
+        console_open: false,
+        console_height: Self::CONSOLE_HEIGHT_DEFAULT,
+    };
+
+    /// Canonical meta payload, one number or flag per field.
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"nav_width\":{},\"nav_open\":{},\"inspector_width\":{},\"inspector_open\":{},\"console_open\":{},\"console_height\":{}}}",
+            self.nav_width,
+            self.nav_open,
+            self.inspector_width,
+            self.inspector_open,
+            self.console_open,
+            self.console_height
+        )
+    }
+
+    /// Clamps every width into its pane's range, so a hand-edited or stale
+    /// row can only reshape a pane, never push it off screen.
+    pub fn clamped(self) -> Self {
+        Self {
+            nav_width: finite_or(self.nav_width, Self::NAV_WIDTH_DEFAULT)
+                .clamp(Self::NAV_WIDTH_MIN, Self::NAV_WIDTH_MAX),
+            inspector_width: finite_or(self.inspector_width, Self::INSPECTOR_WIDTH_DEFAULT)
+                .clamp(Self::INSPECTOR_WIDTH_MIN, Self::INSPECTOR_WIDTH_MAX),
+            console_height: finite_or(self.console_height, Self::CONSOLE_HEIGHT_DEFAULT)
+                .clamp(Self::CONSOLE_HEIGHT_MIN, Self::CONSOLE_HEIGHT_MAX),
+            ..self
+        }
+    }
+
+    /// Tolerant read: a missing, unparsable or incomplete object reads as
+    /// the defaults. A present field keeps its value; an absent one does not.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(raw.trim()) else {
+            return None;
+        };
+        let number = |key: &str| {
+            map.get(key)
+                .and_then(|value| value.as_f64())
+                .map(|value| value as f32)
+        };
+        let flag = |key: &str| map.get(key).and_then(|value| value.as_bool());
+        Some(
+            Self {
+                nav_width: number("nav_width")?,
+                nav_open: flag("nav_open")?,
+                inspector_width: number("inspector_width")?,
+                inspector_open: flag("inspector_open")?,
+                console_open: flag("console_open")?,
+                console_height: number("console_height")?,
+            }
+            .clamped(),
+        )
+    }
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 pub struct Store {
     conn: Connection,
 
@@ -8946,6 +9047,28 @@ impl Store {
     pub fn set_inspector_width(&mut self, width: f32) -> Result<(), StoreError> {
         let clamped = width.clamp(Self::INSPECTOR_WIDTH_MIN, Self::INSPECTOR_WIDTH_MAX);
         self.set_meta(Self::META_INSPECTOR_WIDTH, &clamped.to_string())
+    }
+
+    /// The shell's pane widths and open states, in one meta row beside the
+    /// column layout. Absent or corrupt reads as the defaults; a stale value
+    /// clamps into its pane's range on the way out. The one thing an older
+    /// build saved was the inspector's width, under `inspector_width`, in a
+    /// narrower range: with no pane row yet, that width seeds this one.
+    pub const META_PANE_LAYOUT: &str = "pane_layout";
+
+    pub fn pane_layout(&self) -> PaneLayout {
+        match self.get_meta(Self::META_PANE_LAYOUT) {
+            Ok(Some(raw)) => PaneLayout::from_json(&raw).unwrap_or_default(),
+            _ => PaneLayout {
+                inspector_width: self.inspector_width(),
+                ..PaneLayout::default()
+            }
+            .clamped(),
+        }
+    }
+
+    pub fn set_pane_layout(&mut self, panes: PaneLayout) -> Result<(), StoreError> {
+        self.set_meta(Self::META_PANE_LAYOUT, &panes.clamped().to_json())
     }
 
     /// T-31: the kept-log ring cap, additive beside the other meta keys.
@@ -19217,6 +19340,99 @@ mod tests {
                 Store::INSPECTOR_WIDTH_DEFAULT,
                 "{non_finite} must not survive clamp"
             );
+        }
+    }
+
+    /// The shell's panes persist in one meta row, clamp into their ranges
+    /// on the way in and out, and a junk or partial row reads as defaults.
+    #[test]
+    fn pane_layout_round_trips_and_clamps() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        assert_eq!(
+            store.pane_layout(),
+            PaneLayout::default(),
+            "absent meta reads as the defaults"
+        );
+        assert_eq!(
+            store.get_meta(Store::META_PANE_LAYOUT).expect("meta read"),
+            None,
+            "the default writes no meta row"
+        );
+        // An older build saved the inspector's width alone, in a narrower
+        // range: until the pane row exists it seeds this one, clamped into
+        // the new range, and every other pane starts at its default.
+        for (saved, expected) in [(300.0, 300.0), (240.0, 260.0), (360.0, 360.0)] {
+            store
+                .set_inspector_width(saved)
+                .expect("the old key writes");
+            assert_eq!(
+                store.pane_layout(),
+                PaneLayout {
+                    inspector_width: expected,
+                    ..PaneLayout::default()
+                },
+                "the old width {saved} seeds the pane layout"
+            );
+            assert_eq!(
+                store.get_meta(Store::META_PANE_LAYOUT).expect("meta read"),
+                None,
+                "and the migration writes nothing until the panes change"
+            );
+        }
+        // Once the pane row exists it wins, and the old key is no longer read.
+        store
+            .set_pane_layout(PaneLayout {
+                inspector_width: 410.0,
+                ..PaneLayout::default()
+            })
+            .expect("panes write");
+        assert_eq!(store.pane_layout().inspector_width, 410.0);
+        store
+            .set_inspector_width(240.0)
+            .expect("the old key writes");
+        assert_eq!(
+            store.pane_layout().inspector_width,
+            410.0,
+            "the pane row outranks the old key"
+        );
+
+        let panes = PaneLayout {
+            nav_width: 300.0,
+            nav_open: false,
+            inspector_width: 410.0,
+            inspector_open: true,
+            console_open: true,
+            console_height: 320.0,
+        };
+        store.set_pane_layout(panes).expect("panes write");
+        assert_eq!(store.pane_layout(), panes, "every field round-trips");
+
+        store
+            .set_pane_layout(PaneLayout {
+                nav_width: 10.0,
+                inspector_width: 5_000.0,
+                console_height: 1.0,
+                ..PaneLayout::default()
+            })
+            .expect("wild panes write");
+        assert_eq!(
+            store.pane_layout(),
+            PaneLayout {
+                nav_width: PaneLayout::NAV_WIDTH_MIN,
+                inspector_width: PaneLayout::INSPECTOR_WIDTH_MAX,
+                console_height: PaneLayout::CONSOLE_HEIGHT_MIN,
+                ..PaneLayout::default()
+            },
+            "widths clamp into their ranges"
+        );
+
+        for (junk, why) in [
+            ("not-a-number", "junk"),
+            ("{\"nav_width\":300}", "a partial object"),
+            ("{\"nav_width\":\"wide\",\"nav_open\":true,\"inspector_width\":300,\"inspector_open\":false,\"console_open\":false,\"console_height\":240}", "a string where a number belongs"),
+        ] {
+            store.set_meta(Store::META_PANE_LAYOUT, junk).expect("junk writes");
+            assert_eq!(store.pane_layout(), PaneLayout::default(), "{why} reads as the defaults");
         }
     }
 

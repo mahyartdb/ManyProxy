@@ -1,32 +1,44 @@
-//! ManyProxy's Rune interface: the library list, its selection, and Start and
-//! Stop against the real engine.
+//! ManyProxy's Rune interface: the shell, the library list, its selection,
+//! and Start and Stop against the real engine.
 //!
 //! One dedicated thread owns the engine and touches the database, because
 //! `EngineController` is not `Send` and the frame loop must not block.
 
 mod batch;
 mod columns;
+mod engine_bar;
+mod mark;
+mod nav;
 mod palette;
+mod scenes;
 mod selection;
+
+#[cfg(test)]
+pub(crate) use scenes::{scene_running, seed};
+pub use scenes::{Scene, SCENES};
 mod sheet;
+mod shell;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
-use std::sync::OnceLock;
+use std::time::Duration;
 
-use batch::{BatchRun, BatchVerb};
+use manyproxy_core::{
+    ColumnId, ColumnLayout, EngineController, PaneLayout, ProxyConfig, RowMetrics, RowPhase, Store,
+    WindowGeometry,
+};
+use rune::{el, AppSpec, Cx, El, KeyEvent, Tx};
+use rune_kit::shell::{is_sidebar_toggle, PaneState};
+use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
+
+pub use batch::{BatchRun, BatchVerb};
+pub use palette::contrast;
 
 #[cfg(not(test))]
 use manyproxy_core::production_startup_reap;
-use manyproxy_core::{
-    ColumnId, ColumnLayout, EngineController, ProxyConfig, RowMetrics, RowPhase, Secret, Store,
-};
-use rune::{col, el, row, text, AppSpec, Cx, El, Tx};
-use rune_kit::{
-    root, Button, ButtonVariant, Cell, Kit, Sidebar, SidebarSection, SortDir, Table, TableColumn,
-    TableState,
-};
+
+use nav::NavSelection;
 
 /// The lead gutter's column id. Not a `ColumnId`: the gutter is not the
 /// user's to hide, move or resize, so the layout never lists it.
@@ -39,6 +51,11 @@ const SORT_MARKER: &str = "\u{25be}";
 /// The breathing room a fitted column keeps beyond its widest text: the kit's
 /// cell padding both sides, plus the header's sort glyph.
 const FIT_CHROME: f32 = 34.0;
+
+/// How long a pane must hold still after a drag before its width is saved.
+/// A drag followed by a quit inside this window loses the new width: the
+/// worker saves nothing on quit, so the store keeps the previous one.
+const PANE_SETTLE: Duration = Duration::from_millis(300);
 
 /// A message for the status line, and how it should read.
 enum Notice {
@@ -67,6 +84,9 @@ enum Job {
     SaveLayout {
         layout: ColumnLayout,
     },
+    SavePanes {
+        panes: PaneLayout,
+    },
 }
 
 /// A worker's reply; applied on the UI thread by [`apply`].
@@ -75,6 +95,7 @@ enum Msg {
         rows: Vec<ProxyConfig>,
         running: HashSet<String>,
         layout: ColumnLayout,
+        panes: PaneLayout,
         error: Option<String>,
     },
     Started {
@@ -99,6 +120,9 @@ enum Msg {
         running: HashSet<String>,
     },
     LayoutSaved {
+        error: Option<String>,
+    },
+    PanesSaved {
         error: Option<String>,
     },
 }
@@ -167,21 +191,33 @@ impl Worker {
                 }
             }
             Job::SaveLayout { layout } => {
-                let saved = self
-                    .library
-                    .get_or_insert_with(|| {
-                        Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
-                    })
-                    .as_mut()
-                    .map_err(|error| error.clone())
-                    .and_then(|store| {
-                        store
-                            .set_library_column_layout(layout)
-                            .map_err(|error| error.to_string())
-                    });
+                let saved = self.store_mut().and_then(|store| {
+                    store
+                        .set_library_column_layout(layout)
+                        .map_err(|error| error.to_string())
+                });
                 Msg::LayoutSaved { error: saved.err() }
             }
+            Job::SavePanes { panes } => {
+                let saved = self.store_mut().and_then(|store| {
+                    store
+                        .set_pane_layout(panes)
+                        .map_err(|error| error.to_string())
+                });
+                Msg::PanesSaved { error: saved.err() }
+            }
         }
+    }
+
+    /// The library, opened on first use: a headless run that never reads or
+    /// writes it never creates the database.
+    fn store_mut(&mut self) -> Result<&mut Store, String> {
+        self.library
+            .get_or_insert_with(|| {
+                Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+            })
+            .as_mut()
+            .map_err(|error| error.clone())
     }
 
     /// One batch, in one visit to the engine. A Start hands core's additive
@@ -277,22 +313,15 @@ impl Worker {
     }
 
     fn rows(&mut self) -> Msg {
-        let listed = self
-            .library
-            .get_or_insert_with(|| {
-                Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
-            })
-            .as_mut()
-            .map_err(|error| error.clone())
-            .and_then(|store| {
-                let layout = store.library_column_layout();
-                store
-                    .list()
-                    .map(|rows| (rows, layout))
-                    .map_err(|error| error.to_string())
-            });
+        let listed = self.store_mut().and_then(|store| {
+            let (layout, panes) = (store.library_column_layout(), store.pane_layout());
+            store
+                .list()
+                .map(|rows| (rows, layout, panes))
+                .map_err(|error| error.to_string())
+        });
         match listed {
-            Ok((rows, layout)) => {
+            Ok((rows, layout, panes)) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
                 #[cfg(not(test))]
@@ -310,6 +339,7 @@ impl Worker {
                     rows,
                     running,
                     layout,
+                    panes,
                     error: None,
                 }
             }
@@ -317,6 +347,7 @@ impl Worker {
                 rows: Vec::new(),
                 running: HashSet::new(),
                 layout: ColumnLayout::default(),
+                panes: PaneLayout::default(),
                 error: Some(error),
             },
         }
@@ -355,6 +386,29 @@ pub struct App {
     /// Latest request generation per row id. A reply carries the generation it
     /// was sent with, and an older one loses: Start then Stop must end Stopped.
     fence: HashMap<String, u64>,
+    /// The nav's open state and width, and the inspector's. The user's, and
+    /// persisted.
+    nav_pane: PaneState,
+    inspector: PaneState,
+    /// What the nav has selected.
+    nav: NavSelection,
+    /// Whether the console stands open, and how tall.
+    console_open: bool,
+    console_height: f32,
+    /// The split's last laid-out height, for the divider's changes.
+    console_span: Option<f32>,
+    /// A standing banner between the band and the slot, when the data folder
+    /// refused a write.
+    banner: Option<String>,
+    /// The pane layout last seen by [`App::poll_panes`], so a change arms
+    /// the settle deadline once and a drag that keeps moving re-arms it,
+    /// while the frames between moves leave it running down.
+    seen_panes: PaneLayout,
+    /// The pane layout last sent to the worker.
+    saved_panes: PaneLayout,
+    /// When the unsettled pane layout is due to be saved, in seconds since
+    /// start; `None` when nothing is pending.
+    panes_due: Option<f64>,
     jobs: Sender<Job>,
 }
 
@@ -375,6 +429,16 @@ impl App {
             hovered: None,
             row_menu: None,
             fence: HashMap::new(),
+            nav_pane: PaneState::new(220.0).range(176.0, 320.0),
+            inspector: PaneState::new(300.0).range(260.0, 420.0).collapsed(),
+            nav: NavSelection::Scope(nav::Scope::All),
+            console_open: false,
+            console_height: 240.0,
+            console_span: None,
+            banner: None,
+            seen_panes: PaneLayout::default(),
+            saved_panes: PaneLayout::default(),
+            panes_due: None,
             jobs,
         }
     }
@@ -550,6 +614,96 @@ impl App {
         *generation += 1;
         *generation
     }
+
+    /// The panes as they stand: widths and open states, and the console's.
+    fn pane_layout(&self) -> PaneLayout {
+        PaneLayout {
+            nav_width: self.nav_pane.width(),
+            nav_open: self.nav_pane.is_open(),
+            inspector_width: self.inspector.width(),
+            inspector_open: self.inspector.is_open(),
+            console_open: self.console_open,
+            console_height: self.console_height,
+        }
+    }
+
+    /// The panes as the store held them. A closed pane keeps its width.
+    fn restore_panes(&mut self, panes: PaneLayout) {
+        let mut nav = PaneState::new(220.0)
+            .range(176.0, 320.0)
+            .with_width(panes.nav_width);
+        nav.set_open(panes.nav_open);
+        self.nav_pane = nav;
+        let mut inspector = PaneState::new(300.0)
+            .range(260.0, 420.0)
+            .with_width(panes.inspector_width);
+        inspector.set_open(panes.inspector_open);
+        self.inspector = inspector;
+        self.console_open = panes.console_open;
+        self.console_height = panes.console_height;
+        self.seen_panes = self.pane_layout();
+        self.saved_panes = self.seen_panes;
+    }
+
+    /// Opens or closes the console on the contract's `GLIDE` curve: the
+    /// dock slides, and the table above lands its rows in place each frame.
+    pub fn toggle_console(&mut self, tx: &mut Tx) {
+        self.console_open = !self.console_open;
+        tx.motion(rune::tok::motion::GLIDE);
+    }
+
+    /// The split laid itself out `span` points tall: remembered for the
+    /// divider's next change, because a handler cannot read the view's
+    /// memo (it is `None` outside a build).
+    pub fn console_laid_out(&mut self, span: f32) {
+        self.console_span = Some(span);
+    }
+
+    /// The console's divider moved: the height it stands at, clamped.
+    pub fn console_resized(&mut self, ratio: f32) {
+        let Some(span) = self.console_span else {
+            return;
+        };
+        self.console_height = shell::console_height(span, ratio);
+    }
+
+    /// The frame's poll: save the panes once they have held still since the
+    /// last change for `PANE_SETTLE`. A drag changes a width many times a
+    /// second; each change re-arms one deadline, and one job is sent when
+    /// it passes, so a settled width is saved once and never per pixel.
+    pub fn poll_panes(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let current = self.pane_layout();
+        if current != self.seen_panes {
+            self.seen_panes = current;
+            self.panes_due = Some(now + PANE_SETTLE.as_secs_f64());
+        }
+        let Some(due) = self.panes_due else {
+            return false;
+        };
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        self.panes_due = None;
+        if self.saved_panes == current {
+            return false;
+        }
+        self.saved_panes = current;
+        self.send(Job::SavePanes { panes: current });
+        false
+    }
+}
+
+/// The kit for a mode, built once per mode: the palette's tones set on the
+/// kit's own tokens.
+fn kit(dark: bool) -> &'static Kit {
+    static DARK: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
+    static LIGHT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| palette::kit(true))
+    } else {
+        LIGHT.get_or_init(|| palette::kit(false))
+    }
 }
 
 /// Runs the engine off the UI thread and posts each reply back with `deliver`.
@@ -564,11 +718,77 @@ fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
     jobs
 }
 
-pub fn run() {
-    let spec = AppSpec {
+/// The poll hook `AppSpec` runs at the start of every frame.
+fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
+    app.poll_panes(now, tx)
+}
+
+/// Keys the focused control did not take: the kit's sidebar chord, the
+/// inspector's and the console's. `Ctrl+Shift+B` is the kit's own toggle,
+/// handled here because the kit's `SplitView` binds no key itself.
+fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_sidebar_toggle(ev) {
+        app.nav_pane.toggle();
+        return true;
+    }
+    if ev.is_command('i') && !ev.mods.shift {
+        app.inspector.toggle();
+        return true;
+    }
+    if ev.is_command('`') && !ev.mods.shift {
+        app.toggle_console(tx);
+        return true;
+    }
+    false
+}
+
+/// The spec `run` opens and the headless tooling renders: the minimum is
+/// core's, with no second copy of the two numbers.
+pub fn spec() -> AppSpec<App> {
+    AppSpec {
         scenes: SCENES,
+        min_size: Some((WindowGeometry::MIN_WIDTH, WindowGeometry::MIN_HEIGHT)),
+        poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::new("ManyProxy", (1100.0, 720.0), || unreachable!(), view)
+    }
+}
+
+/// The window's minimum height: `min(640, work-area height in points)`, so
+/// a window taller than the display can never be asked for.
+pub fn clamped_minimum_height(work_area_height: f32) -> f32 {
+    WindowGeometry::MIN_HEIGHT.min(work_area_height.max(1.0))
+}
+
+/// The smallest window the user can resize to on a display whose work area
+/// is `work_area` physical pixels tall at `scale` pixels a point: core's
+/// width, and core's height clamped to the work area.
+pub fn minimum_for(work_area: u32, scale: f64) -> (f32, f32) {
+    let points = if scale.is_finite() && scale > 0.0 {
+        work_area as f64 / scale
+    } else {
+        f64::from(work_area)
     };
+    (
+        WindowGeometry::MIN_WIDTH,
+        clamped_minimum_height(points as f32),
+    )
+}
+
+/// Clamps the open window's minimum to its display's work area. The spec's
+/// minimum holds until the window exists, so a headless render keeps core's;
+/// here the real work area is known, in physical pixels at the display's
+/// scale.
+fn clamp_to_display(window: &rune::WindowHandle) {
+    let Some(display) = window.display() else {
+        return;
+    };
+    let ((_, _), (_, height)) = display.work_area();
+    window.set_size_limits(Some(minimum_for(height, display.scale)), None);
+}
+
+pub fn run() {
+    let spec = spec();
     let app = rune::App::new(spec);
     let handle = app.handle();
     let jobs = {
@@ -580,352 +800,17 @@ pub fn run() {
     // Headless scenes skip `on_ready`; the load must start from it, not `init`,
     // so a scene keeps the rows it seeded.
     app.init(move || App::new(jobs))
+        .on_window(clamp_to_display)
         .on_ready(move |_| handle.update(|app, _| app.load()))
         .run();
-}
-
-type Scene = (&'static str, fn(&mut App));
-
-pub const SCENES: &[Scene] = &[
-    ("running", scene_running),
-    ("empty", scene_empty),
-    ("one", scene_one),
-    ("many", scene_many),
-    ("long-text", scene_long_text),
-    ("lan-confirm", scene_lan_confirm),
-    ("columns", scene_columns),
-    ("column-sheet", scene_column_sheet),
-    ("batch", scene_batch),
-    ("hover", scene_hover),
-];
-
-fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
-    ProxyConfig {
-        id,
-        name,
-        protocol: "shadowsocks".to_owned(),
-        params: Secret::default(),
-        group: "default".to_owned(),
-        enabled: true,
-        bind_ip: bind.to_owned(),
-        port,
-        subscription_id: None,
-        identity_key: None,
-        preset_id: None,
-    }
-}
-
-/// Replaces the library and re-derives what the table reads from it.
-fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
-    app.rows = rows;
-    app.sync();
-}
-
-const DEMO_NAMES: [&str; 6] = [
-    "Amsterdam edge",
-    "Frankfurt relay",
-    "London gateway",
-    "New York primary",
-    "Singapore relay",
-    "Tokyo edge",
-];
-
-fn scene_running(app: &mut App) {
-    seed(
-        app,
-        DEMO_NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                demo(
-                    (i + 1).to_string(),
-                    (*name).to_owned(),
-                    "127.0.0.1",
-                    10801 + i as u16,
-                )
-            })
-            .collect(),
-    );
-    app.running = app
-        .rows
-        .iter()
-        .step_by(2)
-        .map(|row| row.id.clone())
-        .collect();
-}
-
-fn scene_empty(app: &mut App) {
-    seed(app, Vec::new());
-    app.running.clear();
-    reset_app_selection(app);
-}
-
-/// Nothing selected, no cursor, no hover: the table as a fresh launch shows
-/// it. The kit's state is rebuilt whole, so the layout goes back in after.
-fn reset_app_selection(app: &mut App) {
-    app.table = TableState::new().multi_select(true);
-    app.batch = None;
-    app.hovered = None;
-    app.row_menu = None;
-    app.sync();
-}
-
-fn scene_one(app: &mut App) {
-    seed(
-        app,
-        vec![demo(
-            "1".to_owned(),
-            "Amsterdam edge".to_owned(),
-            "127.0.0.1",
-            10801,
-        )],
-    );
-    app.running.clear();
-    reset_app_selection(app);
-}
-
-fn scene_many(app: &mut App) {
-    seed(
-        app,
-        (1..=200)
-            .map(|i| {
-                demo(
-                    format!("cfg-{i:03}"),
-                    format!("Configuration {i:03}"),
-                    "127.0.0.1",
-                    10801 + (i % 199) as u16,
-                )
-            })
-            .collect(),
-    );
-    app.running = (1..=200)
-        .filter(|i| i % 2 == 0)
-        .map(|i| format!("cfg-{i:03}"))
-        .collect();
-    reset_app_selection(app);
-}
-
-fn scene_long_text(app: &mut App) {
-    scene_running(app);
-    let mut name =
-        "Frankfurt relay, primary uplink, with failover to Amsterdam and back again ".repeat(4);
-    name.truncate(200);
-    if let Some(row) = app.rows.first_mut() {
-        row.name = name;
-    }
-    app.sync();
-}
-
-fn scene_lan_confirm(app: &mut App) {
-    seed(
-        app,
-        vec![
-            demo(
-                "1".to_owned(),
-                "Amsterdam edge".to_owned(),
-                "0.0.0.0",
-                10801,
-            ),
-            demo(
-                "2".to_owned(),
-                "Frankfurt relay".to_owned(),
-                "127.0.0.1",
-                10802,
-            ),
-        ],
-    );
-    app.running.clear();
-    app.confirm = app.rows.first().map(|config| Confirm::One {
-        config: config.clone(),
-    });
-}
-
-/// Three rows ready for a batch. The selection itself comes from the script
-/// that drives the scene: the kit's set is written only by its own input
-/// path, so a scene cannot seed three selected rows.
-fn scene_batch(app: &mut App) {
-    scene_columns(app);
-}
-
-/// One row hovered, so its reserve shows Start and More. The hover itself
-/// comes from the script's pointer: the runtime reports the real pointer
-/// position on its first frame, so a scene cannot seed it. The default four
-/// columns fit the viewport, which puts the row's trailing reserve on
-/// screen; a wider table scrolls it out to the right.
-fn scene_hover(app: &mut App) {
-    scene_running(app);
-}
-
-/// All seven columns, three rows with varied names, groups and protocols, one
-/// long name that truncates in Name.
-fn scene_columns(app: &mut App) {
-    let mut rows = vec![
-        demo(
-            "1".to_owned(),
-            "Amsterdam edge".to_owned(),
-            "127.0.0.1",
-            10801,
-        ),
-        demo(
-            "2".to_owned(),
-            "Frankfurt relay, primary uplink, with failover to Amsterdam and back again".to_owned(),
-            "0.0.0.0",
-            10802,
-        ),
-        demo("3".to_owned(), "Tokyo edge".to_owned(), "127.0.0.1", 10803),
-    ];
-    rows[0].protocol = "vless".to_owned();
-    rows[0].group = "work".to_owned();
-    rows[1].protocol = "trojan".to_owned();
-    rows[1].group = "personal".to_owned();
-    rows[2].protocol = "shadowsocks".to_owned();
-    rows[2].group = "work".to_owned();
-    seed(app, rows);
-    app.running.clear();
-    let mut layout = ColumnLayout::default();
-    for column in [ColumnId::Protocol, ColumnId::Upstream, ColumnId::Traffic] {
-        layout.set_hidden(column, false);
-    }
-    app.layout = layout;
-    app.sync();
-}
-
-/// The Columns sheet over the `columns` scene.
-fn scene_column_sheet(app: &mut App) {
-    scene_columns(app);
-    app.sheet = true;
-}
-
-fn kit(dark: bool) -> &'static Kit {
-    static DARK: OnceLock<Kit> = OnceLock::new();
-    static LIGHT: OnceLock<Kit> = OnceLock::new();
-    if dark {
-        DARK.get_or_init(|| Kit::from_palette(palette::dark()))
-    } else {
-        LIGHT.get_or_init(|| Kit::from_palette(palette::light()))
-    }
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let kit = kit(cx.system_dark());
     let mut overlays: Vec<El> = Vec::new();
-
-    let mut main = col()
-        .key("main")
-        .w_full()
-        .h_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(12.0)
-        .px(20.0)
-        .py(16.0)
-        .on_key_preview(selection::on_table_key_preview)
-        .child(
-            row()
-                .key("title-row")
-                .w_full()
-                .center_y()
-                .child(
-                    text("Configurations")
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new("Columns")
-                        .variant(ButtonVariant::Ghost)
-                        .expanded(app.sheet)
-                        .on_press(|app: &mut App| {
-                            app.commit_dragged_widths();
-                            app.sheet = true;
-                        })
-                        .build(kit)
-                        .key("columns-action"),
-                ),
-        )
-        .child(table(app, kit, &mut overlays));
-    if app.rows.is_empty() {
-        main = main.child(
-            text("No configurations yet")
-                .key("empty")
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        );
-    }
-    // Two or more selected: the batch bar takes the controls row's place, so
-    // the table above it never moves. One or none: the status line and the
-    // single Start.
-    let multi = app.table.selected_len() >= 2;
-    let controls = if multi {
-        row()
-            .key("controls")
-            .w_full()
-            .center_y()
-            .child(batch::bar(app, kit, &mut overlays))
-    } else {
-        let selected = app.single_selected();
-        let (status, status_color) = match &app.notice {
-            Some(Notice::Info(text)) => (text.clone(), kit.c.text_muted),
-            Some(Notice::Error(text)) => (text.clone(), kit.c.danger.fg),
-            None => (selection_text(app), kit.c.text_muted),
-        };
-        let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
-            "Stop"
-        } else {
-            "Start"
-        };
-        row()
-            .key("controls")
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                text(status.clone())
-                    .key("status-line")
-                    .role("status")
-                    .label(status)
-                    .font(kit.ty.ui)
-                    .color(status_color)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(
-                Button::new(action)
-                    .on_press(|app: &mut App| app.primary())
-                    .build(kit)
-                    .key("start-stop"),
-            )
-    };
-    main = main.child(controls);
-
+    let window = shell::window(app, cx, kit, &mut overlays);
     sheet::overlays(app, kit, &mut overlays);
-
-    let sidebar = Sidebar::new()
-        .section(SidebarSection::new("Library").count(app.rows.len()))
-        .build(kit);
-    let body = row()
-        .w_full()
-        .h_full()
-        .fill(kit.c.page)
-        .child(
-            col()
-                .key("nav")
-                .w(240.0)
-                .h_full()
-                .fill(kit.c.bg_base)
-                .child(sidebar),
-        )
-        .child(
-            el().key("nav-edge")
-                .w(1.0)
-                .h_full()
-                .fill(kit.c.border_base)
-                .a11y_hidden(),
-        )
-        .child(main);
-    root(body, overlays)
+    root(window, overlays)
 }
 
 /// The status line for one selected row or none: the row's name and its
@@ -937,7 +822,7 @@ fn selection_text(app: &App) -> String {
             "{} · {}",
             row.name,
             if app.running.contains(&row.id) {
-                "Running"
+                "Serving"
             } else {
                 "Stopped"
             }
@@ -953,11 +838,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             rows,
             running,
             layout,
+            panes,
             error,
         } => {
             app.rows = rows;
             app.running = running;
             app.layout = layout;
+            app.restore_panes(panes);
             app.sync();
             if let Some(error) = error {
                 app.notice = Some(Notice::Error(format!(
@@ -1054,6 +941,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
+        Msg::PanesSaved { error } => {
+            if let Some(error) = error {
+                app.banner = Some(format!(
+                    "ManyProxy cannot save your panes: {error}. Widths and open states will reset when it quits."
+                ));
+                // A banner lands at once: an animated one keeps its old
+                // height a few frames, and the slot under it overlaps.
+                _tx.instant();
+            }
+            true
+        }
     }
 }
 
@@ -1083,23 +981,29 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     )
     .name("Configurations")
     .scroll_wide(true)
-    .frozen_columns(1);
+    .frozen_columns(2)
+    // A selection is a wash and a rim, never an accent fill: the kit's own
+    // selection tint follows the accent, so the table takes the contract's.
+    .style(TableStyle {
+        selected: palette::tones(kit.dark).wash,
+        ..TableStyle::from_kit(kit)
+    });
     // The lead gutter is a column, so header and body stay aligned under the
-    // kit's own layout: fixed at core's `RowMetrics::LEAD`, never sorted or
+    // kit's own layout: fixed at the contract's gutter, never sorted or
     // dragged, titled empty. It is not in the layout; the layout's order is
     // the user's and the gutter is not the user's to move.
     table = table.column(
         TableColumn::new(LEAD, "")
-            .width(RowMetrics::LEAD)
-            .min(RowMetrics::LEAD)
-            .max(RowMetrics::LEAD)
+            .width(mark::GUTTER)
+            .min(mark::GUTTER)
+            .max(mark::GUTTER)
             .resizable(false),
     );
     for column in columns::table_columns(&app.layout) {
         table = table.column(column);
     }
-    // The row's More menu opens at the point its button was pressed, so it
-    // is built here, where the overlay layer is in reach; the row hook has none.
+    // The row's More menu opens at the point its button was pressed, so
+    // it is built here, where the overlay layer is in reach; the row hook has none.
     if let Some((id, point)) = &app.row_menu {
         batch::row_menu(id, *point, kit, overlays);
     }
@@ -1115,6 +1019,15 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                 Some(id) if hovered => batch::row_actions(app, id, kit),
                 _ => el().key("reserve").size(RowMetrics::ACTIONS, 0.0),
             };
+            // A selected row wears the contract's rim inside its own edge.
+            let selected = id
+                .as_deref()
+                .is_some_and(|id| app.table.is_selected(row_key(id).as_str()));
+            let row = if selected {
+                row.outline(1.0, -1.0, palette::tones(kit.dark).rim)
+            } else {
+                row
+            };
             row.child(reserve)
                 .on_hover_change(move |app: &mut App, inside, _| {
                     app.hovered = if inside { id.clone() } else { None };
@@ -1127,7 +1040,7 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                 return match row {
                     // Starting and Failed need facts R2a does not track yet;
                     // they arrive with the engine-status task.
-                    Some(row) => columns::lead(
+                    Some(row) => mark::lead(
                         RowPhase::of(app.running.contains(&row.id), false, false),
                         kit,
                     ),
@@ -1163,10 +1076,13 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
         // No `on_column_fit`: the kit's own double-click on a header edge then
         // resets the column, which is the gesture the old table had. Fit is
         // the sheet's button.
+        // The kit's root is keyed `table` and its viewport grows into a
+        // bounded parent: the split's slot, or the column that stands in for
+        // it while the console is closed, gives it the height.
         .build(app, kit)
         .on_any_press(|app: &mut App, button, press, _| app.clear_on_chrome_press(&press, button))
-        .grow(1.0)
-        .min_h(0.0)
+        .w_full()
+        .h_full()
 }
 
 #[cfg(test)]

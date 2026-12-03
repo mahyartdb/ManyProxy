@@ -83,7 +83,6 @@ impl App {
     /// among the rows to start asks first, and nothing starts before the
     /// answer, loopback rows included.
     pub fn batch(&mut self, verb: BatchVerb) {
-        self.commit_dragged_widths();
         let serving = |id: &String| self.running.contains(id);
         let ids: Vec<String> = match verb {
             BatchVerb::Start => self
@@ -93,6 +92,14 @@ impl App {
                 .collect(),
             BatchVerb::Stop => self.selected_ids().into_iter().filter(serving).collect(),
         };
+        self.batch_over(verb, ids);
+    }
+
+    /// A batch over `ids`, already narrowed to the rows the verb can act on:
+    /// a non-loopback bind among a Start's rows asks first, and nothing
+    /// starts before the answer, loopback rows included.
+    pub fn batch_over(&mut self, verb: BatchVerb, ids: Vec<String>) {
+        self.commit_dragged_widths();
         if ids.is_empty() {
             return;
         }

@@ -13,10 +13,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use manyproxy_core::{
-    compare_library_rows, endpoint_full, ColumnId, ColumnLayout, ProxyConfig, RowMetrics, RowPhase,
-    SortContext,
+    compare_library_rows, endpoint_full, ColumnId, ColumnLayout, ProxyConfig, SortContext,
 };
-use rune::el;
 use rune_kit::{Cell, SortDir, TableColumn, TableState};
 
 /// What a row's cell shows in `column`. Health, Upstream and Traffic show a
@@ -30,31 +28,6 @@ pub fn cell(row: &ProxyConfig, column: ColumnId) -> Cell {
         ColumnId::Group => Cell::text(row.group.as_str()),
         ColumnId::Protocol => Cell::text(row.protocol.as_str()),
     }
-}
-
-/// The lead gutter's mark for `phase`: a filled circle in the phase's tone,
-/// a 24pt mark and not a button. The kit's `Glyphs` has no plain dot, so the
-/// circle is an element at core's `RowMetrics::GLYPH`.
-pub fn lead(phase: RowPhase, kit: &'static rune_kit::Kit) -> Cell {
-    let (word, tone) = match phase {
-        RowPhase::Running => ("Running", kit.c.success.fg),
-        RowPhase::Starting => ("Starting", kit.c.text_muted),
-        RowPhase::Stopped => ("Stopped", kit.c.text_muted),
-        RowPhase::Failed => ("Failed", kit.c.danger.fg),
-    };
-    Cell::el(
-        el().key("mark")
-            .role("img")
-            .label_static(word)
-            .focusable(false)
-            .size(RowMetrics::LEAD, RowMetrics::GLYPH)
-            .center()
-            .child(
-                el().size(RowMetrics::GLYPH, RowMetrics::GLYPH)
-                    .radius(RowMetrics::GLYPH / 2.0)
-                    .fill(tone),
-            ),
-    )
 }
 
 /// How wide `row`'s cell in `column` lays out, in points, in the face and
