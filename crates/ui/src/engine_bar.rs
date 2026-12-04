@@ -46,15 +46,17 @@ fn verb(
 /// help. Detecting a missing engine is the console task's; this is the bar
 /// with the engine present.
 pub fn bar(app: &App, kit: &'static Kit) -> El {
-    // Counted over the rows in view, so a reply that lands a serving id the
-    // library no longer holds can never make the stopped count negative.
+    // Counted over the rows in the current scope, never the filter: the nav
+    // owns the scope, and the bar's all-verbs count what they will act on.
+    let in_scope = |id: &String| app.row(id).is_some_and(|row| app.scope.contains(row));
+    let total = app.sorted.iter().filter(|id| in_scope(id)).count();
     let serving = app
         .sorted
         .iter()
-        .filter(|id| app.running.contains(*id))
+        .filter(|id| in_scope(id) && app.running.contains(*id))
         .count();
     let failing = failing(app);
-    let stopped = app.sorted.len() - serving;
+    let stopped = total - serving;
     let count = RollingText::new("serving-count", serving.to_string())
         .font(kit.ty.ui)
         .color(kit.c.text_base)
@@ -141,7 +143,10 @@ impl App {
             .sorted
             .clone()
             .into_iter()
-            .filter(|id| serving(id) == (verb == BatchVerb::Stop))
+            .filter(|id| {
+                self.row(id).is_some_and(|row| self.scope.contains(row))
+                    && serving(id) == (verb == BatchVerb::Stop)
+            })
             .collect();
         self.batch_over(verb, ids);
     }

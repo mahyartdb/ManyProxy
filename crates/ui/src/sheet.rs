@@ -25,6 +25,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
     let description = match confirm {
         Confirm::One { config } => lan_confirm_text(&config.name, &config.bind_ip),
         Confirm::Batch { lan, .. } => lan_confirm_description(lan),
+        Confirm::Delete { .. } => return,
     };
     dialog(
         Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
@@ -51,10 +52,57 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                                 Some(Confirm::Batch { ids, .. }) => {
                                     app.send_batch(BatchVerb::Start, ids)
                                 }
-                                None => {}
+                                Some(Confirm::Delete { .. }) | None => {}
                             })
                             .build(kit)
                             .key("lan-confirm-start"),
+                    ),
+            ),
+        kit,
+        layer,
+    );
+}
+
+/// The bulk delete confirm: the count and every row's name, with Cancel on
+/// the safe answer. Deleting a running row stops it first.
+fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<El>) {
+    let description = format!(
+        "Delete {} config{}? {} This cannot be undone.",
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let ids = ids.to_vec();
+    dialog(
+        Dialog::new("delete-confirm", "Delete configs")
+            .open(true)
+            .description(description)
+            .fit()
+            .on_close(|app: &mut App| app.confirm = None)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .on_press(|app: &mut App| app.confirm = None)
+                            .build(kit)
+                            .key("delete-confirm-cancel"),
+                    )
+                    .child(
+                        Button::new("Delete")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |app: &mut App| {
+                                app.confirm = None;
+                                app.delete_rows(ids.clone());
+                            })
+                            .build(kit)
+                            .key("delete-confirm-delete"),
                     ),
             ),
         kit,
@@ -170,8 +218,10 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
 
 /// Builds whichever dialogs `app` has open into the kit's overlay `layer`.
 pub fn overlays(app: &App, kit: &Kit, layer: &mut Vec<El>) {
-    if let Some(confirm) = &app.confirm {
-        lan_confirm(confirm, kit, layer);
+    match &app.confirm {
+        Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),
+        Some(confirm) => lan_confirm(confirm, kit, layer),
+        None => {}
     }
     if app.sheet {
         columns(app.layout, kit, layer);

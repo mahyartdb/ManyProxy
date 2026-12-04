@@ -19,6 +19,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem};
 pub enum BatchVerb {
     Start,
     Stop,
+    Test,
 }
 
 impl BatchVerb {
@@ -26,6 +27,7 @@ impl BatchVerb {
         match self {
             BatchVerb::Start => "Start",
             BatchVerb::Stop => "Stop",
+            BatchVerb::Test => "Test",
         }
     }
 
@@ -34,6 +36,7 @@ impl BatchVerb {
         match self {
             BatchVerb::Start => "Started",
             BatchVerb::Stop => "Stopped",
+            BatchVerb::Test => "Tested",
         }
     }
 }
@@ -59,17 +62,20 @@ impl BatchRun {
         self.finished
     }
 
-    /// "Started 3", or "Started 2, 1 failed: Delta" naming every failed row.
+    /// "Started 3", or "Started 2 of 3. 1 failed: Delta" naming every failed
+    /// row. The plain success form is the old status line's exact words.
     pub fn result(&self) -> String {
-        let mut result = format!("{} {}", self.verb.reported(), self.applied.len());
-        if !self.failed.is_empty() {
-            result.push_str(&format!(
-                ", {} failed: {}",
-                self.failed.len(),
-                self.failed.join(", ")
-            ));
+        if self.failed.is_empty() {
+            return format!("{} {}", self.verb.reported(), self.applied.len());
         }
-        result
+        format!(
+            "{} {} of {}. {} failed: {}",
+            self.verb.reported(),
+            self.applied.len(),
+            self.ids.len(),
+            self.failed.len(),
+            self.failed.join(", ")
+        )
     }
 }
 
@@ -89,8 +95,33 @@ impl App {
                 .filter(|id| !serving(id))
                 .collect(),
             BatchVerb::Stop => self.selected_ids().into_iter().filter(serving).collect(),
+            BatchVerb::Test => self.selected_ids(),
         };
         self.batch_over(verb, ids);
+    }
+
+    /// Opens the destructive confirm for the selected set. The dialog names
+    /// every row and the count; Cancel removes none.
+    pub fn confirm_delete(&mut self) {
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let names: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.row(id))
+            .map(|row| row.name.clone())
+            .collect();
+        self.confirm = Some(Confirm::Delete { ids, names });
+    }
+
+    /// Sends the confirmed delete. The worker stops a running row first, then
+    /// removes it.
+    pub fn delete_rows(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.send(crate::Job::Delete { ids });
     }
 
     /// A batch over `ids`, already narrowed to the rows the verb can act on:
@@ -142,15 +173,23 @@ impl App {
     /// The batch bar's text: the count, and the last batch's result once it
     /// has landed and the selection has not changed since.
     fn batch_status(&self) -> String {
+        let selected = self.table.selected_len();
         match &self.batch {
             Some(batch) if batch.is_finished() => {
-                format!(
-                    "{} selected · {}",
-                    self.table.selected_len(),
-                    batch.result()
-                )
+                format!("{selected} selected · {}", batch.result())
             }
-            _ => format!("{} selected", self.table.selected_len()),
+            _ => {
+                let serving = self
+                    .selected_ids()
+                    .iter()
+                    .filter(|id| self.running.contains(*id))
+                    .count();
+                if serving == 0 {
+                    format!("{selected} selected")
+                } else {
+                    format!("{selected} selected · {serving} serving")
+                }
+            }
         }
     }
 }
@@ -221,6 +260,20 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(|app: &mut App| app.batch(BatchVerb::Stop))
                 .build(kit)
                 .key("batch-stop"),
+        )
+        .child(
+            Button::new("Test")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|app: &mut App| app.batch(BatchVerb::Test))
+                .build(kit)
+                .key("batch-test"),
+        )
+        .child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Danger)
+                .on_press(|app: &mut App| app.confirm_delete())
+                .build(kit)
+                .key("batch-delete"),
         )
         .child(more)
 }
@@ -317,6 +370,7 @@ impl App {
                 self.confirm = Some(Confirm::One { config });
             }
             BatchVerb::Start => self.start(config),
+            BatchVerb::Test => {}
         }
     }
 }

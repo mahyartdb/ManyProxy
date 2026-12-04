@@ -2,7 +2,7 @@
 //! a setup applied, so a scene can be rendered and read back. `SCENES` is
 //! what `--list-scenes` prints and `--scene` selects.
 
-use manyproxy_core::{ColumnId, ColumnLayout, ProxyConfig, Secret};
+use manyproxy_core::{ColumnId, ColumnLayout, ProxyConfig, Secret, Subscription};
 use rune_kit::TableState;
 
 use crate::{App, Confirm};
@@ -19,6 +19,9 @@ pub const SCENES: &[Scene] = &[
     ("columns", scene_columns),
     ("column-sheet", scene_column_sheet),
     ("batch", scene_batch),
+    ("filters", scene_filters),
+    ("filters-no-match", scene_filters_no_match),
+    ("filters-source", scene_filters_source),
     ("hover", scene_hover),
     ("shell", scene_shell),
     ("shell-console", scene_shell_console),
@@ -49,6 +52,11 @@ fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
 /// Replaces the library and re-derives what the table reads from it.
 pub(crate) fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
     app.rows = rows;
+    let mut counts = std::collections::BTreeMap::new();
+    for row in &app.rows {
+        *counts.entry(row.group.clone()).or_insert(0usize) += 1;
+    }
+    app.groups = counts.into_iter().collect();
     app.sync();
 }
 
@@ -175,6 +183,77 @@ fn scene_lan_confirm(app: &mut App) {
 /// path, so a scene cannot seed three selected rows.
 fn scene_batch(app: &mut App) {
     scene_columns(app);
+}
+
+/// Forty-one rows, a search and two facets: seven remain. The first seven
+/// are the relay rows, running and vless; the rest are stopped shadowsocks
+/// nodes.
+fn scene_filters(app: &mut App) {
+    let mut rows = Vec::new();
+    for i in 1..=41 {
+        let relay = i <= 7;
+        let mut row = demo(
+            i.to_string(),
+            if relay {
+                format!("Relay {i:02}")
+            } else {
+                format!("Node {i:02}")
+            },
+            "127.0.0.1",
+            10800 + i as u16,
+        );
+        row.protocol = if relay { "vless" } else { "shadowsocks" }.to_owned();
+        row.group = if i % 2 == 0 { "personal" } else { "work" }.to_owned();
+        rows.push(row);
+    }
+    seed(app, rows);
+    app.running = (1..=7).map(|i| i.to_string()).collect();
+    app.query = manyproxy_core::FilterQuery::default();
+    app.query.set_search("relay");
+    app.query
+        .statuses
+        .insert(manyproxy_core::StatusFacet::Running);
+    app.query.protocols.insert("vless".to_owned());
+    app.search_edit.text = "relay".to_owned();
+    app.sync();
+}
+
+/// The same library with a search that keeps no row: the no-match surface,
+/// not the empty library.
+fn scene_filters_no_match(app: &mut App) {
+    scene_filters(app);
+    app.query = manyproxy_core::FilterQuery::default();
+    app.query.set_search("nothing matches this");
+    app.search_edit.text = "nothing matches this".to_owned();
+    app.sync();
+}
+
+/// A source scope: the nav lists one feed, its rows, and the source strip
+/// under them with freshness, quota and traffic.
+fn scene_filters_source(app: &mut App) {
+    scene_filters(app);
+    app.subscriptions = vec![Subscription {
+        id: "feed-1".to_owned(),
+        label: "Team feed".to_owned(),
+        url: Secret::default(),
+        group: "work".to_owned(),
+        auto_refresh: true,
+        last_refresh_at: Some(1_700_000_000),
+        last_error: None,
+        failures: Vec::new(),
+        interval_secs: 86_400,
+        quota_used: Some(12 * 1024 * 1024 * 1024),
+        quota_total: Some(50 * 1024 * 1024 * 1024),
+        quota_expire: Some(1_700_000_000 + 86_400 * 20),
+    }];
+    for row in &mut app.rows[..7] {
+        row.subscription_id = Some("feed-1".to_owned());
+    }
+    for row in &app.rows[..7] {
+        app.traffic
+            .insert(row.id.clone(), (3 * 1024 * 1024, 12 * 1024 * 1024));
+    }
+    app.set_scope(manyproxy_core::LibraryScope::Source("feed-1".to_owned()));
 }
 
 /// One row hovered, so its reserve shows Start and More. The hover itself

@@ -11,7 +11,7 @@ use rune_kit::shell::{
 use rune_kit::{Button, ButtonVariant, Card, Kit, SplitPane, TabStrip};
 
 use crate::batch;
-use crate::{engine_bar, nav, palette, selection, table_style, App, Notice};
+use crate::{engine_bar, filters, nav, palette, selection, table_style, App};
 
 /// The slot that holds the status line and Start/Stop, or the batch bar.
 pub const SLOT: f32 = 36.0;
@@ -124,12 +124,19 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             .key("controls")
             .w_full()
             .h(SLOT)
+            .px(20.0)
             .center_y()
             .child(batch::bar(app, kit, overlays))
     } else {
-        controls(app, kit)
+        filters::filter_row(app, kit, overlays)
     };
-    let table_el = crate::table(app, kit, overlays);
+    // No match is its own surface, not an empty library: the rows exist, the
+    // query keeps none. The split keeps its rect and the console its height.
+    let table_el = if app.no_match() {
+        filters::no_match(kit)
+    } else {
+        crate::table(app, kit, overlays)
+    };
     // One split, mounted whether or not the console stands: swapping a bare
     // column for a split under the same key would unmount the table beside
     // its own mount, and for the exit's frames every row would be drawn
@@ -176,46 +183,6 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(split),
-        )
-}
-
-/// The status line and the single Start/Stop for one selected row or none.
-fn controls(app: &App, kit: &'static Kit) -> El {
-    let selected = app.single_selected();
-    let (status, status_color) = match &app.notice {
-        Some(Notice::Info(text)) => (text.clone(), kit.c.text_muted),
-        Some(Notice::Error(text)) => (text.clone(), kit.c.danger.fg),
-        None => (crate::selection_text(app), kit.c.text_muted),
-    };
-    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
-        "Stop"
-    } else {
-        "Start"
-    };
-    row()
-        .key("controls")
-        .w_full()
-        .h(SLOT)
-        .gap(12.0)
-        .px(20.0)
-        .center_y()
-        .child(
-            text(status.clone())
-                .key("status-line")
-                .role("status")
-                .label(status)
-                .font(kit.ty.ui)
-                .color(status_color)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            rune_kit::Button::new(action)
-                .variant(rune_kit::ButtonVariant::Submit)
-                .on_press(|app: &mut App| app.primary())
-                .build(kit)
-                .key("start-stop"),
         )
 }
 

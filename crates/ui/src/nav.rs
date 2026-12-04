@@ -1,26 +1,21 @@
 //! The nav: the kit's `Sidebar` in `SplitView`'s leading pane. A scope list
 //! that must be summoned is a list nobody switches, so it is a dock, never
 //! an overlay, and it collapses only when the user says so.
+//!
+//! The counts are scope totals measured before search and facets, so a filter
+//! never moves the nav. A source scope adds the source strip under its row:
+//! freshness, the count, quota and traffic, Refresh, and Manage (which waits
+//! for the subscription manager in the import task).
 
-use rune::El;
-use rune_kit::{Kit, Sidebar, SidebarRow, SidebarSection};
+use manyproxy_core::{
+    format_bytes, format_expire, format_last_refresh, now_unix, LibraryScope, Subscription,
+    DEFAULT_GROUP,
+};
+use rune::{col, el, row, text, El};
+use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
+use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::App;
-
-/// The nav's scope: what the table lists. One row in this task; Groups and
-/// Sources arrive with the filter task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    All,
-}
-
-impl Scope {
-    fn name(self) -> &'static str {
-        match self {
-            Scope::All => "All configs",
-        }
-    }
-}
+use crate::{App, Job, Notice};
 
 /// The footer's destinations. Each opens nothing yet; each is keyed and
 /// selectable, so the row exists before the surface it will open does.
@@ -47,36 +42,239 @@ impl Destination {
 }
 
 /// What the nav has selected: a scope, or a footer destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavSelection {
-    Scope(Scope),
+    Scope(LibraryScope),
     Destination(Destination),
 }
 
-/// The nav's content: `All configs` carrying the library total, and the
-/// footer's two destinations. The list's accessible name is "Scopes".
+/// The nav's content: `All configs` carrying the library total, every group
+/// with its count, every source with a freshness dot, and the footer's two
+/// destinations. The list's accessible name is "Scopes".
 pub fn sidebar(app: &App, kit: &'static Kit) -> El {
-    let all = SidebarRow::new(Scope::All.name())
+    let all = SidebarRow::new("All configs")
         .detail(app.rows.len().to_string())
-        .selected(matches!(app.nav, NavSelection::Scope(_)))
-        .on_select(|app: &mut App, _| app.nav = NavSelection::Scope(Scope::All))
+        .selected(app.scope == LibraryScope::All)
+        .on_select(|app: &mut App, _| app.set_scope(LibraryScope::All))
         .build(kit)
         .key("nav-all");
-    let footer = |destination: Destination| {
-        SidebarRow::new(destination.name())
-            .selected(app.nav == NavSelection::Destination(destination))
-            .on_select(move |app: &mut App, _| app.nav = NavSelection::Destination(destination))
-            .build(kit)
-            .key(destination.key())
-    };
-    Sidebar::new()
+
+    let mut groups = SidebarSection::new("Groups").count(app.groups.len());
+    let mut named: Vec<&(String, usize)> = app
+        .groups
+        .iter()
+        .filter(|(name, _)| name != DEFAULT_GROUP)
+        .collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    for (group_index, (name, count)) in named.into_iter().enumerate() {
+        let scope = LibraryScope::Group(name.clone());
+        groups = groups.row(
+            SidebarRow::new(name.clone())
+                .detail(count.to_string())
+                .selected(app.scope == scope)
+                .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
+                .build(kit)
+                .key(format!("nav-group-{group_index}")),
+        );
+    }
+    if let Some((_, count)) = app.groups.iter().find(|(name, _)| name == DEFAULT_GROUP) {
+        groups = groups.row(
+            SidebarRow::new("Ungrouped")
+                .detail(count.to_string())
+                .selected(app.scope == LibraryScope::Ungrouped)
+                .on_select(|app: &mut App, _| app.set_scope(LibraryScope::Ungrouped))
+                .build(kit)
+                .key("nav-ungrouped"),
+        );
+    }
+
+    let mut sidebar = Sidebar::new()
         .label("Scopes")
-        .section(
-            SidebarSection::new("Library")
-                .count(app.rows.len())
-                .row(all),
-        )
-        .footer(footer(Destination::Presets))
-        .footer(footer(Destination::Settings))
+        .section(SidebarSection::new("Library").row(all));
+    if !app.groups.is_empty() {
+        sidebar = sidebar.section(groups);
+    }
+    if !app.subscriptions.is_empty() {
+        let mut sources = SidebarSection::new("Sources").count(app.subscriptions.len());
+        for (index, sub) in app.subscriptions.iter().enumerate() {
+            let scope = LibraryScope::Source(sub.id.clone());
+            let count = app
+                .rows
+                .iter()
+                .filter(|row| row.subscription_id.as_deref() == Some(sub.id.as_str()))
+                .count();
+            sources = sources.row(
+                SidebarRow::new(sub.label.clone())
+                    .detail(count.to_string())
+                    .status(RowStatus::Other(freshness_dot(sub, kit)))
+                    .selected(app.scope == scope)
+                    .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
+                    .build(kit)
+                    .key(format!("nav-source-{index}")),
+            );
+        }
+        sidebar = sidebar.section(sources);
+    }
+    if let Some(strip) = source_strip(app, kit) {
+        sidebar = sidebar.child(strip);
+    }
+    sidebar
+        .footer(destination(Destination::Presets, app, kit))
+        .footer(destination(Destination::Settings, app, kit))
         .build(kit)
+}
+
+fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
+    SidebarRow::new(destination.name())
+        .selected(app.nav == NavSelection::Destination(destination))
+        .on_select(move |app: &mut App, _| app.nav = NavSelection::Destination(destination))
+        .build(kit)
+        .key(destination.key())
+}
+
+/// A source's freshness as a dot: red after a failed refresh, amber when it
+/// has never refreshed, green otherwise.
+fn freshness_dot(sub: &Subscription, kit: &'static Kit) -> El {
+    let tone = if sub.last_error.is_some() {
+        kit.c.danger.icon
+    } else if sub.last_refresh_at.is_none() {
+        kit.c.warning.icon
+    } else {
+        kit.c.success.icon
+    };
+    el().key("freshness-dot")
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(tone)
+        .a11y_hidden()
+}
+
+/// The strip under a source scope: its label and freshness, the rows it holds,
+/// quota and traffic, Refresh, and Manage.
+fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
+    let LibraryScope::Source(id) = &app.scope else {
+        return None;
+    };
+    let sub = app.subscriptions.iter().find(|sub| &sub.id == id)?;
+    let rows: Vec<_> = app
+        .rows
+        .iter()
+        .filter(|row| row.subscription_id.as_deref() == Some(id.as_str()))
+        .collect();
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for row in &rows {
+        if let Some((row_rx, row_tx)) = app.traffic.get(&row.id) {
+            rx = rx.saturating_add(*row_rx);
+            tx = tx.saturating_add(*row_tx);
+        }
+    }
+    let now = now_unix();
+    let freshness = format_last_refresh(sub.last_refresh_at, now);
+    let quota = match (sub.quota_used, sub.quota_total) {
+        (Some(used), Some(total)) => format!(
+            "{} / {}",
+            format_bytes(used.max(0) as u64),
+            format_bytes(total.max(0) as u64)
+        ),
+        (Some(used), None) => format_bytes(used.max(0) as u64),
+        _ => "No quota".to_owned(),
+    };
+    let expire = sub
+        .quota_expire
+        .map(|expire| format!(" · {}", format_expire(expire, now)))
+        .unwrap_or_default();
+    let traffic = if rx == 0 && tx == 0 {
+        "No traffic".to_owned()
+    } else {
+        format!(
+            "\u{2191} {} \u{00b7} \u{2193} {}",
+            format_bytes(tx),
+            format_bytes(rx)
+        )
+    };
+    let label = sub.label.clone();
+    let refresh_id = sub.id.clone();
+    Some(
+        col()
+            .key("source-strip")
+            .w_full()
+            .gap(2.0)
+            .px(8.0)
+            .py(6.0)
+            .child(
+                text(format!("{label} \u{00b7} {freshness}"))
+                    .key("source-freshness")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_base)
+                    .truncate(),
+            )
+            .child(
+                text(format!("{} configs \u{00b7} {quota}", rows.len()))
+                    .key("source-counts")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            )
+            .child(
+                text(format!("{traffic}{expire}"))
+                    .key("source-traffic")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .key("source-actions")
+                    .gap(4.0)
+                    .child(
+                        Button::new("Refresh")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(move |app: &mut App| app.refresh_source(&refresh_id))
+                            .build(kit)
+                            .key("source-refresh"),
+                    )
+                    .child(
+                        Button::new("Manage")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(move |app: &mut App| {
+                                app.notice = Some(Notice::Info(
+                                    "The subscription manager arrives with the import task."
+                                        .to_owned(),
+                                ));
+                            })
+                            .build(kit)
+                            .key("source-manage"),
+                    ),
+            ),
+    )
+}
+
+impl App {
+    /// Refresh the one source a source scope names.
+    pub fn refresh_source(&mut self, id: &str) {
+        self.send(Job::RefreshSources {
+            ids: vec![id.to_owned()],
+        });
+    }
+
+    /// Refresh every source the current scope names: one for a source, every
+    /// subscription in a group, all of them for `All configs`.
+    pub fn refresh_scope(&mut self) {
+        let ids: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|sub| match &self.scope {
+                LibraryScope::All => true,
+                LibraryScope::Group(group) => &sub.group == group,
+                LibraryScope::Ungrouped => sub.group == DEFAULT_GROUP,
+                LibraryScope::Source(id) => &sub.id == id,
+            })
+            .map(|sub| sub.id.clone())
+            .collect();
+        if !ids.is_empty() {
+            self.send(Job::RefreshSources { ids });
+        }
+    }
 }

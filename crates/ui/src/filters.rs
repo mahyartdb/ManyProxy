@@ -1,0 +1,443 @@
+//! The filter row: search, the status and protocol facets, the long-tail
+//! Filter menu, the true count and Clear. It occupies the 36pt slot under the
+//! band; the batch bar takes that slot back when two or more rows are selected.
+//!
+//! Filtering is view state over the rows the view already holds. It never
+//! reaches the worker and never touches the store: [`crate::App::sync`]
+//! rebuilds the visible ids with core's query, and every repaint reads them.
+
+use std::collections::BTreeSet;
+
+use manyproxy_core::{LatencyBucket, LatencyFacet, PortPredicate, RowPhase, StatusFacet};
+use rune::{col, el, row as row_el, text, El};
+use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, TextInput};
+
+use crate::{mark, App, Notice};
+
+/// The status facets in the order the row shows them, with the mark's shape
+/// and the word beside it. Core spells the failed phase `Dead`; the row and
+/// the user say Failed.
+const STATUS: [(StatusFacet, &str, RowPhase); 3] = [
+    (StatusFacet::Running, "Running", RowPhase::Running),
+    (StatusFacet::Stopped, "Stopped", RowPhase::Stopped),
+    (StatusFacet::Dead, "Failed", RowPhase::Failed),
+];
+
+/// The filter row, in the slot under the band.
+pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
+    let status = status_label(app);
+    let protocol = protocol_label(app);
+    let filter = filter_label(app);
+    let status_menu = Menu::new("filter-status")
+        .trigger(
+            Button::new(status)
+                .variant(ButtonVariant::Ghost)
+                .expanded(app.status_menu)
+                .on_press(|app: &mut App| app.status_menu = !app.status_menu)
+                .build(kit)
+                .key("filter-status"),
+        )
+        .label("Status")
+        .open(app.status_menu)
+        .on_close(|app: &mut App| app.status_menu = false);
+    let status_menu = STATUS
+        .iter()
+        .fold(status_menu, |menu, (facet, word, phase)| {
+            let facet = *facet;
+            menu.item(
+                MenuItem::new(*word)
+                    .key(format!("status-{}", word.to_lowercase()))
+                    .lead(mark::lamp(*phase, kit))
+                    .checked(app.query.statuses.contains(&facet))
+                    .on_select(move |app: &mut App| app.toggle_status(facet)),
+            )
+        })
+        .build(kit, layer);
+    let protocol_menu = Menu::new("filter-protocol")
+        .trigger(
+            Button::new(protocol)
+                .variant(ButtonVariant::Ghost)
+                .expanded(app.protocol_menu)
+                .on_press(|app: &mut App| app.protocol_menu = !app.protocol_menu)
+                .build(kit)
+                .key("filter-protocol"),
+        )
+        .label("Protocol")
+        .open(app.protocol_menu)
+        .on_close(|app: &mut App| app.protocol_menu = false);
+    // A closed menu builds no rows: its options are read only while it shows.
+    let protocol_menu = if app.protocol_menu {
+        app.protocol_options()
+            .into_iter()
+            .fold(protocol_menu, |menu, protocol| {
+                let chosen = app.query.protocols.contains(&protocol);
+                let choice = protocol.clone();
+                menu.item(
+                    MenuItem::new(protocol.clone())
+                        .key(format!("protocol-{}", key_part(&protocol)))
+                        .checked(chosen)
+                        .on_select(move |app: &mut App| app.toggle_protocol(choice.clone())),
+                )
+            })
+    } else {
+        protocol_menu
+    };
+    let protocol_menu = protocol_menu.build(kit, layer);
+    let filter_menu = Menu::new("filter-menu")
+        .trigger(
+            Button::new(filter)
+                .variant(ButtonVariant::Ghost)
+                .expanded(app.filter_menu)
+                .on_press(|app: &mut App| app.filter_menu = !app.filter_menu)
+                .build(kit)
+                .key("filter-menu"),
+        )
+        .label("Filter")
+        .open(app.filter_menu)
+        .on_close(|app: &mut App| app.filter_menu = false)
+        .group_label("Bind");
+    let filter_menu = if app.filter_menu {
+        app.binds().into_iter().fold(filter_menu, |menu, bind| {
+            let chosen = app.query.binds.contains(&bind);
+            let choice = bind.clone();
+            menu.item(
+                MenuItem::new(bind.clone())
+                    .key(format!("bind-{}", key_part(&bind)))
+                    .checked(chosen)
+                    .on_select(move |app: &mut App| app.toggle_bind(choice.clone())),
+            )
+        })
+    } else {
+        filter_menu
+    };
+    let filter_menu = if app.filter_menu {
+        let filter_menu = filter_menu.group_label("Group");
+        let filter_menu = app
+            .groups_in_scope()
+            .into_iter()
+            .fold(filter_menu, |menu, group| {
+                let chosen = app.group_filter.contains(&group);
+                let choice = group.clone();
+                menu.item(
+                    MenuItem::new(group.clone())
+                        .key(format!("group-filter-{}", key_part(&group)))
+                        .checked(chosen)
+                        .on_select(move |app: &mut App| app.toggle_group_filter(choice.clone())),
+                )
+            });
+        let filter_menu = filter_menu.group_label("Latency");
+        let filter_menu = LatencyBucket::ALL.iter().fold(filter_menu, |menu, bucket| {
+            let bucket = *bucket;
+            menu.item(
+                MenuItem::new(latency_word(bucket))
+                    .key(format!("latency-{}", bucket.token()))
+                    .checked(app.query.latency.bucket == bucket)
+                    .on_select(move |app: &mut App| app.set_latency(bucket)),
+            )
+        });
+        let filter_menu = filter_menu.group_label("Port");
+        let filter_menu = app.ports().into_iter().fold(filter_menu, |menu, port| {
+            let chosen = app.query.port == Some(PortPredicate { lo: port, hi: port });
+            menu.item(
+                MenuItem::new(port.to_string())
+                    .key(format!("port-{port}"))
+                    .checked(chosen)
+                    .on_select(move |app: &mut App| app.set_port(port)),
+            )
+        });
+        filter_menu.item(
+            MenuItem::new("Any port")
+                .key("port-any")
+                .checked(app.query.port.is_none())
+                .on_select(|app: &mut App| app.set_port(0)),
+        )
+    } else {
+        filter_menu
+    };
+    let filter_menu = filter_menu.build(kit, layer);
+
+    let selected = app.single_selected();
+    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
+        "Stop"
+    } else {
+        "Start"
+    };
+    let (status_text, status_color) = match &app.notice {
+        Some(Notice::Info(words)) => (words.clone(), kit.c.text_muted),
+        Some(Notice::Error(words)) => (words.clone(), kit.c.danger.fg),
+        None => (crate::selection_text(app), kit.c.text_muted),
+    };
+    row_el()
+        .key("controls")
+        .w_full()
+        .h(crate::shell::SLOT)
+        .px(20.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&app.search_edit)
+                .placeholder("Search")
+                .label("Search configs")
+                .leading_icon(kit.glyph.search)
+                .clear_button()
+                .width(Some(180.0))
+                .height(28.0)
+                .on_edit(|app: &mut App| &mut app.search_edit)
+                .on_change(|app: &mut App, _| app.search_changed())
+                .on_submit(|app: &mut App, _| app.search_changed())
+                .build(kit)
+                .key("filter-search"),
+        )
+        .child(status_menu)
+        .child(protocol_menu)
+        .child(filter_menu)
+        .child(el().key("filter-spacer").grow(1.0).a11y_hidden())
+        .child(
+            text(status_text.clone())
+                .key("status-line")
+                .role("status")
+                .label(status_text)
+                .font(kit.ty.ui)
+                .color(status_color)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .max_w(240.0),
+        )
+        .child(
+            text(format!("{} of {}", app.visible.len(), app.scope_total()))
+                .key("filter-count")
+                .role("status")
+                .font(kit.ty.mono.features("'tnum' 1"))
+                .color(kit.c.text_muted),
+        )
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|app: &mut App| app.clear_filters())
+                .build(kit)
+                .key("filter-clear"),
+        )
+        .child(
+            Button::new(action)
+                .variant(ButtonVariant::Submit)
+                .on_press(|app: &mut App| app.primary())
+                .build(kit)
+                .key("start-stop"),
+        )
+}
+
+/// The no-match surface: the library has rows, the query keeps none. It is not
+/// the empty library, whose fix is to add a config.
+pub fn no_match(kit: &'static Kit) -> El {
+    col()
+        .key("no-match")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(8.0)
+        .child(
+            text("No configs match")
+                .key("no-match-title")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base),
+        )
+        .child(
+            text("Clear the search and facets to see every config in this scope.")
+                .key("no-match-detail")
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
+        )
+        .child(
+            Button::new("Clear filters")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|app: &mut App| app.clear_filters())
+                .build(kit)
+                .key("no-match-clear"),
+        )
+}
+
+fn status_label(app: &App) -> String {
+    match app.query.statuses.len() {
+        0 => "Status".to_owned(),
+        1 => STATUS
+            .iter()
+            .find(|(facet, ..)| app.query.statuses.contains(facet))
+            .map(|(_, word, _)| (*word).to_owned())
+            .unwrap_or_else(|| "Status".to_owned()),
+        count => format!("Status ({count})"),
+    }
+}
+
+fn protocol_label(app: &App) -> String {
+    match app.query.protocols.len() {
+        0 => "Protocol".to_owned(),
+        1 => format!(
+            "Protocol: {}",
+            app.query
+                .protocols
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_default()
+        ),
+        count => format!("Protocol ({count})"),
+    }
+}
+
+fn filter_label(app: &App) -> String {
+    let count = app.query.long_tail_count() + usize::from(!app.group_filter.is_empty());
+    if count == 0 {
+        "Filter".to_owned()
+    } else {
+        format!("Filter {count}")
+    }
+}
+
+fn latency_word(bucket: LatencyBucket) -> &'static str {
+    match bucket {
+        LatencyBucket::Any => "Any",
+        LatencyBucket::Ms100 => "100 ms or less",
+        LatencyBucket::Ms300 => "300 ms or less",
+        LatencyBucket::Ms1000 => "1000 ms or less",
+    }
+}
+
+/// A facet value as an element-key segment: lowercase, and anything that is
+/// not a letter or digit becomes `-`.
+fn key_part(raw: &str) -> String {
+    let mut key = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch.to_ascii_lowercase());
+        } else if !key.ends_with('-') {
+            key.push('-');
+        }
+    }
+    key.trim_matches('-').to_owned()
+}
+
+impl App {
+    /// Whether the query keeps no row while the library has some: the
+    /// no-match surface, distinct from an empty library.
+    pub fn no_match(&self) -> bool {
+        !self.rows.is_empty()
+            && self.visible.is_empty()
+            && (self.query.is_active() || !self.group_filter.is_empty())
+    }
+
+    /// The search field changed: adopt its text, apply it, repaint.
+    pub fn search_changed(&mut self) {
+        let text = self.search_edit.text.clone();
+        self.query.set_search(text);
+        self.sync();
+    }
+
+    /// Empties every facet and the search. The scope is the nav's and stays.
+    pub fn clear_filters(&mut self) {
+        self.query = manyproxy_core::FilterQuery::default();
+        self.group_filter.clear();
+        self.search_edit = rune::TextEdit::default();
+        self.status_menu = false;
+        self.protocol_menu = false;
+        self.filter_menu = false;
+        self.sync();
+    }
+
+    pub fn toggle_status(&mut self, status: StatusFacet) {
+        if !self.query.statuses.remove(&status) {
+            self.query.statuses.insert(status);
+        }
+        self.sync();
+    }
+
+    pub fn toggle_protocol(&mut self, protocol: String) {
+        if !self.query.protocols.remove(&protocol) {
+            self.query.protocols.insert(protocol);
+        }
+        self.sync();
+    }
+
+    pub fn toggle_bind(&mut self, bind: String) {
+        if !self.query.binds.remove(&bind) {
+            self.query.binds.insert(bind);
+        }
+        self.sync();
+    }
+
+    pub fn toggle_group_filter(&mut self, group: String) {
+        if !self.group_filter.remove(&group) {
+            self.group_filter.insert(group);
+        }
+        self.sync();
+    }
+
+    pub fn set_latency(&mut self, bucket: LatencyBucket) {
+        self.query.latency = LatencyFacet {
+            bucket,
+            include_unprobed: true,
+        };
+        self.sync();
+    }
+
+    /// `0` clears the port facet; any other value is that exact port.
+    pub fn set_port(&mut self, port: u16) {
+        self.query.port = (port != 0).then_some(PortPredicate { lo: port, hi: port });
+        self.sync();
+    }
+
+    /// The protocols present in the current scope, alphabetical.
+    pub fn protocol_options(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| self.scope.contains(row))
+            .map(|row| row.protocol.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The binds present in the current scope, alphabetical.
+    pub fn binds(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| self.scope.contains(row))
+            .map(|row| row.bind_ip.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The groups present in the current scope, alphabetical.
+    pub fn groups_in_scope(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| self.scope.contains(row))
+            .map(|row| row.group.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The ports present in the current scope, ascending.
+    pub fn ports(&self) -> Vec<u16> {
+        self.rows
+            .iter()
+            .filter(|row| self.scope.contains(row))
+            .map(|row| row.port)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The nav's scope changed: the selection clears whole; search, status
+    /// and protocol stay.
+    pub fn set_scope(&mut self, scope: manyproxy_core::LibraryScope) {
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope.clone();
+        self.nav = crate::nav::NavSelection::Scope(scope);
+        self.reset_table_selection();
+    }
+}

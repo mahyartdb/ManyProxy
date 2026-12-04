@@ -80,6 +80,22 @@ impl App {
         self.notice = None;
     }
 
+    /// Clears the set, the anchor and the focus, keeping the sort: a scope
+    /// change and a delete of a selected row both need all three gone, and the
+    /// kit offers no writer for the anchor or the cursor.
+    pub fn reset_table_selection(&mut self) {
+        let sort = self
+            .table
+            .sort()
+            .map(|(column, direction)| (column.to_owned(), direction));
+        self.table = rune_kit::TableState::new().multi_select(true);
+        if let Some((column, direction)) = sort {
+            self.table.set_sort(column, direction);
+        }
+        self.selection_changed();
+        self.sync();
+    }
+
     /// Runs after every change to the set: a finished batch's result belongs
     /// to the rows it snapshotted, not to whatever is selected now. A batch
     /// still in flight keeps reporting, so a mid-flight click cannot hide the
@@ -107,7 +123,7 @@ impl App {
         // The table's own pitch and header height, so this agrees with where
         // the kit drew the rows whatever the density.
         let style = table_style(self.density, crate::kit(true));
-        let rows_end = style.header_height + self.sorted.len() as f32 * style.row_height;
+        let rows_end = style.header_height + self.visible.len() as f32 * style.row_height;
         if inside && (press.y < style.header_height || press.y > rows_end) {
             self.table.clear_selection();
             self.selection_changed();

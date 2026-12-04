@@ -1063,3 +1063,6 @@ mod row_tests;
 
 #[path = "tests_shell.rs"]
 mod shell_tests;
+
+#[path = "tests_filters.rs"]
+mod filter_tests;

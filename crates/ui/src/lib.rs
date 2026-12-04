@@ -7,6 +7,7 @@
 mod batch;
 mod columns;
 mod engine_bar;
+mod filters;
 mod mark;
 mod nav;
 mod palette;
@@ -25,10 +26,10 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use manyproxy_core::{
-    ColumnId, ColumnLayout, Density, EngineController, PaneLayout, ProxyConfig, RowPhase, Store,
-    WindowGeometry,
+    ColumnId, ColumnLayout, Density, EngineController, FilterQuery, LibraryScope, PaneLayout,
+    ProxyConfig, RowPhase, RowSearchIndex, Store, Subscription, WindowGeometry,
 };
-use rune::{AppSpec, Cx, El, KeyEvent, Tx};
+use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
 use rune_kit::shell::{is_sidebar_toggle, PaneState};
 use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
 
@@ -99,6 +100,15 @@ enum Job {
     SavePanes {
         panes: PaneLayout,
     },
+    /// Remove every id, stopping a running row first.
+    Delete {
+        ids: Vec<String>,
+    },
+    /// Ask the sources named to refresh. Fetching lands with the import task;
+    /// this job exists so the UI proves it names only the scoped sources.
+    RefreshSources {
+        ids: Vec<String>,
+    },
 }
 
 /// A worker's reply; applied on the UI thread by [`apply`].
@@ -108,6 +118,9 @@ enum Msg {
         running: HashSet<String>,
         layout: ColumnLayout,
         panes: PaneLayout,
+        groups: Vec<(String, usize)>,
+        subscriptions: Vec<Subscription>,
+        traffic: HashMap<String, (u64, u64)>,
         error: Option<String>,
     },
     Started {
@@ -137,6 +150,15 @@ enum Msg {
     PanesSaved {
         error: Option<String>,
     },
+    Deleted {
+        removed_ids: Vec<String>,
+        removed_names: Vec<String>,
+        failed: Vec<String>,
+    },
+    Refreshed {
+        ids: Vec<String>,
+        error: Option<String>,
+    },
 }
 
 /// The confirm shown before a bind reaches beyond the loopback: one row, or
@@ -151,6 +173,11 @@ pub enum Confirm {
     Batch {
         ids: Vec<String>,
         lan: Vec<(String, String)>,
+    },
+    /// Deleting a set: the dialog names every row, and Cancel removes none.
+    Delete {
+        ids: Vec<String>,
+        names: Vec<String>,
     },
 }
 
@@ -218,6 +245,49 @@ impl Worker {
                 });
                 Msg::PanesSaved { error: saved.err() }
             }
+            Job::Delete { ids } => {
+                let mut removed_ids = Vec::new();
+                let mut removed_names = Vec::new();
+                let mut failed = Vec::new();
+                let library = self.library.get_or_insert_with(|| {
+                    Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+                });
+                match library {
+                    Err(_) => failed.extend(ids.iter().cloned()),
+                    Ok(store) => {
+                        for id in ids {
+                            let name = store
+                                .get(&id)
+                                .ok()
+                                .flatten()
+                                .map_or_else(|| id.clone(), |row| row.name);
+                            if self.engine.is_running(&id) {
+                                let _ = self.engine.stop_one_result(&id);
+                            }
+                            match store.remove(&id) {
+                                Ok(true) => {
+                                    removed_ids.push(id);
+                                    removed_names.push(name);
+                                }
+                                Ok(false) => {}
+                                Err(_) => failed.push(name),
+                            }
+                        }
+                    }
+                }
+                Msg::Deleted {
+                    removed_ids,
+                    removed_names,
+                    failed,
+                }
+            }
+            Job::RefreshSources { ids } => Msg::Refreshed {
+                ids,
+                error: Some(
+                    "Subscription refresh arrives with the import task; no source was fetched."
+                        .to_owned(),
+                ),
+            },
         }
     }
 
@@ -310,6 +380,36 @@ impl Worker {
                 }
                 (applied, failed)
             }
+            BatchVerb::Test => match open(&mut self.library) {
+                Err(error) => (
+                    Vec::new(),
+                    ids.iter().map(|id| (id.clone(), error.clone())).collect(),
+                ),
+                Ok(rows) => {
+                    let configs: Vec<ProxyConfig> = ids
+                        .iter()
+                        .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
+                        .collect();
+                    let prober = manyproxy_core::RealHealthProber::default();
+                    let outcomes = manyproxy_core::ping_all(&configs, &prober);
+                    let mut applied = Vec::new();
+                    let mut failed = Vec::new();
+                    for outcome in outcomes {
+                        let id = outcome.sample.config_id;
+                        match outcome.success {
+                            Some(_) => applied.push(id),
+                            None => failed.push((
+                                id,
+                                outcome
+                                    .sample
+                                    .error
+                                    .unwrap_or_else(|| "no answer".to_owned()),
+                            )),
+                        }
+                    }
+                    (applied, failed)
+                }
+            },
         };
         Msg::Batch {
             verb,
@@ -327,13 +427,16 @@ impl Worker {
     fn rows(&mut self) -> Msg {
         let listed = self.store_mut().and_then(|store| {
             let (layout, panes) = (store.library_column_layout(), store.pane_layout());
+            let groups = store.group_counts().unwrap_or_default();
+            let subscriptions = store.list_subscriptions().unwrap_or_default();
+            let traffic = store.traffic_totals().unwrap_or_default();
             store
                 .list()
-                .map(|rows| (rows, layout, panes))
+                .map(|rows| (rows, layout, panes, groups, subscriptions, traffic))
                 .map_err(|error| error.to_string())
         });
         match listed {
-            Ok((rows, layout, panes)) => {
+            Ok((rows, layout, panes, groups, subscriptions, traffic)) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
                 #[cfg(not(test))]
@@ -352,6 +455,9 @@ impl Worker {
                     running,
                     layout,
                     panes,
+                    groups,
+                    subscriptions,
+                    traffic,
                     error: None,
                 }
             }
@@ -360,6 +466,9 @@ impl Worker {
                 running: HashSet::new(),
                 layout: ColumnLayout::default(),
                 panes: PaneLayout::default(),
+                groups: Vec::new(),
+                subscriptions: Vec::new(),
+                traffic: HashMap::new(),
                 error: Some(error),
             },
         }
@@ -378,7 +487,33 @@ pub struct App {
     layout: ColumnLayout,
     /// Row ids in the order the table shows them: the store's order, sorted by
     /// the header's sort. Rebuilt by [`App::sync`] whenever rows or sort change.
+    /// The selection's order, and never narrowed by a filter: a hidden
+    /// selected row still counts and still acts.
     sorted: Vec<String>,
+    /// The row ids the filter keeps, in `sorted` order. The table shows these.
+    visible: Vec<String>,
+    /// The search haystack, rebuilt with the rows: every documented field and
+    /// never a credential.
+    search_index: Vec<RowSearchIndex>,
+    /// The filter row's query. View state over the rows; it never reaches the
+    /// worker.
+    query: FilterQuery,
+    /// The Filter menu's group facet. Core's query has no group set (the nav
+    /// owns the scope), so this narrows within the scope beside it.
+    group_filter: std::collections::BTreeSet<String>,
+    /// The search field's text, kept beside the query so the caret survives a
+    /// repaint.
+    search_edit: TextEdit,
+    /// The nav's scope, and what the nav has selected: a scope, or a footer
+    /// destination.
+    scope: LibraryScope,
+    groups: Vec<(String, usize)>,
+    subscriptions: Vec<Subscription>,
+    /// Per-row traffic totals, for the source strip.
+    traffic: HashMap<String, (u64, u64)>,
+    status_menu: bool,
+    protocol_menu: bool,
+    filter_menu: bool,
     /// Each chain row's first hop, by name, keyed by row id. Rebuilt by
     /// [`App::sync`] with the rows, so a cell never parses params. A chain is
     /// as live as its exit, but hop health arrives with the engine-status
@@ -446,6 +581,18 @@ impl App {
             table: TableState::new().multi_select(true),
             layout: ColumnLayout::default(),
             sorted: Vec::new(),
+            visible: Vec::new(),
+            search_index: Vec::new(),
+            query: FilterQuery::default(),
+            group_filter: std::collections::BTreeSet::new(),
+            search_edit: TextEdit::default(),
+            scope: LibraryScope::All,
+            groups: Vec::new(),
+            subscriptions: Vec::new(),
+            traffic: HashMap::new(),
+            status_menu: false,
+            protocol_menu: false,
+            filter_menu: false,
             via: HashMap::new(),
             sort_descending_on: None,
             sheet: false,
@@ -457,7 +604,7 @@ impl App {
             fence: HashMap::new(),
             nav_pane: PaneState::new(220.0).range(176.0, 320.0),
             inspector: PaneState::new(300.0).range(260.0, 420.0).collapsed(),
-            nav: NavSelection::Scope(nav::Scope::All),
+            nav: NavSelection::Scope(LibraryScope::All),
             console_open: false,
             console_height: 240.0,
             console_span: None,
@@ -489,6 +636,67 @@ impl App {
             }
         }
         self.sorted = sorted.into_iter().map(|row| row.id).collect();
+        self.reindex();
+        self.visible = self.visible_ids();
+    }
+
+    /// Rebuilds the search haystack. A secret in params is not a field the
+    /// index carries, so typing its bytes never matches a row.
+    fn reindex(&mut self) {
+        let sub_labels: HashMap<String, String> = self
+            .subscriptions
+            .iter()
+            .map(|sub| (sub.id.clone(), sub.label.clone()))
+            .collect();
+        let preset_names: HashMap<String, String> = HashMap::new();
+        let health = HashMap::new();
+        self.search_index = self.rows.iter().map(RowSearchIndex::of).collect();
+        for (index, row) in self.rows.iter().enumerate() {
+            self.search_index[index].enrich(
+                row,
+                &sub_labels,
+                &preset_names,
+                &self.running,
+                &health,
+            );
+        }
+    }
+
+    /// The ids the query keeps, in table order.
+    fn visible_ids(&self) -> Vec<String> {
+        let empty_health = HashMap::new();
+        let empty_crashed = HashSet::new();
+        let empty_latency = HashMap::new();
+        let facts = manyproxy_core::QueryFacts {
+            running: &self.running,
+            health: &empty_health,
+            crashed: &empty_crashed,
+            latency: &empty_latency,
+        };
+        let kept: HashSet<&str> = manyproxy_core::filter(
+            &self.rows,
+            &self.search_index,
+            &facts,
+            &self.scope,
+            &self.query,
+        )
+        .into_iter()
+        .filter_map(|index| self.rows.get(index))
+        .filter(|row| {
+            self.group_filter.is_empty() || self.group_filter.contains(row.group.as_str())
+        })
+        .map(|row| row.id.as_str())
+        .collect();
+        self.sorted
+            .iter()
+            .filter(|id| kept.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// The scope's total before search and facets: `M`.
+    fn scope_total(&self) -> usize {
+        manyproxy_core::scope_total(&self.rows, &self.scope)
     }
 
     /// The row with `id`, if it is still in the library.
@@ -513,7 +721,7 @@ impl App {
 
     /// Row `i` as the table shows it: the `i`-th in sorted order.
     fn shown(&self, i: usize) -> Option<&ProxyConfig> {
-        self.row(self.sorted.get(i)?)
+        self.row(self.visible.get(i)?)
     }
 
     /// Applies `edit` to the layout and saves the result. Every sheet verb
@@ -809,6 +1017,14 @@ fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         app.nav_pane.toggle();
         return true;
     }
+    if ev.is_command('f') && !ev.mods.shift {
+        tx.focus("filter-search", true);
+        return true;
+    }
+    if ev.is_command('r') && !ev.mods.shift {
+        app.refresh_scope();
+        return true;
+    }
     if ev.is_command('i') && !ev.mods.shift {
         app.inspector.toggle();
         return true;
@@ -917,11 +1133,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             running,
             layout,
             panes,
+            groups,
+            subscriptions,
+            traffic,
             error,
         } => {
             app.rows = rows;
             app.running = running;
             app.layout = layout;
+            app.groups = groups;
+            app.subscriptions = subscriptions;
+            app.traffic = traffic;
             app.restore_panes(panes);
             app.sync();
             if let Some(error) = error {
@@ -979,6 +1201,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 set_running(app, id, false);
             }
             app.batch = Some(batch);
+            app.sync();
             true
         }
         Msg::Started {
@@ -998,6 +1221,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 Err(error) => Notice::Error(format!("{name}: {error}")),
             });
             set_running(app, &id, running);
+            app.sync();
             true
         }
         Msg::Stopped {
@@ -1017,6 +1241,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 None => Notice::Info(format!("{name} stopped")),
             });
             set_running(app, &id, running);
+            app.sync();
             true
         }
         Msg::LayoutSaved { error } => {
@@ -1036,6 +1261,38 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 // height a few frames, and the slot under it overlaps.
                 _tx.instant();
             }
+            true
+        }
+        Msg::Deleted {
+            removed_ids,
+            removed_names,
+            failed,
+        } => {
+            let gone: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+            let selected_removed = app
+                .selected_ids()
+                .iter()
+                .any(|id| gone.contains(id.as_str()));
+            app.rows.retain(|row| !gone.contains(row.id.as_str()));
+            for id in &removed_ids {
+                app.running.remove(id);
+            }
+            if selected_removed {
+                app.reset_table_selection();
+            }
+            app.notice = Some(Notice::Info(manyproxy_core::bulk_delete_result_message(
+                &removed_names,
+                &failed,
+            )));
+            app.sync();
+            true
+        }
+        Msg::Refreshed { ids, error } => {
+            app.notice = Some(match error {
+                Some(error) => Notice::Error(error),
+                None if ids.len() == 1 => Notice::Info("Refreshed 1 source".to_owned()),
+                None => Notice::Info(format!("Refreshed {} sources", ids.len())),
+            });
             true
         }
     }
@@ -1066,8 +1323,8 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let mut table = Table::new(
         |app: &App| &app.table,
         |app: &mut App| &mut app.table,
-        |app: &App| app.sorted.len(),
-        |app: &App, i| Cow::Owned(format!("row-{}", app.sorted[i])),
+        |app: &App| app.visible.len(),
+        |app: &App, i| Cow::Owned(format!("row-{}", app.visible[i])),
     )
     .name("Configurations")
     .scroll_wide(true)
@@ -1097,7 +1354,7 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     }
     table
         .row(move |app: &App, i, row| {
-            let id = app.sorted.get(i).cloned();
+            let id = app.visible.get(i).cloned();
             // The trailing reserve is always mounted, so the actions that
             // paint into it never shift the grid. The row is the hover group:
             // the pointer on it, or the keyboard inside it, lights the reserve.
