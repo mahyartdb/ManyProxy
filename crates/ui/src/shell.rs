@@ -2,14 +2,16 @@
 //! engine bar. The window is a column, so the bar's rect is
 //! `[0, H-40, W, 40]` on every frame and the shell takes everything above.
 
+use manyproxy_core::Density;
+
 use rune::{col, el, row, text, Cx, El};
 use rune_kit::shell::{
     PaneMotion, SidebarPeek, SidebarToggle, SplitView, TabItem, TabOrientation, Toolbar,
 };
-use rune_kit::{Button, ButtonVariant, Card, Kit, SplitPane, TabStrip, TableStyle};
+use rune_kit::{Button, ButtonVariant, Card, Kit, SplitPane, TabStrip};
 
 use crate::batch;
-use crate::{engine_bar, nav, palette, selection, App, Notice};
+use crate::{engine_bar, nav, palette, selection, table_style, App, Notice};
 
 /// The slot that holds the status line and Start/Stop, or the batch bar.
 pub const SLOT: f32 = 36.0;
@@ -24,10 +26,10 @@ pub const CONSOLE_MAX: f32 = 480.0;
 /// The split's key, so the view can read its laid-out height back.
 const SPLIT: &str = "console-split";
 
-/// The table's floor: the header plus five rows at the kit's pitch. Below
+/// The table's floor: the header plus five rows at the current pitch. Below
 /// it the console takes no more height from the table.
-pub fn table_floor() -> f32 {
-    let style = TableStyle::from_kit(crate::kit(true));
+pub fn table_floor(density: Density) -> f32 {
+    let style = table_style(density, crate::kit(true));
     style.header_height + 5.0 * style.row_height
 }
 
@@ -77,10 +79,7 @@ fn band(app: &App, kit: &'static Kit) -> Toolbar {
             Button::new("Columns")
                 .variant(ButtonVariant::Ghost)
                 .expanded(app.sheet)
-                .on_press(|app: &mut App| {
-                    app.commit_dragged_widths();
-                    app.sheet = true;
-                })
+                .on_press(|app: &mut App| app.sheet = true)
                 .build(kit)
                 .key("columns-action"),
         )
@@ -149,7 +148,7 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     };
     let split = SplitPane::vertical(ratio, table_el, console_el)
         .key(SPLIT)
-        .min_sizes(table_floor(), console_min)
+        .min_sizes(table_floor(app.density), console_min)
         .label("Resize table and console")
         // A drag follows the pointer: the height lands, it does not spring.
         .on_change_tx(|app: &mut App, ratio, tx| {

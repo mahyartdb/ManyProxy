@@ -25,10 +25,10 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use manyproxy_core::{
-    ColumnId, ColumnLayout, EngineController, PaneLayout, ProxyConfig, RowMetrics, RowPhase, Store,
+    ColumnId, ColumnLayout, Density, EngineController, PaneLayout, ProxyConfig, RowPhase, Store,
     WindowGeometry,
 };
-use rune::{el, AppSpec, Cx, El, KeyEvent, Tx};
+use rune::{AppSpec, Cx, El, KeyEvent, Tx};
 use rune_kit::shell::{is_sidebar_toggle, PaneState};
 use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
 
@@ -52,10 +52,22 @@ const SORT_MARKER: &str = "\u{25be}";
 /// cell padding both sides, plus the header's sort glyph.
 const FIT_CHROME: f32 = 34.0;
 
-/// How long a pane must hold still after a drag before its width is saved.
-/// A drag followed by a quit inside this window loses the new width: the
-/// worker saves nothing on quit, so the store keeps the previous one.
+/// How long a pane, or a column's width, must hold still after a drag before
+/// it is saved. A drag followed by a quit inside this window loses the new
+/// value: the worker saves nothing on quit, so the store keeps the previous one.
 const PANE_SETTLE: Duration = Duration::from_millis(300);
+
+/// The table's metrics at one density: the one source of the row pitch and
+/// the header height. The kit's `TableStyle`, the press test that decides
+/// whether a click landed on the header or below the last row, and the
+/// table's minimum height all read these two numbers.
+pub fn table_style(density: Density, kit: &Kit) -> TableStyle {
+    TableStyle {
+        row_height: density.pitch(),
+        header_height: density.header_height(),
+        ..TableStyle::from_kit(kit)
+    }
+}
 
 /// A message for the status line, and how it should read.
 enum Notice {
@@ -367,6 +379,11 @@ pub struct App {
     /// Row ids in the order the table shows them: the store's order, sorted by
     /// the header's sort. Rebuilt by [`App::sync`] whenever rows or sort change.
     sorted: Vec<String>,
+    /// Each chain row's first hop, by name, keyed by row id. Rebuilt by
+    /// [`App::sync`] with the rows, so a cell never parses params. A chain is
+    /// as live as its exit, but hop health arrives with the engine-status
+    /// task; until then the chain's own row gives its phase.
+    via: HashMap<String, String>,
     /// The column whose header last sorted descending, so the next click on
     /// it can clear the sort instead of restarting the kit's flip.
     sort_descending_on: Option<ColumnId>,
@@ -379,9 +396,8 @@ pub struct App {
     batch: Option<BatchRun>,
     /// The batch bar's More menu is open.
     more: bool,
-    /// The row under the pointer, whose reserve shows its actions.
-    hovered: Option<String>,
-    /// The row whose More menu is open, and the point its button was pressed.
+    /// The row whose More menu is open, and the point it was opened at: its
+    /// own More button, or the right-click on the row.
     row_menu: Option<(String, rune::PointerPress)>,
     /// Latest request generation per row id. A reply carries the generation it
     /// was sent with, and an older one loses: Start then Stop must end Stopped.
@@ -409,6 +425,16 @@ pub struct App {
     /// When the unsettled pane layout is due to be saved, in seconds since
     /// start; `None` when nothing is pending.
     panes_due: Option<f64>,
+    /// The row pitch: comfortable or compact. The one density switch; it
+    /// reaches nothing here until the Settings task exposes it.
+    density: Density,
+    /// The kit's widths that disagree with the layout as last read by
+    /// [`App::poll_columns`], so a drag that keeps moving re-arms the deadline
+    /// while the frames between moves leave it running down.
+    widths_dragged: Option<Vec<(usize, Option<f32>)>>,
+    /// When the unsettled column widths are due to be saved, in seconds since
+    /// start; `None` when nothing is pending.
+    widths_due: Option<f64>,
     jobs: Sender<Job>,
 }
 
@@ -420,13 +446,13 @@ impl App {
             table: TableState::new().multi_select(true),
             layout: ColumnLayout::default(),
             sorted: Vec::new(),
+            via: HashMap::new(),
             sort_descending_on: None,
             sheet: false,
             notice: None,
             confirm: None,
             batch: None,
             more: false,
-            hovered: None,
             row_menu: None,
             fence: HashMap::new(),
             nav_pane: PaneState::new(220.0).range(176.0, 320.0),
@@ -439,6 +465,9 @@ impl App {
             seen_panes: PaneLayout::default(),
             saved_panes: PaneLayout::default(),
             panes_due: None,
+            density: Density::default(),
+            widths_dragged: None,
+            widths_due: None,
             jobs,
         }
     }
@@ -452,6 +481,7 @@ impl App {
     /// after every change to rows, sort or layout, never per cell.
     fn sync(&mut self) {
         columns::reconcile(&mut self.table, &self.layout);
+        self.via = columns::first_hops(&self.rows);
         let mut sorted = self.rows.clone();
         if let Some((column, direction)) = self.table.sort() {
             if let Some(column) = ColumnId::from_id(column) {
@@ -466,16 +496,32 @@ impl App {
         self.rows.iter().find(|row| row.id == id)
     }
 
+    /// The name a chain row's nameplate ends with: its first hop's row name,
+    /// or the hop's own label when it is inline. `None` for a row that is not
+    /// a chain, and for one whose nodes core refuses.
+    fn via(&self, id: &str) -> Option<&str> {
+        self.via.get(id).map(String::as_str)
+    }
+
+    /// A row's phase as the table reads it. Starting and Failed need facts
+    /// the worker's replies do not carry yet; they arrive with the
+    /// engine-status task. The mark and the reserve both read this, so a row
+    /// can never say one thing and show another.
+    fn phase(&self, id: &str) -> RowPhase {
+        RowPhase::of(self.running.contains(id), false, false)
+    }
+
     /// Row `i` as the table shows it: the `i`-th in sorted order.
     fn shown(&self, i: usize) -> Option<&ProxyConfig> {
         self.row(self.sorted.get(i)?)
     }
 
-    /// Applies `edit` to the layout and saves the result. Every sheet verb and
-    /// every finished drag goes through here, so nothing reaches the store
-    /// without first changing the one layout.
+    /// Applies `edit` to the layout and saves the result. Every sheet verb
+    /// and every header drag goes through here, so nothing reaches the store
+    /// without first changing the one layout. The reconcile in `sync` then
+    /// overwrites whatever width the kit held from an earlier drag, so a sheet
+    /// verb's width never loses to a stale one.
     fn edit_layout(&mut self, edit: impl FnOnce(&mut ColumnLayout)) {
-        self.commit_dragged_widths();
         edit(&mut self.layout);
         self.sync();
         self.send(Job::SaveLayout {
@@ -483,14 +529,10 @@ impl App {
         });
     }
 
-    /// Folds the width a finished resize drag left in the kit's state into the
-    /// layout, and saves it.
-    ///
-    /// Missing kit feature: `TableState` has no resize-ended hook and no public
-    /// "resizing" predicate, `Tx` does not say whether the pointer is held, and
-    /// an ancestor's `on_drag` never hears a child handle's drag. So the commit
-    /// runs from the first app-owned handler after the release: a header click,
-    /// a row press, Start or Stop, or a sheet verb. It never runs per drag pixel.
+    /// Folds the widths the kit holds into the layout and saves the result.
+    /// Called from [`App::poll_columns`] once they have held still since the
+    /// last change for `PANE_SETTLE`; never from a handler, so no gesture has
+    /// to remember to commit a drag that ended somewhere else.
     fn commit_dragged_widths(&mut self) {
         let dragged = columns::dragged_widths(&self.table, &self.layout);
         if dragged.is_empty() {
@@ -516,7 +558,6 @@ impl App {
         let Some(column) = column else {
             return;
         };
-        self.commit_dragged_widths();
         if direction == SortDir::Ascending && self.sort_descending_on == Some(column) {
             self.table.clear_sort();
             self.sort_descending_on = None;
@@ -579,7 +620,6 @@ impl App {
     /// button has no row to act on, even if the keyboard cursor still sits
     /// on one: the set and the focus are independent reads.
     fn primary(&mut self) {
-        self.commit_dragged_widths();
         if self.table.selected_len() != 1 {
             return;
         }
@@ -692,6 +732,42 @@ impl App {
         self.send(Job::SavePanes { panes: current });
         false
     }
+
+    /// The frame's poll for a column the user resized: the kit writes its own
+    /// width on every move of the drag and offers no drag-ended hook, so the
+    /// layout is compared with the kit's widths here and saved once they have
+    /// held still since the last change for `PANE_SETTLE`. A drag re-arms the
+    /// deadline on every move, so one job is sent when it rests, never per
+    /// pixel, and a drag released on nothing at all still lands.
+    ///
+    /// Missing kit feature: `TableState` has no resize-ended hook and no public
+    /// "resizing" predicate, and `Tx` does not say whether the pointer is held.
+    pub fn poll_columns(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let dragged: Vec<(usize, Option<f32>)> = columns::dragged_widths(&self.table, &self.layout)
+            .into_iter()
+            .map(|(column, width)| (column.index(), width))
+            .collect();
+        if dragged.is_empty() {
+            self.widths_dragged = None;
+            self.widths_due = None;
+            return false;
+        }
+        if self.widths_dragged.as_deref() != Some(dragged.as_slice()) {
+            self.widths_dragged = Some(dragged);
+            self.widths_due = Some(now + PANE_SETTLE.as_secs_f64());
+        }
+        let Some(due) = self.widths_due else {
+            return false;
+        };
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        self.widths_due = None;
+        self.widths_dragged = None;
+        self.commit_dragged_widths();
+        false
+    }
 }
 
 /// The kit for a mode, built once per mode: the palette's tones set on the
@@ -720,7 +796,9 @@ fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
 
 /// The poll hook `AppSpec` runs at the start of every frame.
 fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
-    app.poll_panes(now, tx)
+    let panes = app.poll_panes(now, tx);
+    let columns = app.poll_columns(now, tx);
+    panes || columns
 }
 
 /// Keys the focused control did not take: the kit's sidebar chord, the
@@ -862,6 +940,14 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 app.table.clear_selection();
                 app.selection_changed();
             }
+            // A menu open on a row that is gone has nothing left to act on.
+            if app
+                .row_menu
+                .as_ref()
+                .is_some_and(|(id, _)| app.row(id).is_none())
+            {
+                app.row_menu = None;
+            }
             true
         }
         Msg::Batch {
@@ -973,6 +1059,10 @@ fn domain_id(key: &str) -> &str {
 }
 
 fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    // A selection is a wash and a rim, never an accent fill: the kit's own
+    // selection tint follows the accent, so the table takes the contract's.
+    // The pitch and the header height are the density's, from the one source
+    // the press test and the table's floor read too.
     let mut table = Table::new(
         |app: &App| &app.table,
         |app: &mut App| &mut app.table,
@@ -982,11 +1072,9 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     .name("Configurations")
     .scroll_wide(true)
     .frozen_columns(2)
-    // A selection is a wash and a rim, never an accent fill: the kit's own
-    // selection tint follows the accent, so the table takes the contract's.
     .style(TableStyle {
         selected: palette::tones(kit.dark).wash,
-        ..TableStyle::from_kit(kit)
+        ..table_style(app.density, kit)
     });
     // The lead gutter is a column, so header and body stay aligned under the
     // kit's own layout: fixed at the contract's gutter, never sorted or
@@ -1002,24 +1090,34 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     for column in columns::table_columns(&app.layout) {
         table = table.column(column);
     }
-    // The row's More menu opens at the point its button was pressed, so
-    // it is built here, where the overlay layer is in reach; the row hook has none.
+    // The row's More menu opens at the point it was asked for, so it is built
+    // here, where the overlay layer is in reach; the row hook has none.
     if let Some((id, point)) = &app.row_menu {
-        batch::row_menu(id, *point, kit, overlays);
+        batch::row_menu(app, id, *point, kit, overlays);
     }
     table
         .row(move |app: &App, i, row| {
             let id = app.sorted.get(i).cloned();
-            let hovered = id
-                .as_deref()
-                .is_some_and(|id| app.hovered.as_deref() == Some(id));
-            // The trailing reserve is always present, so the hover actions
-            // filling it never shift the grid (`RowMetrics::ACTIONS`).
-            let reserve = match &id {
-                Some(id) if hovered => batch::row_actions(app, id, kit),
-                _ => el().key("reserve").size(RowMetrics::ACTIONS, 0.0),
+            // The trailing reserve is always mounted, so the actions that
+            // paint into it never shift the grid. The row is the hover group:
+            // the pointer on it, or the keyboard inside it, lights the reserve.
+            let reserve = match id.as_deref().and_then(|id| app.row(id)) {
+                Some(row) => {
+                    let running = app.running.contains(&row.id);
+                    columns::reserve(
+                        &row.id,
+                        kit,
+                        running,
+                        &row.name,
+                        columns::keeps_actions(app.phase(&row.id)),
+                    )
+                }
+                None => columns::empty_reserve(),
             };
-            // A selected row wears the contract's rim inside its own edge.
+            // A selected row wears the contract's rim inside its own edge. The
+            // kit mixes its hover from the selection colour, which here is an
+            // opaque wash, so the row takes the kit's own hover token instead:
+            // a hovered row is a tint, never a grey band.
             let selected = id
                 .as_deref()
                 .is_some_and(|id| app.table.is_selected(row_key(id).as_str()));
@@ -1028,9 +1126,18 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             } else {
                 row
             };
-            row.child(reserve)
-                .on_hover_change(move |app: &mut App, inside, _| {
-                    app.hovered = if inside { id.clone() } else { None };
+            row.hover(kit.c.hover)
+                .child(reserve)
+                .hover_group()
+                // The second path to every row verb: the right-click opens the
+                // full menu, and takes the row into the set only when it is
+                // not already there, so a multi-selection survives it.
+                .on_secondary_press(move |app: &mut App, point, _| {
+                    // The row element is keyed by this id, so the handler
+                    // belongs to this row wherever it sits.
+                    if let Some(id) = id.clone() {
+                        app.open_row_menu(&id, point);
+                    }
                 })
         })
         .cell(move |app: &App, i, column| {
@@ -1039,11 +1146,9 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             if column == LEAD {
                 return match row {
                     // Starting and Failed need facts R2a does not track yet;
-                    // they arrive with the engine-status task.
-                    Some(row) => mark::lead(
-                        RowPhase::of(app.running.contains(&row.id), false, false),
-                        kit,
-                    ),
+                    // they arrive with the engine-status task. A chain's mark
+                    // is its last hop's health, which arrives with task 05.
+                    Some(row) => mark::lead(app.phase(&row.id), kit),
                     None => Cell::text(""),
                 };
             }
@@ -1051,7 +1156,13 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                 return Cell::text("");
             };
             match row {
-                Some(row) => columns::cell(row, column),
+                Some(row) => columns::cell(
+                    row,
+                    column,
+                    kit,
+                    &columns::Fold::of(&app.layout, app.density),
+                    app.via(&row.id),
+                ),
                 None => Cell::text(""),
             }
         })
@@ -1071,8 +1182,11 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
         .on_sort(|app: &mut App, column, direction, _| {
             app.sort(ColumnId::from_id(column), direction)
         })
-        // No `on_reorder` either: header drag-reorder would write the kit's
-        // order behind the layout's back. Order changes through the sheet.
+        // The kit has already moved its own column; the layout takes the same
+        // move, and the reconcile puts the kit back in step with it.
+        .on_reorder(|app: &mut App, from, to, _| {
+            app.edit_layout(|layout| columns::move_visible(layout, from, to));
+        })
         // No `on_column_fit`: the kit's own double-click on a header edge then
         // resets the column, which is the gesture the old table had. Fit is
         // the sheet's button.

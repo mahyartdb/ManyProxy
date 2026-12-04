@@ -1,20 +1,18 @@
-//! The batch bar and the per-row hover actions: everything that acts on rows
-//! other than, or besides, the one the keyboard is on.
+//! The batch bar, the row's menu and everything that acts on rows other than,
+//! or besides, the one the keyboard is on.
 //!
 //! Belongs: the snapshot a batch acts on, the bar that replaces the status
-//! line while two or more rows are selected, and the Start/Stop/More that
-//! fill a hovered row's reserve. Not here: the selection itself
-//! ([`crate::selection`]) or the engine calls (the worker, in `lib.rs`).
+//! line while two or more rows are selected, and the menu a row's More and a
+//! right-click open. Not here: the selection itself ([`crate::selection`]),
+//! the reserve's buttons ([`crate::columns`]) or the engine calls (the
+//! worker, in `lib.rs`).
 
 use std::collections::HashMap;
 
-use manyproxy_core::{requires_lan_confirm, RowMetrics};
+use crate::{row_key, App, Confirm, Notice};
+use manyproxy_core::requires_lan_confirm;
 use rune::{row, text, El, PointerPress};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-};
-
-use crate::{App, Confirm, Notice};
+use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem};
 
 /// What a batch does to the rows it snapshotted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +97,6 @@ impl App {
     /// a non-loopback bind among a Start's rows asks first, and nothing
     /// starts before the answer, loopback rows included.
     pub fn batch_over(&mut self, verb: BatchVerb, ids: Vec<String>) {
-        self.commit_dragged_widths();
         if ids.is_empty() {
             return;
         }
@@ -228,53 +225,36 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
         .child(more)
 }
 
-/// The actions that fill the hovered row's reserve: the row's own Start or
-/// Stop, and a More menu with the same two verbs. Each is a control inside the
-/// row, so a press on it never reaches the row's own handler: the selection
-/// does not move. Keys `row-{id}/actions/{start,stop,more}`.
-pub fn row_actions(app: &App, id: &str, kit: &'static Kit) -> El {
-    let running = app.running.contains(id);
-    let verb = if running {
+/// The row's More menu, open at the point it was asked for: its More button,
+/// or the right-click on the row. Carries every row verb that exists, in the
+/// contract's order, with the row's own Start or Stop first as the lever
+/// itself. Items for verbs that do not exist yet are left out, not shown
+/// disabled; Delete arrives last behind a rule when it lands. Built in the
+/// view, where the overlay layer is in reach.
+pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut Vec<El>) {
+    let verb = if app.running.contains(id) {
         BatchVerb::Stop
     } else {
         BatchVerb::Start
     };
-    let name = app.row(id).map_or("", |row| row.name.as_str());
-    let press_id = id.to_owned();
-    let more_id = id.to_owned();
-    row()
-        .key("actions")
-        .w(RowMetrics::ACTIONS)
-        .gap(4.0)
-        .justify_end()
-        .center_y()
-        .child(
-            Button::new(verb.word())
-                .control_size(ControlSize::Mini)
-                .on_press(move |app: &mut App| app.row_action(press_id.clone(), verb))
-                .build(kit)
-                .key(if running { "stop" } else { "start" }),
-        )
-        .child(
-            IconButton::new(kit.glyph.chevron_down)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .label(format!("More actions for {name}"))
-                .on_press_tx(move |app: &mut App, tx| {
-                    let point = tx
-                        .press_point()
-                        .map(|press| press.window())
-                        .unwrap_or(PointerPress { x: 0.0, y: 0.0 });
-                    app.row_menu = Some((more_id.clone(), point));
-                })
-                .build(kit)
-                .key("more"),
-        )
-}
-
-/// The hovered row's More menu, open at the point its button was pressed.
-/// Built in the view, where the overlay layer is in reach.
-pub fn row_menu(id: &str, point: PointerPress, kit: &Kit, layer: &mut Vec<El>) {
+    let copy = |scheme: &'static str, which: usize| {
+        let id = id.to_owned();
+        MenuItem::new(format!("Copy {scheme} URL"))
+            .key(format!("row-menu-{id}-copy-{which}"))
+            .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
+                app.row_menu = None;
+                app.copy_url(&id, tx, which);
+            })
+    };
+    let both = {
+        let id = id.to_owned();
+        MenuItem::new("Copy both")
+            .key(format!("row-menu-{id}-copy-both"))
+            .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
+                app.row_menu = None;
+                app.copy_url(&id, tx, 2);
+            })
+    };
     let item = |verb: BatchVerb| {
         let id = id.to_owned();
         MenuItem::new(verb.word())
@@ -286,8 +266,10 @@ pub fn row_menu(id: &str, point: PointerPress, kit: &Kit, layer: &mut Vec<El>) {
     };
     Menu::new(format!("row-menu-{id}"))
         .label("Row actions")
-        .item(item(BatchVerb::Start))
-        .item(item(BatchVerb::Stop))
+        .item(item(verb))
+        .item(copy("SOCKS", 0))
+        .item(copy("HTTP", 1))
+        .item(both)
         .open(true)
         .at(point.x, point.y)
         .on_close(|app: &mut App| app.row_menu = None)
@@ -295,6 +277,34 @@ pub fn row_menu(id: &str, point: PointerPress, kit: &Kit, layer: &mut Vec<El>) {
 }
 
 impl App {
+    /// Opens the row's menu at `point`. The row joins the set only if it is
+    /// not already in it, so a right-click inside a multi-selection keeps the
+    /// selection; a right-click on an unselected row makes it the set, as a
+    /// click would.
+    pub fn open_row_menu(&mut self, id: &str, point: PointerPress) {
+        let key = row_key(id);
+        if !self.table.is_selected(key.as_str()) {
+            self.table.select(key);
+            self.cursor_moved();
+        }
+        self.row_menu = Some((id.to_owned(), point));
+    }
+
+    /// Puts one of a row's URLs on the clipboard: `0` the SOCKS URL, `1` the
+    /// HTTP URL, `2` both, one a line.
+    fn copy_url(&mut self, id: &str, tx: &mut rune::Tx, which: usize) {
+        let Some(row) = self.row(id) else {
+            return;
+        };
+        let (socks, http) = manyproxy_core::proxy_urls(&row.bind_ip, row.port);
+        let copied = match which {
+            0 => socks,
+            1 => http,
+            _ => format!("{socks}\n{http}"),
+        };
+        tx.copy(copied);
+    }
+
     /// One row's Start or Stop: the same path the single Start button takes,
     /// so a LAN bind still asks first and the fence still applies.
     pub fn row_action(&mut self, id: String, verb: BatchVerb) {

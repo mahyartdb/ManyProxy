@@ -4,7 +4,7 @@ use super::*;
 
 /// The ids of the rows the tree marks selected, in the order the table
 /// shows them.
-fn selected_rows(rt: &Runtime<App>) -> Vec<String> {
+pub(super) fn selected_rows(rt: &Runtime<App>) -> Vec<String> {
     rt.state
         .sorted
         .iter()
@@ -22,7 +22,7 @@ fn selected_rows(rt: &Runtime<App>) -> Vec<String> {
 
 /// The row the keyboard is on, as the tree announces it: the grid's active
 /// descendant, which the kit sets from its cursor.
-fn focused_row(rt: &Runtime<App>) -> Option<String> {
+pub(super) fn focused_row(rt: &Runtime<App>) -> Option<String> {
     let json = a11y_json(rt);
     let grid = json.find("\"role\":\"grid\"")?;
     let at = json[grid..].find("\"activeDescendant\":\"")? + grid + "\"activeDescendant\":\"".len();
@@ -33,13 +33,13 @@ fn focused_row(rt: &Runtime<App>) -> Option<String> {
 /// Holds `mods` for the presses that follow, the way a window reports its
 /// modifier keys, and lands that report on a frame before the press: the
 /// kit reads the modifiers through `tx.mods()` when the press is handled.
-fn hold(rt: &mut Runtime<App>, mods: Mods) {
+pub(super) fn hold(rt: &mut Runtime<App>, mods: Mods) {
     rt.physical_input(rune::PhysicalInput::Modifiers(mods));
     rt.frame(1.0 / 60.0);
 }
 
 /// A click on `key` with `mods` held.
-fn click_with(rt: &mut Runtime<App>, key: &str, mods: Mods) {
+pub(super) fn click_with(rt: &mut Runtime<App>, key: &str, mods: Mods) {
     hold(rt, mods);
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not built"));
     rt.pointer_down(x, y);
@@ -49,7 +49,7 @@ fn click_with(rt: &mut Runtime<App>, key: &str, mods: Mods) {
 }
 
 /// The table root's rect: the `grid`.
-fn grid_rect(rt: &Runtime<App>) -> [f32; 4] {
+pub(super) fn grid_rect(rt: &Runtime<App>) -> [f32; 4] {
     rt.elements()
         .into_iter()
         .find(|e| e.role == "grid")
@@ -58,17 +58,17 @@ fn grid_rect(rt: &Runtime<App>) -> [f32; 4] {
 }
 
 /// A press at a window point, with no modifiers.
-fn click_at(rt: &mut Runtime<App>, x: f32, y: f32) {
+pub(super) fn click_at(rt: &mut Runtime<App>, x: f32, y: f32) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
 }
 
-fn press(rt: &mut Runtime<App>, key: Key) {
+pub(super) fn press(rt: &mut Runtime<App>, key: Key) {
     press_with(rt, key, Mods::default());
 }
 
-fn press_with(rt: &mut Runtime<App>, key: Key, mods: Mods) {
+pub(super) fn press_with(rt: &mut Runtime<App>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
     rt.frame(1.0 / 60.0);
 }
@@ -611,21 +611,46 @@ fn a_hovered_row_shows_its_actions_and_they_act_on_that_row_alone() {
     h.load();
     let (alpha, gamma) = (h.row("Alpha").id, h.row("Gamma").id);
     click_with(&mut h.rt, &format!("row-{gamma}"), Mods::default());
+    // The reserve is paint: every mounted row carries one at rest, and the
+    // row's hover group lights only its own.
+    let actions_under = |rt: &Runtime<App>, id: &str| {
+        rt.elements().into_iter().find(|e| {
+            e.key.as_deref() == Some("actions")
+                && !e.exiting
+                && e.path.contains(&format!("/row-{id}/"))
+        })
+    };
+    let alpha_row = |rt: &Runtime<App>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == "row" && e.key.as_deref() == Some(&format!("row-{alpha}")))
+            .unwrap_or_else(|| panic!("Alpha's row is built"))
+    };
+    // What a reserve paints: its More button's opacity, the last of its children.
+    let lit = |rt: &Runtime<App>, id: &str| -> f32 {
+        let actions = actions_under(rt, id).unwrap_or_else(|| panic!("row {id} has a reserve"));
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("more") && e.path.starts_with(&actions.path))
+            .unwrap_or_else(|| panic!("row {id} has a More"))
+            .opacity
+    };
+    assert_eq!(
+        lit(&h.rt, &alpha),
+        0.0,
+        "Alpha's reserve paints nothing at rest"
+    );
+    let before = alpha_row(&h.rt).rect;
+    let commits = h.rt.stats.commits;
+
     let (x, y) =
         h.rt.find(&format!("row-{alpha}"))
             .expect("Alpha's row is built");
     h.rt.pointer_move(x, y);
     h.frame();
     h.frame();
-    let actions =
-        h.rt.elements()
-            .into_iter()
-            .find(|e| {
-                e.key.as_deref() == Some("actions")
-                    && !e.exiting
-                    && e.path.contains(&format!("/row-{alpha}/"))
-            })
-            .unwrap_or_else(|| panic!("the hovered row's actions are built"));
+    let actions = actions_under(&h.rt, &alpha)
+        .unwrap_or_else(|| panic!("the hovered row's actions are built"));
     assert!(
         actions.path.contains(&format!("/row-{alpha}/actions")),
         "{}",
@@ -639,16 +664,31 @@ fn a_hovered_row_shows_its_actions_and_they_act_on_that_row_alone() {
             "row-{alpha}/actions/{key} is in the tree"
         );
     }
-    // The row the pointer left keeps its actions one exit transition.
-    let count =
-        h.rt.elements()
-            .iter()
-            .filter(|e| e.key.as_deref() == Some("actions") && !e.exiting)
-            .count();
+    // The hover is paint only: it lights the hovered row's reserve, leaves
+    // every other at zero, and re-runs the view for none of it.
+    assert_eq!(lit(&h.rt, &alpha), 1.0, "the hovered row's reserve is lit");
+    // The row the pointer left fades out on the runtime's own exit curve,
+    // as paint: no commit while it falls.
+    let fading = lit(&h.rt, &gamma);
     assert!(
-        count == 1,
-        "only the hovered row shows its actions: {count}"
+        (0.0..1.0).contains(&fading),
+        "the row the pointer left is on its way out: {fading}"
     );
+    for _ in 0..30 {
+        h.frame();
+    }
+    assert_eq!(lit(&h.rt, &gamma), 0.0, "and lands dark");
+    assert_eq!(lit(&h.rt, &alpha), 1.0, "while the hovered row stays lit");
+    assert_eq!(
+        alpha_row(&h.rt).rect,
+        before,
+        "the row's rect is unchanged by the hover"
+    );
+    assert_eq!(
+        h.rt.stats.commits, commits,
+        "a hover commits nothing: the reserve is paint"
+    );
+    assert!(h.jobs.try_recv().is_err(), "and sends no job");
 
     h.click(&format!("row-{alpha}/actions/start"));
     h.run_jobs();

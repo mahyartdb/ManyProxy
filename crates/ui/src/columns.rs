@@ -7,46 +7,322 @@
 //! whole layout into the `TableState` after every layout edit and worker reply,
 //! so at rest the kit mirrors the layout exactly. The one thing the kit writes
 //! that the layout does not yet know is a width mid-drag: it offers no
-//! drag-ended hook, so [`dragged_widths`] reads that width back on mouse-up.
+//! drag-ended hook, so [`dragged_widths`] reads that width back from the
+//! frame's poll once the drag has rested.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use manyproxy_core::{
-    compare_library_rows, endpoint_full, ColumnId, ColumnLayout, ProxyConfig, SortContext,
+    compare_library_rows, endpoint_display, endpoint_full, proxy_urls, requires_lan_confirm,
+    ColumnId, ColumnLayout, ProxyConfig, SortContext,
 };
-use rune_kit::{Cell, SortDir, TableColumn, TableState};
+use rune::{col, el, row, text, El};
+use rune_kit::{
+    glyphs, Cell, IconButton, IconButtonVariant, Kit, SortDir, TableColumn, TableState,
+};
+
+use crate::palette;
+
+/// The endpoint chip: one control, this tall and at least this wide, so it
+/// clears the 24pt pointer floor with room in both densities. Its caption line
+/// and its port line share the height: 11 and 17.
+pub const CHIP_HEIGHT: f32 = 28.0;
+/// The narrowest the chip may be. The Endpoint column's floor leaves this much
+/// inside the kit's cell padding.
+pub const CHIP_MIN_WIDTH: f32 = 96.0;
+
+/// The trailing reserve's width: always mounted, so the row's grid never
+/// shifts when its actions paint in.
+pub const RESERVE: f32 = 56.0;
+
+/// The kit's `Glyphs` has no stop shape, and its `MINUS` reads as the Health
+/// cell's dash beside it, so Stop is the mark's own thrown square. Missing kit
+/// feature: a square in `Glyphs`.
+const STOP: rune::Icon = rune::Icon {
+    name: "manyproxy-stop",
+    view: 16.0,
+    body: r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1" fill="currentColor"/>"#,
+};
 
 /// What a row's cell shows in `column`. Health, Upstream and Traffic show a
 /// dash until the task that puts the health map, chain hops and traffic totals
-/// on the worker's row reply lands.
-pub fn cell(row: &ProxyConfig, column: ColumnId) -> Cell {
+/// on the worker's row reply lands. `via` names a chain's first hop.
+pub fn cell(
+    row: &ProxyConfig,
+    column: ColumnId,
+    kit: &'static Kit,
+    fold: &Fold,
+    via: Option<&str>,
+) -> Cell {
     match column {
-        ColumnId::Name => Cell::text(row.name.as_str()),
-        ColumnId::Endpoint => Cell::text(endpoint_full(&row.bind_ip, row.port)).mono(),
+        ColumnId::Name => Cell::el(nameplate(row, kit, fold, via)),
+        ColumnId::Endpoint => Cell::el(chip(row, kit)),
         ColumnId::Health | ColumnId::Upstream | ColumnId::Traffic => Cell::text("\u{2014}").muted(),
         ColumnId::Group => Cell::text(row.group.as_str()),
         ColumnId::Protocol => Cell::text(row.protocol.as_str()),
     }
 }
 
+/// What the nameplate folds in, decided by the layout rather than the row: a
+/// column the user shows takes its fact back out of the caption, so a saved
+/// layout never loses a column it asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fold {
+    pub group: bool,
+    pub protocol: bool,
+    /// The compact pitch has no room for a caption.
+    pub caption: bool,
+}
+
+impl Fold {
+    /// What the layout leaves for the nameplate to say.
+    pub fn of(layout: &ColumnLayout, density: manyproxy_core::Density) -> Fold {
+        Fold {
+            group: !layout.is_visible(ColumnId::Group),
+            protocol: !layout.is_visible(ColumnId::Protocol),
+            caption: density == manyproxy_core::Density::Comfortable,
+        }
+    }
+
+    /// The caption under `row`'s name: the hidden columns' facts, then the
+    /// chain's hop. A chain's `via` is not what the Protocol column shows, so
+    /// it stays whatever the layout.
+    fn caption<'a>(&self, row: &'a ProxyConfig, via: Option<&'a str>) -> Option<Cow<'a, str>> {
+        if !self.caption {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(3);
+        if self.group && !row.group.trim().is_empty() {
+            parts.push(Cow::Borrowed(row.group.as_str()));
+        }
+        if self.protocol {
+            parts.push(Cow::Borrowed(row.protocol.as_str()));
+        }
+        if let Some(hop) = via {
+            parts.push(Cow::Owned(format!("via {hop}")));
+        }
+        (!parts.is_empty()).then(|| Cow::Owned(parts.join(" \u{b7} ")))
+    }
+}
+
+/// The name in `ui` at 500 weight, and under it one caption line, `group ·
+/// protocol`, muted: the row's only two-line cell. The name truncates and
+/// keeps its whole text as a tooltip, as a text cell does.
+fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str>) -> El {
+    let caption = fold.caption(row, via);
+    let mut plate = col().key("nameplate").gap(0.0).min_w(0.0).shrink().child(
+        text(row.name.as_str())
+            .key("name")
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base)
+            .truncate()
+            .shrink()
+            .min_w(0.0)
+            .help_when_truncated(row.name.clone()),
+    );
+    // At the comfortable pitch the caption line is laid out whether or not it
+    // has words, so the name sits at the same height in every row; the
+    // compact pitch has no room for it and shows the name alone.
+    if fold.caption {
+        plate = plate.child(
+            text(caption.unwrap_or_default())
+                .key("caption")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    plate
+}
+
+/// The endpoint chip: the schemes (or the LAN warning) over a port-first
+/// address in mono, one control. A press copies the SOCKS URL; resting on it
+/// shows both. Missing kit feature: a two-line chip button, so this is a
+/// custom `El` and not a `Button`.
+///
+/// Not a Tab stop: the table is one focus stop, and a control in every row
+/// would multiply the stops by the mounted rows. The verb has two keyboard
+/// paths without it, `Ctrl+U` and the row's menu on the Menu key.
+fn chip(row: &ProxyConfig, kit: &'static Kit) -> El {
+    let (socks, http) = proxy_urls(&row.bind_ip, row.port);
+    let lan = requires_lan_confirm(&row.bind_ip);
+    let (caption, caption_color) = if lan {
+        (
+            format!("{} \u{b7} LAN", row.bind_ip.trim()),
+            palette::tones(kit.dark).advisory_text[0],
+        )
+    } else {
+        ("SOCKS5 \u{b7} HTTP".to_owned(), kit.c.text_muted)
+    };
+    let label = format!("Copy SOCKS URL for {}", row.name);
+    let chip = col()
+        .key("endpoint-chip")
+        .role("button")
+        .label(label)
+        .description(format!("Copies {socks}"))
+        .focusable(false)
+        .cursor(rune::Cursor::Pointer)
+        // The chip fills its cell's inner width, which the Endpoint floor
+        // keeps at or above the contract's minimum; the minimum is its own
+        // floor, so no layout can take it below.
+        .w_full()
+        .min_w(CHIP_MIN_WIDTH)
+        .h(CHIP_HEIGHT)
+        .px(6.0)
+        .radius(kit.radius.sm)
+        .border(1.0, kit.c.border_muted)
+        .help(socks.clone())
+        .help_row(http.clone())
+        .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
+        .child(
+            text(caption)
+                .key("scheme")
+                .font(kit.ty.small.lh(11.0))
+                .color(caption_color)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(endpoint_display(&row.bind_ip, row.port))
+                .key("address")
+                .font(kit.ty.mono.features("'tnum' 1").lh(17.0))
+                .color(kit.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    // The kit's own hover and press look, so the chip answers the pointer as
+    // every kit button does.
+    kit.interactive(chip)
+}
+
+/// Whether a row in `phase` keeps its reserve in view at rest. A row that is
+/// not stopped or serving needs the user, so its verbs never hide: they show
+/// until it is healthy again.
+pub fn keeps_actions(phase: manyproxy_core::RowPhase) -> bool {
+    !matches!(
+        phase,
+        manyproxy_core::RowPhase::Stopped | manyproxy_core::RowPhase::Running
+    )
+}
+
+/// The Start or Stop of a row's reserve, and its More: each a 24pt square, so
+/// the two clear the pointer floor inside the 56pt reserve. `shown` keeps a
+/// row that is not stopped or serving with its verbs in view; every other
+/// row's are paint, revealed by the row's hover group. Each is a control
+/// inside the row, so a press on it never reaches the row's own handler: the
+/// selection does not move. Keys `row-{id}/actions/{start,stop,more}`.
+pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bool) -> El {
+    let paint = |e: El| if shown { e } else { e.group_opacity(0.0, 1.0) };
+    let (verb, word, key) = if running {
+        (crate::BatchVerb::Stop, "Stop", "stop")
+    } else {
+        (crate::BatchVerb::Start, "Start", "start")
+    };
+    let glyph: &rune::Icon = if running { &STOP } else { &glyphs::CARET_RIGHT };
+    let (press_id, more_id) = (id.to_owned(), id.to_owned());
+    row()
+        .key("actions")
+        .w(RESERVE)
+        .h_full()
+        .shrink()
+        .gap(4.0)
+        .justify_end()
+        .center_y()
+        .child(paint(
+            IconButton::new(glyph)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("{word} {name}"))
+                .on_press(move |app: &mut crate::App| app.row_action(press_id.clone(), verb))
+                .build(kit)
+                .key(key),
+        ))
+        .child(paint(
+            IconButton::new(kit.glyph.chevron_down)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("More actions for {name}"))
+                .on_press_tx(move |app: &mut crate::App, tx| {
+                    let point = tx
+                        .press_point()
+                        .map(|press| press.window())
+                        .unwrap_or(rune::PointerPress { x: 0.0, y: 0.0 });
+                    app.row_menu = Some((more_id.clone(), point));
+                })
+                .build(kit)
+                .key("more"),
+        ))
+}
+
+/// The trailing reserve of a row the table has no config for: the same 56pt,
+/// empty, so the grid holds still.
+pub fn empty_reserve() -> El {
+    el().key("actions").w(RESERVE).h(0.0)
+}
+
+/// Each chain row's first hop as the nameplate names it, keyed by row id: the
+/// row a hop references, by name, else the hop's own position, as core's
+/// validator labels an inline one. Core reads the nodes; only the first is
+/// asked whether it is a reference, and an inline hop's outbound, which can
+/// hold credentials, is never read.
+pub fn first_hops(rows: &[ProxyConfig]) -> HashMap<String, String> {
+    rows.iter()
+        .filter_map(|row| {
+            if !manyproxy_core::is_chain_protocol(&row.protocol) {
+                return None;
+            }
+            let mut nodes = manyproxy_core::chain_nodes_of(&row.params).into_iter();
+            let first = nodes.next()?;
+            let name = first
+                .as_str()
+                .and_then(|id| {
+                    rows.iter()
+                        .find(|other| other.id == id.trim())
+                        .map(|other| other.name.as_str())
+                })
+                .map_or_else(|| "node 1".to_owned(), str::to_owned);
+            Some((row.id.clone(), name))
+        })
+        .collect()
+}
+
 /// How wide `row`'s cell in `column` lays out, in points, in the face and
-/// features the kit's table paints cells with (`TableStyle::from_kit`: mono
-/// with tabular digits for Endpoint, the small UI face for the rest). Fit
-/// reads this; the frame loop never does.
-pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static rune_kit::Kit) -> f32 {
-    let style = match column {
-        ColumnId::Endpoint => kit.ty.mono.features("'tnum' 1"),
-        _ => kit.ty.text_small,
+/// features the kit's table paints cells with. Fit reads this; the frame loop
+/// never does.
+pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
+    let (style, lines): (rune::TextStyle, Vec<Cow<'_, str>>) = match column {
+        ColumnId::Name => (
+            kit.ty.ui_medium,
+            vec![
+                Cow::Borrowed(row.name.as_str()),
+                Cow::Borrowed(row.group.as_str()),
+                Cow::Borrowed(row.protocol.as_str()),
+            ],
+        ),
+        ColumnId::Endpoint => (
+            kit.ty.mono.features("'tnum' 1"),
+            vec![
+                Cow::Owned(endpoint_full(&row.bind_ip, row.port)),
+                Cow::Borrowed("SOCKS5 \u{b7} HTTP"),
+            ],
+        ),
+        ColumnId::Health | ColumnId::Upstream | ColumnId::Traffic => {
+            (kit.ty.text_small, vec![Cow::Borrowed("\u{2014}")])
+        }
+        ColumnId::Group => (kit.ty.text_small, vec![Cow::Borrowed(row.group.as_str())]),
+        ColumnId::Protocol => (
+            kit.ty.text_small,
+            vec![Cow::Borrowed(row.protocol.as_str())],
+        ),
     };
-    let text = match column {
-        ColumnId::Name => Cow::Borrowed(row.name.as_str()),
-        ColumnId::Endpoint => Cow::Owned(endpoint_full(&row.bind_ip, row.port)),
-        ColumnId::Health | ColumnId::Upstream | ColumnId::Traffic => Cow::Borrowed("\u{2014}"),
-        ColumnId::Group => Cow::Borrowed(row.group.as_str()),
-        ColumnId::Protocol => Cow::Borrowed(row.protocol.as_str()),
-    };
-    rune::text::advance(&text, style)
+    lines
+        .iter()
+        .map(|line| rune::text::advance(line, style))
+        .fold(0.0, f32::max)
 }
 
 /// The narrowest Endpoint may be: the smallest width at which a loopback
@@ -116,9 +392,9 @@ pub fn reconcile(state: &mut TableState, layout: &ColumnLayout) {
 /// cleared it (a double-click on a header edge resets, and the kit's reset
 /// never reaches past its own state).
 ///
-/// Read on mouse-up. [`reconcile`] makes the kit mirror the layout after every
-/// layout edit and worker reply, so at rest the two agree and any disagreement
-/// is a user gesture on the kit's handle.
+/// Read by the frame's poll. [`reconcile`] makes the kit mirror the layout
+/// after every layout edit and worker reply, so at rest the two agree and any
+/// disagreement is a user gesture on the kit's handle.
 pub fn dragged_widths(state: &TableState, layout: &ColumnLayout) -> Vec<(ColumnId, Option<f32>)> {
     ColumnId::ALL
         .iter()
@@ -133,6 +409,38 @@ pub fn dragged_widths(state: &TableState, layout: &ColumnLayout) -> Vec<(ColumnI
             None => None,
         })
         .collect()
+}
+
+/// Moves the visible column at `from` to `to` in the layout, both places among
+/// the columns the table shows, the lead gutter at 0 counted and never moved.
+/// Hidden columns keep their places relative to their neighbours, as the kit
+/// keeps them. A move that names the gutter changes nothing.
+pub fn move_visible(layout: &mut ColumnLayout, from: usize, to: usize) {
+    let mut visible: Vec<ColumnId> = layout
+        .order()
+        .iter()
+        .copied()
+        .filter(|column| layout.is_visible(*column))
+        .collect();
+    // Index 0 is the gutter; the layout's first visible column sits at 1.
+    let (from, to) = match (from.checked_sub(1), to.checked_sub(1)) {
+        (Some(from), Some(to)) if from < visible.len() && to < visible.len() => (from, to),
+        _ => return,
+    };
+    if from == to {
+        return;
+    }
+    let moved = visible.remove(from);
+    // The kit's rule: the column lands before the one now at `to`, or after
+    // the last when `to` is past the end.
+    let anchor = match visible.get(to) {
+        Some(next) => (*next, false),
+        None => match visible.last() {
+            Some(last) => (*last, true),
+            None => return,
+        },
+    };
+    layout.move_column(moved, anchor.0, anchor.1);
 }
 
 /// Sorts `rows` the way the header says. View state only: nothing here reaches
@@ -199,5 +507,162 @@ mod tests {
         let mut untouched = TableState::new();
         reconcile(&mut untouched, &ColumnLayout::default());
         assert!(dragged_widths(&untouched, &ColumnLayout::default()).is_empty());
+    }
+
+    #[test]
+    fn a_header_drop_moves_the_layout_column_and_leaves_hidden_ones_in_place() {
+        // Visible, the gutter first: lead(0), Name(1), Endpoint(2), Health(3),
+        // Group(4); Protocol hides between Group and Upstream. The places are
+        // the kit's, among the visible columns with the gutter counted.
+        let mut layout = ColumnLayout::default();
+        move_visible(&mut layout, 4, 1);
+        assert_eq!(
+            layout.order(),
+            &[
+                ColumnId::Group,
+                ColumnId::Name,
+                ColumnId::Endpoint,
+                ColumnId::Health,
+                ColumnId::Protocol,
+                ColumnId::Upstream,
+                ColumnId::Traffic,
+            ],
+            "Group dropped into the first slot after the gutter lands before Name"
+        );
+        assert_eq!(
+            layout.order()[4],
+            ColumnId::Protocol,
+            "and the hidden Protocol stays where it was"
+        );
+
+        let mut layout = ColumnLayout::default();
+        move_visible(&mut layout, 1, 3);
+        assert_eq!(
+            layout.order()[..4],
+            [
+                ColumnId::Endpoint,
+                ColumnId::Health,
+                ColumnId::Name,
+                ColumnId::Group
+            ],
+            "Name dropped into Health's old slot lands before Group"
+        );
+
+        let mut layout = ColumnLayout::default();
+        move_visible(&mut layout, 1, 4);
+        assert_eq!(
+            layout.order()[..4],
+            [
+                ColumnId::Endpoint,
+                ColumnId::Health,
+                ColumnId::Group,
+                ColumnId::Name
+            ],
+            "Name dropped past the end lands last of the visible"
+        );
+
+        let mut layout = ColumnLayout::default();
+        move_visible(&mut layout, 0, 2);
+        move_visible(&mut layout, 2, 0);
+        move_visible(&mut layout, 3, 9);
+        assert_eq!(
+            layout.order(),
+            &ColumnId::ALL,
+            "the gutter and out-of-range places move nothing"
+        );
+    }
+
+    #[test]
+    fn the_caption_drops_only_the_fact_a_shown_column_carries() {
+        let mut row = ProxyConfig {
+            id: "1".to_owned(),
+            name: "Alpha".to_owned(),
+            protocol: "vless".to_owned(),
+            params: manyproxy_core::Secret::default(),
+            group: "work".to_owned(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_owned(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        let both = Fold {
+            group: true,
+            protocol: true,
+            caption: true,
+        };
+        assert_eq!(
+            both.caption(&row, None).as_deref(),
+            Some("work \u{b7} vless")
+        );
+        assert_eq!(
+            both.caption(&row, Some("Amsterdam edge")).as_deref(),
+            Some("work \u{b7} vless \u{b7} via Amsterdam edge")
+        );
+        assert_eq!(
+            Fold {
+                group: false,
+                protocol: true,
+                caption: true
+            }
+            .caption(&row, None)
+            .as_deref(),
+            Some("vless"),
+            "a shown Group column takes its fact back"
+        );
+        assert_eq!(
+            Fold {
+                group: true,
+                protocol: false,
+                caption: true
+            }
+            .caption(&row, None)
+            .as_deref(),
+            Some("work"),
+            "and a shown Protocol column takes its own"
+        );
+        assert_eq!(
+            Fold {
+                group: false,
+                protocol: false,
+                caption: true
+            }
+            .caption(&row, None),
+            None,
+            "with both columns shown the caption has nothing to say"
+        );
+        assert_eq!(
+            Fold {
+                group: false,
+                protocol: false,
+                caption: true
+            }
+            .caption(&row, Some("Amsterdam edge"))
+            .as_deref(),
+            Some("via Amsterdam edge"),
+            "a chain's hop is never folded away"
+        );
+        row.group.clear();
+        assert_eq!(
+            Fold {
+                group: true,
+                protocol: true,
+                caption: true
+            }
+            .caption(&row, None)
+            .as_deref(),
+            Some("vless"),
+            "an empty group leaves no dangling dot"
+        );
+        assert_eq!(
+            Fold {
+                caption: false,
+                ..both
+            }
+            .caption(&row, None),
+            None,
+            "the compact pitch has no caption"
+        );
     }
 }

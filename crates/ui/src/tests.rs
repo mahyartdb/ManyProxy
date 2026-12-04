@@ -86,6 +86,30 @@ impl Harness {
         self.frame();
     }
 
+    /// Runs frames until a settled drag's save is due: past the settle window
+    /// the poll waits for. Takes every job the run sent, so the caller decides
+    /// which are run; [`Harness::deliver`] runs a batch of them.
+    fn settle_save(&mut self) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        for _ in 0..60 {
+            self.frame();
+            while let Ok(job) = self.jobs.try_recv() {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
+
+    /// Runs `jobs` on this thread, exactly as the worker does, and lands
+    /// their replies.
+    fn deliver(&mut self, jobs: Vec<Job>) {
+        for job in jobs {
+            let msg = self.worker.exec(job);
+            self.rt.update_if(|app, tx| apply(app, tx, msg));
+        }
+        self.frame();
+    }
+
     /// Runs every queued job on this thread, exactly as the worker does.
     fn run_jobs(&mut self) {
         while let Ok(job) = self.jobs.try_recv() {
@@ -365,6 +389,17 @@ fn cell_in(rt: &Runtime<App>, path: &str, column: &str) -> Option<rune::runtime:
     })
 }
 
+/// The text a `text` element keyed `key` under `path` shows.
+fn text_keyed_under(
+    rt: &Runtime<App>,
+    path: &str,
+    key: &str,
+) -> Option<rune::runtime::ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.role == "text" && e.key.as_deref() == Some(key) && e.path.starts_with(path))
+}
+
 /// The text a `text` element under `path` shows.
 fn text_under(rt: &Runtime<App>, path: &str) -> Option<rune::runtime::ElementInfo> {
     rt.elements()
@@ -636,16 +671,23 @@ fn resize_fit_clamps_and_double_click_resets() {
         ColumnId::Group.default_width()
     );
 
-    // A drag past MAX_WIDTH clamps to it. Mouse-up: the next app-owned
-    // handler folds the kit's width into the layout.
+    // A drag past MAX_WIDTH clamps to it in the kit. The drag alone never
+    // reaches the store; the frame's poll commits it once it has rested.
     drag_resize(&mut h.rt, "Group", 2000.0);
     assert_eq!(header_width(&h.rt, "group"), ColumnId::MAX_WIDTH);
     assert!(
         h.jobs.try_recv().is_err(),
         "a drag alone never reaches the store"
     );
-    h.click("columns-action");
-    h.run_jobs();
+    let saved = h.settle_save();
+    assert_eq!(
+        saved.len(),
+        1,
+        "one save once the width rested ({} sent)",
+        saved.len()
+    );
+    assert!(matches!(saved[0], Job::SaveLayout { .. }));
+    h.deliver(saved);
     assert_eq!(
         h.rt.state.layout.width(ColumnId::Group),
         ColumnId::MAX_WIDTH
@@ -657,7 +699,9 @@ fn resize_fit_clamps_and_double_click_resets() {
     );
 
     // Fit sets a width at least the widest cell plus the header, and the
-    // column draws at exactly that, not at the width the drag left.
+    // column draws at exactly that, not at the width the drag left. The
+    // sheet's own verbs save at once; only a drag waits for the poll.
+    h.click("columns-action");
     h.click("columns-fit-group");
     h.run_jobs();
     settle(&mut h.rt, 120);
@@ -671,16 +715,26 @@ fn resize_fit_clamps_and_double_click_resets() {
     assert_eq!(h.stored_layout().width(ColumnId::Group), fitted);
 
     // Double-click on the header edge resets that column's width. The kit
-    // drops its own override; the declared width still comes from the
-    // layout, so the reset shows once the next app handler folds it in.
+    // drops its own override; the frame's poll folds the reset into the
+    // layout once it has rested, with nothing else pressed.
     h.rt.key(KeyEvent {
         key: Key::Escape,
         mods: Mods::default(),
     });
     // A full second, so the double-click is not carried on Fit's press run.
+    let mut drained = Vec::new();
     for _ in 0..60 {
         h.frame();
+        while let Ok(job) = h.jobs.try_recv() {
+            drained.push(job);
+        }
     }
+    assert!(
+        drained
+            .iter()
+            .all(|job| !matches!(job, Job::SaveLayout { .. })),
+        "frames alone save nothing while the widths agree"
+    );
     let handle =
         h.rt.elements()
             .into_iter()
@@ -698,8 +752,14 @@ fn resize_fit_clamps_and_double_click_resets() {
         None,
         "the kit dropped its width"
     );
-    h.click("columns-action");
-    h.run_jobs();
+    let saved = h.settle_save();
+    assert_eq!(
+        saved.len(),
+        1,
+        "the reset is saved once ({} sent)",
+        saved.len()
+    );
+    h.deliver(saved);
     settle(&mut h.rt, 120);
     assert_eq!(
         header_width(&h.rt, "group"),
@@ -983,7 +1043,8 @@ fn a_loopback_endpoint_renders_whole() {
                 .path;
         let cell = cell_in(&h.rt, &row_path, "endpoint")
             .unwrap_or_else(|| panic!("row {} has an Endpoint cell", row.id));
-        let text = text_under(&h.rt, &cell.path).expect("the endpoint text");
+        // The chip's address line is the port-first endpoint, under its caption.
+        let text = text_keyed_under(&h.rt, &cell.path, "address").expect("the endpoint address");
         assert!(
             !text.text_cut,
             "row {} endpoint {:?} is cut short",
@@ -991,11 +1052,14 @@ fn a_loopback_endpoint_renders_whole() {
         );
         texts.push(text.text.clone().unwrap_or_default());
     }
-    assert_eq!(texts, ["127.0.0.1:10801", "[::1]:10801"]);
+    assert_eq!(texts, [":10801", "[::1]:10801"]);
 }
 
 #[path = "tests_batch.rs"]
 mod batch_tests;
+
+#[path = "tests_row.rs"]
+mod row_tests;
 
 #[path = "tests_shell.rs"]
 mod shell_tests;

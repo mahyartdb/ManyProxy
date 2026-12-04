@@ -25,6 +25,9 @@ pub const SCENES: &[Scene] = &[
     ("shell-inspector", scene_shell_inspector),
     ("shell-minimum", scene_shell_minimum),
     ("shell-banner", scene_shell_banner),
+    ("table", scene_table),
+    ("table-compact", scene_table_compact),
+    ("table-context-menu", scene_table_context_menu),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -88,12 +91,11 @@ fn scene_empty(app: &mut App) {
     reset_app_selection(app);
 }
 
-/// Nothing selected, no cursor, no hover: the table as a fresh launch shows
-/// it. The kit's state is rebuilt whole, so the layout goes back in after.
+/// Nothing selected, no cursor, no open menu: the table as a fresh launch
+/// shows it. The kit's state is rebuilt whole, so the layout goes back in after.
 fn reset_app_selection(app: &mut App) {
     app.table = TableState::new().multi_select(true);
     app.batch = None;
-    app.hovered = None;
     app.row_menu = None;
     app.sync();
 }
@@ -256,4 +258,71 @@ fn scene_shell_banner(app: &mut App) {
         "ManyProxy cannot start any config: mihomo.exe is not beside the app. ManyProxy looked in C:\\Tools\\ManyProxy\\ and never downloads an engine on its own."
             .to_owned(),
     );
+}
+
+/// The table scene the contract's row anatomy describes: six rows on the
+/// default layout, three serving, one long name, one LAN row and one chain
+/// whose first hop is the row above it.
+fn scene_table(app: &mut App) {
+    let mut rows = vec![
+        demo(
+            "1".to_owned(),
+            "Amsterdam edge".to_owned(),
+            "127.0.0.1",
+            10801,
+        ),
+        demo(
+            "2".to_owned(),
+            "Frankfurt relay, primary uplink, with failover to Amsterdam and back again".to_owned(),
+            "0.0.0.0",
+            10802,
+        ),
+        demo(
+            "3".to_owned(),
+            "London gateway".to_owned(),
+            "127.0.0.1",
+            10803,
+        ),
+        demo(
+            "4".to_owned(),
+            "New York primary".to_owned(),
+            "127.0.0.1",
+            10804,
+        ),
+        demo(
+            "5".to_owned(),
+            "Singapore relay".to_owned(),
+            "127.0.0.1",
+            10805,
+        ),
+        demo("6".to_owned(), "Tokyo edge".to_owned(), "127.0.0.1", 10806),
+    ];
+    rows[0].protocol = "vless".to_owned();
+    rows[0].group = "work".to_owned();
+    rows[1].protocol = "trojan".to_owned();
+    rows[1].group = "personal".to_owned();
+    for row in &mut rows[2..5] {
+        row.group = "work".to_owned();
+    }
+    rows[5].protocol = "chain".to_owned();
+    rows[5].group = "work".to_owned();
+    rows[5].params = Secret::new(r#"{"nodes":["1"]}"#);
+    seed(app, rows);
+    app.running = ["1", "3", "5"].iter().map(|id| (*id).to_owned()).collect();
+    reset_app_selection(app);
+}
+
+/// The same table at the compact pitch.
+fn scene_table_compact(app: &mut App) {
+    scene_table(app);
+    app.density = manyproxy_core::Density::Compact;
+}
+
+/// The same table with a row's menu open where the row was right-clicked.
+/// A scene cannot seed a selection: the kit's set is written only by its own
+/// input path, so the menu here opened on an unselected row, which it takes
+/// into the set.
+fn scene_table_context_menu(app: &mut App) {
+    scene_table(app);
+    app.open_row_menu("4", rune::PointerPress { x: 620.0, y: 260.0 });
 }
