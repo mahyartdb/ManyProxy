@@ -14,8 +14,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use manyproxy_core::{
-    compare_library_rows, endpoint_display, endpoint_full, proxy_urls, requires_lan_confirm,
-    ColumnId, ColumnLayout, ProxyConfig, SortContext,
+    compare_library_rows, endpoint_display, endpoint_full, failure_label, proxy_urls,
+    requires_lan_confirm, url_test_sparkline, ColumnId, ColumnLayout, HealthHistoryEntry,
+    ProxyConfig, RowHealth, RowState, SortContext,
 };
 use rune::{col, el, row, text, El};
 use rune_kit::{
@@ -54,14 +55,67 @@ pub fn cell(
     kit: &'static Kit,
     fold: &Fold,
     via: Option<&str>,
+    health: Option<&RowHealth>,
+    history: Option<&[HealthHistoryEntry]>,
 ) -> Cell {
     match column {
         ColumnId::Name => Cell::el(nameplate(row, kit, fold, via)),
         ColumnId::Endpoint => Cell::el(chip(row, kit)),
-        ColumnId::Health | ColumnId::Upstream | ColumnId::Traffic => Cell::text("\u{2014}").muted(),
+        ColumnId::Health => Cell::el(health_cell(health, history, kit)),
+        ColumnId::Upstream | ColumnId::Traffic => Cell::text("\u{2014}").muted(),
         ColumnId::Group => Cell::text(row.group.as_str()),
         ColumnId::Protocol => Cell::text(row.protocol.as_str()),
     }
+}
+
+/// The health cell: the verdict as tone text, the sparkline behind it. The
+/// sparkline is the inspector's own element, so a row and the pane never
+/// disagree about the shape of a history.
+fn health_cell(
+    health: Option<&RowHealth>,
+    history: Option<&[HealthHistoryEntry]>,
+    kit: &'static Kit,
+) -> El {
+    let (word, color) = match health.map(|health| &health.state) {
+        None | Some(RowState::Unknown) => ("Not tested".to_owned(), kit.c.text_muted),
+        Some(RowState::Live) => {
+            let latency = health.and_then(|health| health.latency_ms);
+            (
+                latency.map_or_else(|| "Live".to_owned(), |ms| format!("{ms} ms")),
+                kit.c.text_base,
+            )
+        }
+        Some(RowState::Dead) => {
+            let word = health
+                .and_then(|health| health.cause.as_deref())
+                .map(failure_label)
+                .unwrap_or("Failed");
+            (
+                word.to_owned(),
+                crate::palette::tones(kit.dark).failed_text[0],
+            )
+        }
+    };
+    let latencies = history
+        .map(|history| url_test_sparkline(history, 24))
+        .unwrap_or_default();
+    let mut cell = el().key("health-cell").w_full().h_full().center_y();
+    if latencies.len() >= 2 {
+        cell = cell.child(
+            crate::inspector::sparkline(&latencies, kit)
+                .w(24.0)
+                .h(12.0)
+                .absolute(0.0, 6.0),
+        );
+    }
+    cell.child(
+        text(word)
+            .key("health-text")
+            .font(kit.ty.small)
+            .color(color)
+            .truncate()
+            .ml(if latencies.len() >= 2 { 28.0 } else { 0.0 }),
+    )
 }
 
 /// What the nameplate folds in, decided by the layout rather than the row: a

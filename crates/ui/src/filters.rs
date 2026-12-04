@@ -180,7 +180,8 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .label("Search configs")
                 .leading_icon(kit.glyph.search)
                 .clear_button()
-                .width(Some(180.0))
+                // 140pt keeps the filter row inside the narrowest legal table (360pt, the inspector at 420).
+                .width(Some(140.0))
                 .height(28.0)
                 .on_edit(|app: &mut App| &mut app.search_edit)
                 .on_change(|app: &mut App, _| app.search_changed())

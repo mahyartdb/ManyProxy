@@ -8,10 +8,10 @@ use rune::{col, el, row, text, Cx, El};
 use rune_kit::shell::{
     PaneMotion, SidebarPeek, SidebarToggle, SplitView, TabItem, TabOrientation, Toolbar,
 };
-use rune_kit::{Button, ButtonVariant, Card, Kit, SplitPane, TabStrip};
+use rune_kit::{Button, ButtonVariant, Kit, SplitPane, TabStrip};
 
 use crate::batch;
-use crate::{engine_bar, filters, nav, palette, selection, table_style, App};
+use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
 
 /// The slot that holds the status line and Start/Stop, or the batch bar.
 pub const SLOT: f32 = 36.0;
@@ -99,7 +99,7 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
         .inspector(
             &inspector_state,
             |s: &mut App| &mut s.inspector,
-            inspector(kit),
+            inspector::inspector(app, kit, overlays),
         )
         .toolbar(band(app, kit))
         .sidebar_toggle(SidebarToggle::new().in_header())
@@ -171,6 +171,7 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
         .key("main")
         .w_full()
         .h_full()
+        .clip_soft(0.0)
         .on_key_preview(selection::on_table_key_preview)
         .child(banner(app, kit))
         .child(slot)
@@ -215,21 +216,8 @@ pub fn banner(app: &App, kit: &'static Kit) -> El {
         )
 }
 
-/// The inspector's content in this task: the resting card from §Empty.
-fn inspector(kit: &'static Kit) -> El {
-    col().key("inspector").padding(12.0).child(
-        Card::new()
-            .title("No config selected", Some(kit.glyph.dash))
-            .description("Select a config to see its endpoint, health and log.")
-            .build(kit)
-            .key("inspector-resting"),
-    )
-}
-
 /// The console's content in this task: an empty column with a tab strip.
 /// The console task fills it.
-/// The console's content in this task: a tab strip over an empty body. The
-/// console task fills it.
 fn console(kit: &'static Kit) -> El {
     col()
         .key("console")

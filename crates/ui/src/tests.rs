@@ -1066,3 +1066,6 @@ mod shell_tests;
 
 #[path = "tests_filters.rs"]
 mod filter_tests;
+
+#[path = "tests_inspector.rs"]
+mod inspector_tests;

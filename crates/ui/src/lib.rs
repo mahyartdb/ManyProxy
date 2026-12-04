@@ -8,6 +8,7 @@ mod batch;
 mod columns;
 mod engine_bar;
 mod filters;
+mod inspector;
 mod mark;
 mod nav;
 mod palette;
@@ -15,7 +16,10 @@ mod scenes;
 mod selection;
 
 #[cfg(test)]
-pub(crate) use scenes::{scene_running, seed};
+pub(crate) use scenes::{
+    scene_inspector, scene_inspector_aggregate, scene_inspector_resting, scene_inspector_stopped,
+    scene_running, seed,
+};
 pub use scenes::{Scene, SCENES};
 mod sheet;
 mod shell;
@@ -26,8 +30,9 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use manyproxy_core::{
-    ColumnId, ColumnLayout, Density, EngineController, FilterQuery, LibraryScope, PaneLayout,
-    ProxyConfig, RowPhase, RowSearchIndex, Store, Subscription, WindowGeometry,
+    ColumnId, ColumnLayout, Density, EngineController, FilterQuery, HealthHistoryEntry,
+    HealthSnapshot, HealthStore, LibraryScope, LogStore, LogTagIndex, PaneLayout, ProxyConfig,
+    RowHealth, RowPhase, RowSearchIndex, Store, Subscription, WindowGeometry, DEFAULT_TEST_URL,
 };
 use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
 use rune_kit::shell::{is_sidebar_toggle, PaneState};
@@ -109,20 +114,31 @@ enum Job {
     RefreshSources {
         ids: Vec<String>,
     },
+    /// Delete every stored probe result, for the inspector's Clear test
+    /// results and the engine bar's menu.
+    ClearHealth,
+}
+
+/// One library read: every fact a repaint needs, in one reply.
+struct RowsReply {
+    rows: Vec<ProxyConfig>,
+    running: HashSet<String>,
+    layout: ColumnLayout,
+    panes: PaneLayout,
+    groups: Vec<(String, usize)>,
+    subscriptions: Vec<Subscription>,
+    traffic: HashMap<String, (u64, u64)>,
+    health: HashMap<String, RowHealth>,
+    history: HashMap<String, Vec<HealthHistoryEntry>>,
+    logs: HashMap<String, Vec<String>>,
+    test_url: String,
+    preset_names: HashMap<String, String>,
+    error: Option<String>,
 }
 
 /// A worker's reply; applied on the UI thread by [`apply`].
 enum Msg {
-    Rows {
-        rows: Vec<ProxyConfig>,
-        running: HashSet<String>,
-        layout: ColumnLayout,
-        panes: PaneLayout,
-        groups: Vec<(String, usize)>,
-        subscriptions: Vec<Subscription>,
-        traffic: HashMap<String, (u64, u64)>,
-        error: Option<String>,
-    },
+    Rows(Box<RowsReply>),
     Started {
         id: String,
         generation: u64,
@@ -143,6 +159,9 @@ enum Msg {
         /// The generations the job was sent with; fences the reply.
         generations: HashMap<String, u64>,
         running: HashSet<String>,
+        /// A Test's fresh verdicts and history, for the inspector.
+        health: HashMap<String, RowHealth>,
+        history: HashMap<String, Vec<HealthHistoryEntry>>,
     },
     LayoutSaved {
         error: Option<String>,
@@ -159,6 +178,26 @@ enum Msg {
         ids: Vec<String>,
         error: Option<String>,
     },
+    HealthCleared {
+        error: Option<String>,
+    },
+}
+
+/// The console's three views, in the strip's order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleTab {
+    #[default]
+    Logs,
+    Connections,
+    Traffic,
+}
+
+/// What the console's rows cover: every config, or the table's selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleScope {
+    #[default]
+    All,
+    Selected,
 }
 
 /// The confirm shown before a bind reaches beyond the loopback: one row, or
@@ -179,6 +218,9 @@ pub enum Confirm {
         ids: Vec<String>,
         names: Vec<String>,
     },
+    /// Clear test results: one dialog for the whole library, since the
+    /// history is not per selection.
+    ClearHealth,
 }
 
 /// The engine and the library, reachable only from the worker thread.
@@ -186,6 +228,14 @@ struct Worker {
     engine: EngineController,
     /// Opened on the first read, so a headless run never creates the database.
     library: Option<Result<Store, String>>,
+    /// The verdicts and probe traffic the probes wrote, kept in memory so a
+    /// read never has to reconstruct them from the history table.
+    health: HealthStore,
+    /// The engine's lines, tagged with the config each names, for the
+    /// inspector's log section.
+    logs: LogStore,
+    /// Whether the stored snapshots have been folded into `health`.
+    hydrated: bool,
     #[cfg(not(test))]
     reaped: bool,
 }
@@ -195,6 +245,9 @@ impl Worker {
         Worker {
             engine,
             library: None,
+            health: HealthStore::default(),
+            logs: LogStore::default(),
+            hydrated: false,
             #[cfg(not(test))]
             reaped: false,
         }
@@ -288,6 +341,20 @@ impl Worker {
                         .to_owned(),
                 ),
             },
+            Job::ClearHealth => {
+                let cleared = self.store_mut().and_then(|store| {
+                    store
+                        .clear_health_snapshots()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                });
+                if cleared.is_ok() {
+                    self.health = HealthStore::default();
+                }
+                Msg::HealthCleared {
+                    error: cleared.err(),
+                }
+            }
         }
     }
 
@@ -315,6 +382,7 @@ impl Worker {
         ids: Vec<String>,
         generations: HashMap<String, u64>,
     ) -> Msg {
+        let now = manyproxy_core::now_unix();
         let open = |library: &mut Option<Result<Store, String>>| {
             library
                 .get_or_insert_with(|| {
@@ -394,8 +462,9 @@ impl Worker {
                     let outcomes = manyproxy_core::ping_all(&configs, &prober);
                     let mut applied = Vec::new();
                     let mut failed = Vec::new();
-                    for outcome in outcomes {
-                        let id = outcome.sample.config_id;
+                    for outcome in &outcomes {
+                        self.health.record_outcome(outcome);
+                        let id = outcome.sample.config_id.clone();
                         match outcome.success {
                             Some(_) => applied.push(id),
                             None => failed.push((
@@ -403,13 +472,50 @@ impl Worker {
                                 outcome
                                     .sample
                                     .error
+                                    .clone()
                                     .unwrap_or_else(|| "no answer".to_owned()),
                             )),
                         }
                     }
+                    // A store that refuses the history keeps this session's
+                    // verdict: the probe did run, and the inspector may say so.
+                    let snapshots: Vec<HealthSnapshot> = outcomes
+                        .iter()
+                        .map(|outcome| HealthSnapshot {
+                            config_id: outcome.sample.config_id.clone(),
+                            at: outcome.sample.at,
+                            kind: outcome.sample.kind.as_str().to_owned(),
+                            latency_ms: outcome.sample.latency_ms,
+                            error: outcome.sample.error.clone(),
+                        })
+                        .collect();
+                    if let Ok(store) = self.store_mut() {
+                        let _ = store.save_health_snapshots(&snapshots);
+                    }
                     (applied, failed)
                 }
             },
+        };
+        let (health, history) = if verb == BatchVerb::Test {
+            let health = ids
+                .iter()
+                .map(|id| (id.clone(), self.health.status(id)))
+                .collect();
+            let since = now.saturating_sub(90 * 86_400);
+            let history = ids
+                .iter()
+                .map(|id| {
+                    let entries = self
+                        .store_mut()
+                        .ok()
+                        .and_then(|store| store.load_health_history(id, Some(since)).ok())
+                        .unwrap_or_default();
+                    (id.clone(), entries)
+                })
+                .collect();
+            (health, history)
+        } else {
+            (HashMap::new(), HashMap::new())
         };
         Msg::Batch {
             verb,
@@ -421,22 +527,71 @@ impl Worker {
                 .filter(|id| self.engine.is_running(id))
                 .cloned()
                 .collect(),
+            health,
+            history,
         }
     }
 
     fn rows(&mut self) -> Msg {
+        let now = manyproxy_core::now_unix();
+        let since = now.saturating_sub(90 * 86_400);
         let listed = self.store_mut().and_then(|store| {
             let (layout, panes) = (store.library_column_layout(), store.pane_layout());
             let groups = store.group_counts().unwrap_or_default();
             let subscriptions = store.list_subscriptions().unwrap_or_default();
             let traffic = store.traffic_totals().unwrap_or_default();
+            let test_url = store
+                .test_url()
+                .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
+            let preset_names = store
+                .list_presets()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|preset| (preset.id, preset.name))
+                .collect();
+            let snapshots = store.load_health_snapshots().unwrap_or_default();
             store
                 .list()
-                .map(|rows| (rows, layout, panes, groups, subscriptions, traffic))
+                .map(|rows| {
+                    let history = rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.id.clone(),
+                                store
+                                    .load_health_history(&row.id, Some(since))
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .collect();
+                    (
+                        rows,
+                        layout,
+                        panes,
+                        groups,
+                        subscriptions,
+                        traffic,
+                        test_url,
+                        preset_names,
+                        snapshots,
+                        history,
+                    )
+                })
                 .map_err(|error| error.to_string())
         });
         match listed {
-            Ok((rows, layout, panes, groups, subscriptions, traffic)) => {
+            Ok((
+                rows,
+                layout,
+                panes,
+                groups,
+                subscriptions,
+                traffic,
+                test_url,
+                preset_names,
+                snapshots,
+                history,
+            )) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
                 #[cfg(not(test))]
@@ -445,12 +600,40 @@ impl Worker {
                     let ports: Vec<u16> = rows.iter().map(|row| row.port).collect();
                     production_startup_reap(&ports);
                 }
+                if !self.hydrated {
+                    self.health.hydrate(&snapshots);
+                    self.hydrated = true;
+                }
+                let lines = self.engine.drain_log_lines();
+                if !lines.is_empty() {
+                    let tags = LogTagIndex::build(&rows);
+                    for line in &lines {
+                        self.logs.push_raw(line, &tags);
+                    }
+                }
+                let health = rows
+                    .iter()
+                    .map(|row| (row.id.clone(), self.health.status(&row.id)))
+                    .collect();
+                let logs = rows
+                    .iter()
+                    .map(|row| {
+                        let mut records = self.logs.for_config(&row.id);
+                        let tail = records.split_off(records.len().saturating_sub(5));
+                        (
+                            row.id.clone(),
+                            tail.into_iter()
+                                .map(|record| record.message.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect();
                 let running = rows
                     .iter()
                     .filter(|row| self.engine.is_running(&row.id))
                     .map(|row| row.id.clone())
                     .collect();
-                Msg::Rows {
+                Msg::Rows(Box::new(RowsReply {
                     rows,
                     running,
                     layout,
@@ -458,10 +641,15 @@ impl Worker {
                     groups,
                     subscriptions,
                     traffic,
+                    health,
+                    history,
+                    logs,
+                    test_url,
+                    preset_names,
                     error: None,
-                }
+                }))
             }
-            Err(error) => Msg::Rows {
+            Err(error) => Msg::Rows(Box::new(RowsReply {
                 rows: Vec::new(),
                 running: HashSet::new(),
                 layout: ColumnLayout::default(),
@@ -469,8 +657,13 @@ impl Worker {
                 groups: Vec::new(),
                 subscriptions: Vec::new(),
                 traffic: HashMap::new(),
+                health: HashMap::new(),
+                history: HashMap::new(),
+                logs: HashMap::new(),
+                test_url: DEFAULT_TEST_URL.to_owned(),
+                preset_names: HashMap::new(),
                 error: Some(error),
-            },
+            })),
         }
     }
 }
@@ -509,8 +702,30 @@ pub struct App {
     scope: LibraryScope,
     groups: Vec<(String, usize)>,
     subscriptions: Vec<Subscription>,
-    /// Per-row traffic totals, for the source strip.
+    /// Per-row traffic totals, for the source strip and the inspector's
+    /// session section.
     traffic: HashMap<String, (u64, u64)>,
+    /// The latest probe verdict per row, from the worker.
+    health: HashMap<String, RowHealth>,
+    /// Each row's probe history, oldest first, as the worker read it.
+    history: HashMap<String, Vec<HealthHistoryEntry>>,
+    /// The last five engine lines per row.
+    logs: HashMap<String, Vec<String>>,
+    /// When a serving row started, in Unix seconds, so the session section can
+    /// say since when and for how long.
+    started_at: HashMap<String, i64>,
+    /// The test URL every probe uses.
+    test_url: String,
+    /// Preset names by id, for the route section and the search index.
+    preset_names: HashMap<String, String>,
+    /// The inspector sections the user folded shut.
+    inspector_closed: HashSet<&'static str>,
+    /// The inspector's More menu is open.
+    inspector_more: bool,
+    /// The console's view and scope. The console task fills the dock; the
+    /// inspector's console link sets both before it opens.
+    console_scope: ConsoleScope,
+    console_tab: ConsoleTab,
     status_menu: bool,
     protocol_menu: bool,
     filter_menu: bool,
@@ -590,6 +805,16 @@ impl App {
             groups: Vec::new(),
             subscriptions: Vec::new(),
             traffic: HashMap::new(),
+            health: HashMap::new(),
+            history: HashMap::new(),
+            logs: HashMap::new(),
+            started_at: HashMap::new(),
+            test_url: DEFAULT_TEST_URL.to_owned(),
+            preset_names: HashMap::new(),
+            inspector_closed: HashSet::new(),
+            inspector_more: false,
+            console_scope: ConsoleScope::All,
+            console_tab: ConsoleTab::Logs,
             status_menu: false,
             protocol_menu: false,
             filter_menu: false,
@@ -648,16 +873,14 @@ impl App {
             .iter()
             .map(|sub| (sub.id.clone(), sub.label.clone()))
             .collect();
-        let preset_names: HashMap<String, String> = HashMap::new();
-        let health = HashMap::new();
         self.search_index = self.rows.iter().map(RowSearchIndex::of).collect();
         for (index, row) in self.rows.iter().enumerate() {
             self.search_index[index].enrich(
                 row,
                 &sub_labels,
-                &preset_names,
+                &self.preset_names,
                 &self.running,
-                &health,
+                &self.health,
             );
         }
     }
@@ -1026,11 +1249,21 @@ fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('i') && !ev.mods.shift {
-        app.inspector.toggle();
+        if app.inspector.is_open() {
+            app.inspector.toggle();
+            tx.focus("table", false);
+        } else {
+            app.inspector.toggle();
+        }
         return true;
     }
     if ev.is_command('`') && !ev.mods.shift {
-        app.toggle_console(tx);
+        if app.console_open {
+            app.console_open = false;
+            tx.focus("table", false);
+        } else {
+            app.toggle_console(tx);
+        }
         return true;
     }
     false
@@ -1128,24 +1361,37 @@ fn selection_text(app: &App) -> String {
 /// The one place a worker reply changes `App`; the window and the tests share it.
 fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
     match msg {
-        Msg::Rows {
-            rows,
-            running,
-            layout,
-            panes,
-            groups,
-            subscriptions,
-            traffic,
-            error,
-        } => {
+        Msg::Rows(reply) => {
+            let RowsReply {
+                rows,
+                running,
+                layout,
+                panes,
+                groups,
+                subscriptions,
+                traffic,
+                health,
+                history,
+                logs,
+                test_url,
+                preset_names,
+                error,
+            } = *reply;
             app.rows = rows;
             app.running = running;
             app.layout = layout;
             app.groups = groups;
             app.subscriptions = subscriptions;
             app.traffic = traffic;
+            app.health = health;
+            app.history = history;
+            app.logs = logs;
+            app.test_url = test_url;
+            app.preset_names = preset_names;
             app.restore_panes(panes);
             app.sync();
+            // A reply lands whole: the sparkline draws, it never animates.
+            _tx.instant();
             if let Some(error) = error {
                 app.notice = Some(Notice::Error(format!(
                     "Could not read the library: {error}"
@@ -1178,13 +1424,16 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             failed,
             generations,
             running,
+            health,
+            history,
         } => {
             let Some(mut batch) = app.batch.take().filter(|batch| batch.verb == verb) else {
                 return false;
             };
             // A row a later single Start or Stop outran reports for an older
             // request: its verdict is not this batch's to count.
-            let fresh = |id: &String| generations.get(id) == app.fence.get(id);
+            let fence = app.fence.clone();
+            let fresh = |id: &String| generations.get(id) == fence.get(id);
             let applied: Vec<String> = applied.into_iter().filter(fresh).collect();
             let failed: Vec<String> = failed
                 .into_iter()
@@ -1199,6 +1448,16 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             for id in batch.ids.iter().filter(|id| !running.contains(*id)) {
                 set_running(app, id, false);
+            }
+            for (id, verdict) in health {
+                if fresh(&id) {
+                    app.health.insert(id, verdict);
+                }
+            }
+            for (id, entries) in history {
+                if fresh(&id) {
+                    app.history.insert(id, entries);
+                }
             }
             app.batch = Some(batch);
             app.sync();
@@ -1295,14 +1554,36 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             });
             true
         }
+        Msg::HealthCleared { error } => {
+            match error {
+                Some(error) => {
+                    app.notice = Some(Notice::Error(format!(
+                        "Could not clear test results: {error}"
+                    )));
+                }
+                None => {
+                    app.health.clear();
+                    app.history.clear();
+                    app.notice = Some(Notice::Info("Cleared test results".to_owned()));
+                }
+            }
+            _tx.instant();
+            app.sync();
+            true
+        }
     }
 }
 
 fn set_running(app: &mut App, id: &str, running: bool) {
     if running {
-        app.running.insert(id.to_owned());
+        if app.running.insert(id.to_owned()) {
+            app.started_at
+                .entry(id.to_owned())
+                .or_insert_with(manyproxy_core::now_unix);
+        }
     } else {
         app.running.remove(id);
+        app.started_at.remove(id);
     }
 }
 
@@ -1419,6 +1700,8 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                     kit,
                     &columns::Fold::of(&app.layout, app.density),
                     app.via(&row.id),
+                    app.health.get(&row.id),
+                    app.history.get(&row.id).map(Vec::as_slice),
                 ),
                 None => Cell::text(""),
             }

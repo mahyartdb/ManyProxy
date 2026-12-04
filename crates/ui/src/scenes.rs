@@ -2,7 +2,10 @@
 //! a setup applied, so a scene can be rendered and read back. `SCENES` is
 //! what `--list-scenes` prints and `--scene` selects.
 
-use manyproxy_core::{ColumnId, ColumnLayout, ProxyConfig, Secret, Subscription};
+use manyproxy_core::{
+    now_unix, ColumnId, ColumnLayout, HealthHistoryEntry, ProxyConfig, RowHealth, RowState, Secret,
+    Subscription,
+};
 use rune_kit::TableState;
 
 use crate::{App, Confirm};
@@ -31,6 +34,10 @@ pub const SCENES: &[Scene] = &[
     ("table", scene_table),
     ("table-compact", scene_table_compact),
     ("table-context-menu", scene_table_context_menu),
+    ("inspector", scene_inspector),
+    ("inspector-stopped", scene_inspector_stopped),
+    ("inspector-aggregate", scene_inspector_aggregate),
+    ("inspector-resting", scene_inspector_resting),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -52,6 +59,11 @@ fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
 /// Replaces the library and re-derives what the table reads from it.
 pub(crate) fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
     app.rows = rows;
+    app.health.clear();
+    app.history.clear();
+    app.logs.clear();
+    app.started_at.clear();
+    app.traffic.clear();
     let mut counts = std::collections::BTreeMap::new();
     for row in &app.rows {
         *counts.entry(row.group.clone()).or_insert(0usize) += 1;
@@ -404,4 +416,87 @@ fn scene_table_compact(app: &mut App) {
 fn scene_table_context_menu(app: &mut App) {
     scene_table(app);
     app.open_row_menu("4", rune::PointerPress { x: 620.0, y: 260.0 });
+}
+
+/// Probe history for a scene, one a minute, oldest first.
+fn probes(id: &str, latencies: &[u64]) -> Vec<HealthHistoryEntry> {
+    let now = now_unix();
+    let count = latencies.len() as i64;
+    latencies
+        .iter()
+        .enumerate()
+        .map(|(index, ms)| HealthHistoryEntry {
+            config_id: id.to_owned(),
+            at: now - (count - index as i64) * 60,
+            kind: "url-test".to_owned(),
+            latency_ms: Some(*ms),
+            error: None,
+        })
+        .collect()
+}
+
+fn select_one(app: &mut App, id: &str) {
+    app.table.select(crate::row_key(id));
+    app.cursor_moved();
+}
+
+/// One row serving with a live probe, its history, traffic and five log
+/// lines: the inspector's full stack.
+pub(crate) fn scene_inspector(app: &mut App) {
+    scene_running(app);
+    let id = app.rows[0].id.clone();
+    app.running.clear();
+    app.running.insert(id.clone());
+    app.started_at.insert(id.clone(), now_unix() - 4_320);
+    app.health.insert(
+        id.clone(),
+        RowHealth {
+            state: RowState::Live,
+            latency_ms: Some(84),
+            cause: None,
+            cause_kind: None,
+        },
+    );
+    app.history.insert(
+        id.clone(),
+        probes(&id, &[96, 91, 104, 88, 79, 86, 92, 84, 81, 84]),
+    );
+    app.traffic
+        .insert(id.clone(), (340 * 1024 * 1024, 12 * 1024 * 1024));
+    app.logs.insert(
+        id.clone(),
+        vec![
+            "time=\"12:00:01\" level=info msg=\"inbound listening\"".to_owned(),
+            "time=\"12:00:02\" level=info msg=\"start initial provider\"".to_owned(),
+            "time=\"12:00:03\" level=info msg=\"tunnel connected\"".to_owned(),
+            "time=\"12:00:04\" level=info msg=\"probe ok\"".to_owned(),
+            "time=\"12:00:05\" level=info msg=\"dns cache warm\"".to_owned(),
+        ],
+    );
+    select_one(app, &id);
+    app.inspector.set_open(true);
+}
+
+/// The same row stopped: Endpoint, Operate, Route and Source, nothing else.
+pub(crate) fn scene_inspector_stopped(app: &mut App) {
+    scene_running(app);
+    app.running.clear();
+    let id = app.rows[0].id.clone();
+    select_one(app, &id);
+    app.inspector.set_open(true);
+}
+
+/// Three rows with distinct protocols and groups, for the aggregate. The
+/// selection itself comes from the script that drives the scene.
+pub(crate) fn scene_inspector_aggregate(app: &mut App) {
+    scene_columns(app);
+    app.table.clear_selection();
+    app.inspector.set_open(true);
+}
+
+/// No selection: the resting card.
+pub(crate) fn scene_inspector_resting(app: &mut App) {
+    scene_running(app);
+    app.table.clear_selection();
+    app.inspector.set_open(true);
 }

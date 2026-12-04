@@ -25,7 +25,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
     let description = match confirm {
         Confirm::One { config } => lan_confirm_text(&config.name, &config.bind_ip),
         Confirm::Batch { lan, .. } => lan_confirm_description(lan),
-        Confirm::Delete { .. } => return,
+        Confirm::Delete { .. } | Confirm::ClearHealth => return,
     };
     dialog(
         Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
@@ -52,7 +52,9 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                                 Some(Confirm::Batch { ids, .. }) => {
                                     app.send_batch(BatchVerb::Start, ids)
                                 }
-                                Some(Confirm::Delete { .. }) | None => {}
+                                Some(Confirm::Delete { .. })
+                                | Some(Confirm::ClearHealth)
+                                | None => {}
                             })
                             .build(kit)
                             .key("lan-confirm-start"),
@@ -103,6 +105,44 @@ fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<E
                             })
                             .build(kit)
                             .key("delete-confirm-delete"),
+                    ),
+            ),
+        kit,
+        layer,
+    );
+}
+
+/// The Clear test results confirm: every stored probe goes, the inspector's
+/// sparkline and history with it. Cancel is the safe answer.
+fn clear_health_confirm(kit: &Kit, layer: &mut Vec<El>) {
+    dialog(
+        Dialog::new("clear-health-confirm", "Clear test results")
+            .open(true)
+            .description(
+                "Delete every stored probe result? The inspector's sparkline and history clear with it. This cannot be undone.",
+            )
+            .fit()
+            .on_close(|app: &mut App| app.confirm = None)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .on_press(|app: &mut App| app.confirm = None)
+                            .build(kit)
+                            .key("clear-health-cancel"),
+                    )
+                    .child(
+                        Button::new("Clear")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(|app: &mut App| {
+                                app.confirm = None;
+                                app.clear_health();
+                            })
+                            .build(kit)
+                            .key("clear-health-clear"),
                     ),
             ),
         kit,
@@ -220,6 +260,7 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
 pub fn overlays(app: &App, kit: &Kit, layer: &mut Vec<El>) {
     match &app.confirm {
         Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),
+        Some(Confirm::ClearHealth) => clear_health_confirm(kit, layer),
         Some(confirm) => lan_confirm(confirm, kit, layer),
         None => {}
     }
