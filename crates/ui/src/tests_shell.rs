@@ -20,7 +20,7 @@ fn ctrl_i() -> KeyEvent {
 }
 
 /// `` Ctrl+` ``: the console's chord.
-fn ctrl_backtick() -> KeyEvent {
+pub(super) fn ctrl_backtick() -> KeyEvent {
     KeyEvent {
         key: Key::Command('`'),
         mods: Mods {
@@ -33,7 +33,7 @@ fn ctrl_backtick() -> KeyEvent {
 
 /// A runtime over `size`, on the dark appearance, with the window's own
 /// `poll` and `on_key` hooks, after its first frame.
-fn runtime_at(size: (f32, f32)) -> Runtime<App> {
+pub(super) fn runtime_at(size: (f32, f32)) -> Runtime<App> {
     let (job_tx, _jobs) = mpsc::channel();
     let mut rt = Runtime::new(
         App::new(job_tx),
@@ -51,14 +51,14 @@ fn runtime_at(size: (f32, f32)) -> Runtime<App> {
 }
 
 /// The element keyed `key`, as the tree reports it this frame.
-fn element(rt: &Runtime<App>, key: &str) -> rune::runtime::ElementInfo {
+pub(super) fn element(rt: &Runtime<App>, key: &str) -> rune::runtime::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
         .unwrap_or_else(|| panic!("{key} is built"))
 }
 
-fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
+pub(super) fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
     element(rt, key).rect
 }
 

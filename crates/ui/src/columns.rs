@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use manyproxy_core::{
-    compare_library_rows, endpoint_display, endpoint_full, failure_label, proxy_urls,
-    requires_lan_confirm, url_test_sparkline, ColumnId, ColumnLayout, HealthHistoryEntry,
-    ProxyConfig, RowHealth, RowState, SortContext,
+    compare_library_rows, endpoint_display, endpoint_full, failure_label, format_bytes, proxy_urls,
+    requires_lan_confirm, upstream_host_port, url_test_sparkline, ColumnId, ColumnLayout,
+    HealthHistoryEntry, ProxyConfig, RowHealth, RowState, SortContext,
 };
 use rune::{col, el, row, text, El};
 use rune_kit::{
@@ -46,26 +46,72 @@ const STOP: rune::Icon = rune::Icon {
     body: r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1" fill="currentColor"/>"#,
 };
 
-/// What a row's cell shows in `column`. Health, Upstream and Traffic show a
-/// dash until the task that puts the health map, chain hops and traffic totals
-/// on the worker's row reply lands. `via` names a chain's first hop.
-pub fn cell(
-    row: &ProxyConfig,
-    column: ColumnId,
-    kit: &'static Kit,
-    fold: &Fold,
-    via: Option<&str>,
-    health: Option<&RowHealth>,
-    history: Option<&[HealthHistoryEntry]>,
-) -> Cell {
+/// What a row's cells read from state, gathered once per row by the table's
+/// cell hook: the worker's verdict and history for Health, the row's upstream
+/// and its stored traffic, and whether it serves.
+#[derive(Clone, Copy)]
+pub struct RowFacts<'a> {
+    pub fold: &'a Fold,
+    pub via: Option<&'a str>,
+    pub health: Option<&'a RowHealth>,
+    pub history: Option<&'a [HealthHistoryEntry]>,
+    pub upstream: Option<&'a str>,
+    pub traffic: Option<(u64, u64)>,
+    pub serving: bool,
+}
+
+/// What a row's cell shows in `column`. Health takes the worker's verdict
+/// and history; Upstream is `RowPhase::upstream_host_port`, or a chain's
+/// exit hop; Traffic is the row's stored totals, empty on a stopped row.
+pub fn cell(row: &ProxyConfig, column: ColumnId, kit: &'static Kit, facts: RowFacts<'_>) -> Cell {
     match column {
-        ColumnId::Name => Cell::el(nameplate(row, kit, fold, via)),
+        ColumnId::Name => Cell::el(nameplate(row, kit, facts.fold, facts.via)),
         ColumnId::Endpoint => Cell::el(chip(row, kit)),
-        ColumnId::Health => Cell::el(health_cell(health, history, kit)),
-        ColumnId::Upstream | ColumnId::Traffic => Cell::text("\u{2014}").muted(),
+        ColumnId::Health => Cell::el(health_cell(facts.health, facts.history, kit)),
+        ColumnId::Upstream => Cell::el(upstream_cell(facts.upstream, kit)),
+        ColumnId::Traffic => Cell::el(traffic_cell(facts.traffic, facts.serving, kit)),
         ColumnId::Group => Cell::text(row.group.as_str()),
         ColumnId::Protocol => Cell::text(row.protocol.as_str()),
     }
+}
+
+/// The upstream cell: `server:port` in the mono face. A chain has no single
+/// upstream, so it shows its exit hop's: the last node's own `server:port`,
+/// read from the row it references or from the inline node. Empty, never a
+/// dash, when there is none to show.
+fn upstream_cell(upstream: Option<&str>, kit: &'static Kit) -> El {
+    el().key("upstream-cell")
+        .w_full()
+        .h_full()
+        .center_y()
+        .child(
+            text(upstream.unwrap_or_default().to_owned())
+                .key("upstream-text")
+                .font(kit.ty.mono.features("'tnum' 1"))
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+/// The traffic cell: `↑ tx · ↓ rx`, muted and right-aligned. Empty on a
+/// stopped row; never a dash.
+fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -> El {
+    let cell = el().key("traffic-cell").w_full().h_full().center_y();
+    if !serving {
+        return cell.child(text("").key("traffic-text").a11y_hidden());
+    }
+    let (rx, tx) = traffic.unwrap_or((0, 0));
+    cell.justify_end().child(
+        text(format!(
+            "\u{2191} {} \u{b7} \u{2193} {}",
+            format_bytes(tx),
+            format_bytes(rx)
+        ))
+        .key("traffic-text")
+        .font(kit.ty.mono.features("'tnum' 1"))
+        .color(kit.c.text_muted)
+        .truncate(),
+    )
 }
 
 /// The health cell: the verdict as tone text, the sparkline behind it. The
@@ -344,6 +390,53 @@ pub fn first_hops(rows: &[ProxyConfig]) -> HashMap<String, String> {
         .collect()
 }
 
+/// Each row's upstream as the Upstream column shows it, keyed by row id: a
+/// plain row's own `server:port`, and a chain's the exit hop's, since a chain
+/// is as live as its exit. An exit hop that references another row shows that
+/// row's upstream; an inline one shows the host and port its node names, the
+/// two keys core reads and never a credential. A row with no upstream to show
+/// is absent, and its cell is empty.
+pub fn upstreams(rows: &[ProxyConfig]) -> HashMap<String, String> {
+    rows.iter()
+        .filter_map(|row| {
+            let upstream = if manyproxy_core::is_chain_protocol(&row.protocol) {
+                let exit = manyproxy_core::chain_nodes_of(&row.params).pop()?;
+                exit.as_str()
+                    .and_then(|id| {
+                        rows.iter()
+                            .find(|other| other.id == id.trim())
+                            .and_then(upstream_host_port)
+                    })
+                    .or_else(|| {
+                        // An inline exit node's own `server:port`: the two
+                        // keys core reads, and never a credential.
+                        let host = ["server", "address"]
+                            .iter()
+                            .filter_map(|key| exit.get(*key))
+                            .find_map(|value| value.as_str().map(str::trim).map(str::to_owned))
+                            .filter(|host| !host.is_empty())?;
+                        let port = ["server_port", "port"]
+                            .iter()
+                            .filter_map(|key| exit.get(*key))
+                            .find_map(|value| {
+                                value
+                                    .as_u64()
+                                    .map(|port| port.to_string())
+                                    .or_else(|| value.as_str().map(str::to_owned))
+                            });
+                        Some(match port {
+                            Some(port) => format!("{host}:{port}"),
+                            None => host,
+                        })
+                    })
+            } else {
+                upstream_host_port(row)
+            };
+            Some((row.id.clone(), upstream?))
+        })
+        .collect()
+}
+
 /// How wide `row`'s cell in `column` lays out, in points, in the face and
 /// features the kit's table paints cells with. Fit reads this; the frame loop
 /// never does.
@@ -364,9 +457,16 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
                 Cow::Borrowed("SOCKS5 \u{b7} HTTP"),
             ],
         ),
-        ColumnId::Health | ColumnId::Upstream | ColumnId::Traffic => {
-            (kit.ty.text_small, vec![Cow::Borrowed("\u{2014}")])
-        }
+        ColumnId::Health => (kit.ty.text_small, vec![Cow::Borrowed("Not tested")]),
+        // The widest address a cell can show: `203.0.113.7:65535`.
+        ColumnId::Upstream => (
+            kit.ty.mono.features("'tnum' 1"),
+            vec![Cow::Borrowed("255.255.255.255:65535")],
+        ),
+        ColumnId::Traffic => (
+            kit.ty.mono.features("'tnum' 1"),
+            vec![Cow::Borrowed("\u{2191} 999.9 MB \u{b7} \u{2193} 999.9 MB")],
+        ),
         ColumnId::Group => (kit.ty.text_small, vec![Cow::Borrowed(row.group.as_str())]),
         ColumnId::Protocol => (
             kit.ty.text_small,

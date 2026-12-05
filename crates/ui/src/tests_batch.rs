@@ -435,7 +435,7 @@ fn batch_actions_snapshot_selection() {
 
 /// Four loopback rows the engine starts without complaint, for the batches
 /// that must count every row: Gamma, Alpha, Delta, Beta in that stored order.
-fn startable_library_at(base: u16) -> Store {
+pub(super) fn startable_library_at(base: u16) -> Store {
     let mut store = Store::open_in_memory().expect("in-memory store opens");
     for (name, offset) in [("Gamma", 2), ("Alpha", 0), ("Delta", 3), ("Beta", 1)] {
         store

@@ -3,8 +3,8 @@
 //! what `--list-scenes` prints and `--scene` selects.
 
 use manyproxy_core::{
-    now_unix, ColumnId, ColumnLayout, HealthHistoryEntry, ProxyConfig, RowHealth, RowState, Secret,
-    Subscription,
+    now_unix, ColumnId, ColumnLayout, HealthHistoryEntry, LogLevel, ProxyConfig, RowHealth,
+    RowState, Secret, Subscription,
 };
 use rune_kit::TableState;
 
@@ -38,6 +38,11 @@ pub const SCENES: &[Scene] = &[
     ("inspector-stopped", scene_inspector_stopped),
     ("inspector-aggregate", scene_inspector_aggregate),
     ("inspector-resting", scene_inspector_resting),
+    ("engine-bar", scene_engine_bar),
+    ("console-logs", scene_console_logs),
+    ("console-connections", scene_console_connections),
+    ("console-traffic", scene_console_traffic),
+    ("engine-missing", scene_engine_missing),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -447,6 +452,10 @@ pub(crate) fn scene_inspector(app: &mut App) {
     let id = app.rows[0].id.clone();
     app.running.clear();
     app.running.insert(id.clone());
+    // A scene is seeded state and may read a clock: the relative figures a
+    // view paints are measured from the reply's `now`, so a scene that shows
+    // them seeds one.
+    app.now = Some(now_unix());
     app.started_at.insert(id.clone(), now_unix() - 4_320);
     app.health.insert(
         id.clone(),
@@ -499,4 +508,109 @@ pub(crate) fn scene_inspector_resting(app: &mut App) {
     scene_running(app);
     app.table.clear_selection();
     app.inspector.set_open(true);
+}
+
+/// The engine bar with something to say: three serving, one failing, a
+/// throughput figure and both all-verbs.
+fn scene_engine_bar(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    app.crashed = ["4"].iter().map(|id| (*id).to_owned()).collect();
+    app.traffic
+        .insert("1".to_owned(), (340 * 1024 * 1024, 12 * 1024 * 1024));
+    app.traffic
+        .insert("3".to_owned(), (90 * 1024 * 1024, 4 * 1024 * 1024));
+    app.sync();
+}
+
+/// The console on Logs: a ring of engine lines across three levels, the dock
+/// open at its default height.
+fn scene_console_logs(app: &mut App) {
+    scene_engine_bar(app);
+    app.console_open = true;
+    app.console_height = 240.0;
+    app.console_tab = crate::ConsoleTab::Logs;
+    app.console_scope = crate::ConsoleScope::All;
+    let now = now_unix();
+    app.console_ring = [
+        (Some("1"), LogLevel::Info, "inbound listening on :10801"),
+        (Some("2"), LogLevel::Warn, "handshake timed out, retrying"),
+        (Some("3"), LogLevel::Info, "tunnel connected"),
+        (Some("4"), LogLevel::Error, "shard exited: port 10804 taken"),
+        (None, LogLevel::Info, "engine started"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, (config, level, message))| crate::console::Line {
+        at: now - (5 - index as i64) * 2,
+        config_id: config.map(str::to_owned),
+        level: *level,
+        message: (*message).to_owned(),
+    })
+    .collect();
+}
+
+/// The console on Connections: three flows, two claimed by rows.
+fn scene_console_connections(app: &mut App) {
+    scene_engine_bar(app);
+    app.console_open = true;
+    app.console_height = 240.0;
+    app.console_tab = crate::ConsoleTab::Connections;
+    app.console_conns = [
+        (
+            "mihomo",
+            "flow-0",
+            "203.0.113.7:443",
+            Some("1"),
+            340 * 1024,
+            12 * 1024,
+        ),
+        (
+            "mihomo",
+            "flow-1",
+            "198.51.100.2:443",
+            Some("3"),
+            90 * 1024,
+            4 * 1024,
+        ),
+        (
+            "mihomo",
+            "flow-2",
+            "example.net:80",
+            None,
+            8 * 1024,
+            2 * 1024,
+        ),
+    ]
+    .iter()
+    .map(|(core, id, dest, row_id, rx, tx)| crate::console::Conn {
+        core: (*core).to_owned(),
+        id: (*id).to_owned(),
+        dest: (*dest).to_owned(),
+        row_id: row_id.map(str::to_owned),
+        rx_bytes: *rx,
+        tx_bytes: *tx,
+    })
+    .collect();
+}
+
+/// The console on Traffic: the per-row totals and the runtime lines.
+fn scene_console_traffic(app: &mut App) {
+    scene_console_connections(app);
+    app.console_tab = crate::ConsoleTab::Traffic;
+    app.database_bytes = Some(2 * 1024 * 1024);
+    app.engine_processes = vec![
+        ("mihomo".to_owned(), Some((4.0, 48.0))),
+        ("xray-1".to_owned(), None),
+    ];
+}
+
+/// The engine bar as the standing banner, while `mihomo.exe` is not beside
+/// the app.
+fn scene_engine_missing(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Missing {
+        binary: "mihomo.exe".to_owned(),
+        searched: "C:\\Tools\\ManyProxy\\".to_owned(),
+    };
 }

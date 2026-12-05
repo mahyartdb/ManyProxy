@@ -5,10 +5,8 @@
 use manyproxy_core::Density;
 
 use rune::{col, el, row, text, Cx, El};
-use rune_kit::shell::{
-    PaneMotion, SidebarPeek, SidebarToggle, SplitView, TabItem, TabOrientation, Toolbar,
-};
-use rune_kit::{Button, ButtonVariant, Kit, SplitPane, TabStrip};
+use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView, Toolbar};
+use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
 use crate::batch;
 use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
@@ -54,7 +52,7 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
         .w_full()
         .h_full()
         .child(shell.grow(1.0).min_h(0.0))
-        .child(engine_bar::bar(app, kit).h(engine_bar::HEIGHT))
+        .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
 /// The band: the title, the library total, and the Columns sheet's entry
@@ -144,12 +142,15 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let (ratio, console_min, console_el) = if app.console_open {
         // The split's own last report of its height: known from the frame
         // it is laid out, which is every frame after the first, and so the
-        // saved height is honoured from the moment the console opens.
+        // saved height is honoured from the moment the console opens. Before
+        // the first report there is nothing to divide against, and the kit
+        // clamps nothing on that frame either, so the split starts even
+        // rather than handing the console the table's whole height.
         let ratio = app
             .console_span
             .filter(|span| *span > CONSOLE_MIN)
-            .map_or(0.0, |span| console_ratio(span, app.console_height));
-        (ratio, CONSOLE_MIN, console(kit))
+            .map_or(0.5, |span| console_ratio(span, app.console_height));
+        (ratio, CONSOLE_MIN, app.console(kit, overlays))
     } else {
         (1.0, 0.0, el().key("console").a11y_hidden())
     };
@@ -214,39 +215,4 @@ pub fn banner(app: &App, kit: &'static Kit) -> El {
                 .truncate()
                 .shrink(),
         )
-}
-
-/// The console's content in this task: an empty column with a tab strip.
-/// The console task fills it.
-fn console(kit: &'static Kit) -> El {
-    col()
-        .key("console")
-        .w_full()
-        .h_full()
-        // The strip sits at the top of the dock, at its own 28pt: given the
-        // dock's whole height it centres its row in it. A console dock has
-        // no tab to close, so its tabs carry no close button. Missing kit
-        // feature: a tab with no leading slot. With neither avatar nor icon
-        // the kit draws a bordered 16pt box, so each tab takes an empty
-        // avatar in its place.
-        .child(
-            TabStrip::new("console-tabs", TabOrientation::Horizontal)
-                .tabs([
-                    TabItem::<App>::new("logs", "Logs")
-                        .avatar(el())
-                        .closable(false),
-                    TabItem::<App>::new("connections", "Connections")
-                        .avatar(el())
-                        .closable(false),
-                    TabItem::<App>::new("traffic", "Traffic")
-                        .avatar(el())
-                        .closable(false),
-                ])
-                .active(Some("logs"))
-                .build(kit)
-                .grow(0.0)
-                .h(28.0),
-        )
-        // The body the console task fills; it takes the rest of the dock.
-        .child(col().key("console-body").w_full().grow(1.0).min_h(0.0))
 }

@@ -8,8 +8,7 @@
 //! for the subscription manager in the import task).
 
 use manyproxy_core::{
-    format_bytes, format_expire, format_last_refresh, now_unix, LibraryScope, Subscription,
-    DEFAULT_GROUP,
+    format_bytes, format_expire, format_last_refresh, LibraryScope, Subscription, DEFAULT_GROUP,
 };
 use rune::{col, el, row, text, El};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
@@ -168,8 +167,17 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
             tx = tx.saturating_add(*row_tx);
         }
     }
-    let now = now_unix();
-    let freshness = format_last_refresh(sub.last_refresh_at, now);
+    // Freshness and expiry are relative to the worker's clock as the last
+    // reply carried it: a view reads no clock of its own.
+    let (freshness, expire) = match app.now {
+        Some(now) => (
+            format_last_refresh(sub.last_refresh_at, now),
+            sub.quota_expire
+                .map(|expire| format!(" · {}", format_expire(expire, now)))
+                .unwrap_or_default(),
+        ),
+        None => ("not known yet".to_owned(), String::new()),
+    };
     let quota = match (sub.quota_used, sub.quota_total) {
         (Some(used), Some(total)) => format!(
             "{} / {}",
@@ -179,10 +187,6 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
         (Some(used), None) => format_bytes(used.max(0) as u64),
         _ => "No quota".to_owned(),
     };
-    let expire = sub
-        .quota_expire
-        .map(|expire| format!(" · {}", format_expire(expire, now)))
-        .unwrap_or_default();
     let traffic = if rx == 0 && tx == 0 {
         "No traffic".to_owned()
     } else {

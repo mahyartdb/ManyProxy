@@ -167,6 +167,9 @@ impl App {
             failed: Vec::new(),
             finished: false,
         });
+        if verb == BatchVerb::Test {
+            self.testing = true;
+        }
         self.send(job);
     }
 

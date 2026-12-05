@@ -6,7 +6,7 @@
 //! are on screen on the first frame whatever the sections below do.
 
 use manyproxy_core::{
-    chain_nodes_of, failure_label, format_bytes, format_last_refresh, is_chain_protocol, now_unix,
+    chain_nodes_of, failure_label, format_bytes, format_last_refresh, is_chain_protocol,
     proxy_urls, requires_lan_confirm, row_source, upstream_host_port, url_test_sparkline,
     HealthCause, HealthHistoryEntry, ProxyConfig, RowHealth, RowState, Subscription,
 };
@@ -696,17 +696,18 @@ fn hop_row(app: &App, node: Option<&str>, index: usize, kit: &Kit) -> El {
 fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     let mut body = col().key("session-body").w_full().gap(4.0);
     if app.running.contains(&config.id) {
-        let since = app
-            .started_at
-            .get(&config.id)
-            .copied()
-            .unwrap_or_else(now_unix);
-        body = body.child(field(
-            "Serving since",
-            format!("{} \u{b7} {}", clock(since), elapsed(since)),
-            "session-since",
-            kit,
-        ));
+        // Both figures are relative to the worker's clock as the last reply
+        // carried it: a view reads no clock of its own.
+        if let Some(now) = app.now {
+            if let Some(since) = app.started_at.get(&config.id).copied() {
+                body = body.child(field(
+                    "Serving since",
+                    format!("{} \u{b7} {}", clock(since), elapsed(since, now)),
+                    "session-since",
+                    kit,
+                ));
+            }
+        }
         let (rx, tx) = app.traffic.get(&config.id).copied().unwrap_or_default();
         body = body.child(field(
             "Traffic",
@@ -725,7 +726,10 @@ fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
             .map(|entry| entry.at);
         body = body.child(field(
             "Last probe",
-            last.map_or_else(|| "No probe yet".to_owned(), ago),
+            match (last, app.now) {
+                (Some(at), Some(now)) => ago(at, now),
+                _ => "No probe yet".to_owned(),
+            },
             "session-last-probe",
             kit,
         ));
@@ -793,10 +797,15 @@ fn source_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     if let Some(sub) = sub {
         body = body
             .child(
-                text(format!(
-                    "Last refresh {}",
-                    format_last_refresh(sub.last_refresh_at, now_unix())
-                ))
+                text(match app.now {
+                    Some(now) => format!(
+                        "Last refresh {}",
+                        format_last_refresh(sub.last_refresh_at, now)
+                    ),
+                    // No reply has carried the worker's clock yet, so there
+                    // is no relative figure to state.
+                    None => "Last refresh not known yet".to_owned(),
+                })
                 .key("source-refresh-at")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
@@ -876,9 +885,9 @@ fn clock(secs: i64) -> String {
     format!("{:02}:{:02}", at.hour, at.minute)
 }
 
-/// How long a serving row has been up.
-fn elapsed(since: i64) -> String {
-    let secs = now_unix().saturating_sub(since).max(0) as u64;
+/// How long a serving row has been up, at the worker's `now`.
+fn elapsed(since: i64, now: i64) -> String {
+    let secs = now.saturating_sub(since).max(0) as u64;
     let hours = secs / 3_600;
     let minutes = (secs % 3_600) / 60;
     if hours > 0 {
@@ -888,9 +897,9 @@ fn elapsed(since: i64) -> String {
     }
 }
 
-/// How long ago a probe ran.
-fn ago(at: i64) -> String {
-    let secs = now_unix().saturating_sub(at).max(0);
+/// How long ago a probe ran, at the worker's `now`.
+fn ago(at: i64, now: i64) -> String {
+    let secs = now.saturating_sub(at).max(0);
     if secs < 60 {
         format!("{secs} s ago")
     } else if secs < 3_600 {

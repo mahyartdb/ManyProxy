@@ -1069,3 +1069,6 @@ mod filter_tests;
 
 #[path = "tests_inspector.rs"]
 mod inspector_tests;
+
+#[path = "tests_engine.rs"]
+mod engine_tests;

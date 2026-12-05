@@ -1,25 +1,48 @@
 //! The engine bar: the window's last 40pt, outside the shell. It carries the
 //! one number the whole app is about, how many are serving, and never
 //! moves: its rect is `[0, H-40, W, 40]` on every frame.
+//!
+//! Left to right: the engine's name while it is not ready, `● N serving`,
+//! `N failing`, throughput, a spacer, `Start all N`, `Stop all N`, `Console`,
+//! `Test ▾` and `?`. While the engine binary is missing the bar is the
+//! standing banner instead: what is wrong, the folder it looked in, and the
+//! two buttons.
 
-use manyproxy_core::RowPhase;
-use rune::{el, row, text, El};
-use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit, RollingText};
+use rune::{el, row, text, El, Tx};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, RollingText, Spinner,
+};
 
 use crate::batch::BatchVerb;
-use crate::{palette, App};
+use crate::{console, palette, App, Confirm};
 
 /// The bar's height. The shell's is the viewport minus this.
 pub const HEIGHT: f32 = 40.0;
 
-/// The failing rows the bar names. A row's phase is `RowPhase::of(running,
-/// false, false)` until the engine-status task arrives, so no row is Failed
-/// yet and the count reads zero.
-fn failing(app: &App) -> usize {
-    app.rows
-        .iter()
-        .filter(|row| RowPhase::of(app.running.contains(&row.id), false, false) == RowPhase::Failed)
-        .count()
+/// Where a user gets `mihomo.exe`: the project's own user guide names this
+/// page. ManyProxy opens it in the browser and never downloads anything.
+const MIHOMO_URL: &str = "https://github.com/MetaCubeX/mihomo/releases";
+
+/// The engine's state as the bar reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The worker has not answered yet.
+    Loading,
+    /// The binary resolved; the count speaks and the name is gone.
+    Ready,
+    /// `mihomo.exe` is not beside the app: `searched` is the folder it looked in.
+    Missing { binary: String, searched: String },
+}
+
+/// The one number: how many rows in the current scope the engine serves.
+/// The tray tooltip carries the same string.
+pub fn serving_string(app: &App) -> String {
+    let serving = app.rows.iter().filter(|row| app.serving(row)).count();
+    if serving == 1 {
+        "1 serving".to_owned()
+    } else {
+        format!("{serving} serving")
+    }
 }
 
 /// `Start all N` / `Stop all N`: a verb with rows to act on, or nothing. A
@@ -41,11 +64,101 @@ fn verb(
     })
 }
 
-/// The bar, ready state: the serving count, the failing count when there is
-/// one, throughput, a spacer, the two all-verbs, the console toggle and
-/// help. Detecting a missing engine is the console task's; this is the bar
-/// with the engine present.
-pub fn bar(app: &App, kit: &'static Kit) -> El {
+/// The missing-engine banner in the bar's rect: the first sentence is what
+/// did not happen, the second the cause, then the two buttons.
+fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
+    let words = format!(
+        "ManyProxy cannot start any config: {binary} is not beside the app. ManyProxy looked in {searched} and never downloads an engine on its own."
+    );
+    let open = searched.to_owned();
+    row()
+        .key("engine-bar")
+        .role("toolbar")
+        .label("Engine")
+        .w_full()
+        .h(HEIGHT)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(palette::tones(kit.dark).panel)
+        .child(
+            // The caption face, so both sentences stand whole on the bar's one
+            // line at the window's minimum width; a cut sentence does not say
+            // why. The whole text stays in the label and the tooltip.
+            text(words.clone())
+                .key("engine-missing")
+                .role("status")
+                .label(words.clone())
+                .font(kit.ty.small)
+                .color(palette::tones(kit.dark).failed_text[0])
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help(words),
+        )
+        .child(el().key("bar-spacer").grow(1.0).a11y_hidden())
+        .child(
+            Button::new("Open app folder")
+                .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .help("Open the folder ManyProxy looked in, to put the engine there")
+                .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
+                    let _ = tx.open_path(std::path::Path::new(&open));
+                })
+                .build(kit)
+                .key("engine-open-folder"),
+        )
+        .child(
+            Button::new("How to get mihomo")
+                .variant(ButtonVariant::Contrast)
+                .control_size(rune_kit::ControlSize::Small)
+                .help("Opens the download page in your browser; ManyProxy never downloads an engine itself")
+                .on_press_tx(|_app: &mut App, tx: &mut Tx| {
+                    let _ = tx.open_url(MIHOMO_URL);
+                })
+                .build(kit)
+                .key("engine-how-to"),
+        )
+}
+
+/// The bar. Loading shows the engine's name and a spinner; missing, the
+/// banner; ready, the count and the verbs.
+pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
+    match &app.engine {
+        Engine::Loading => {
+            let mut loading = row()
+                .key("engine-bar")
+                .role("toolbar")
+                .label("Engine")
+                .w_full()
+                .h(HEIGHT)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .fill(palette::tones(kit.dark).panel)
+                .child(
+                    text("mihomo")
+                        .key("engine-name")
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_muted),
+                )
+                .child(
+                    Spinner::new()
+                        .size(14.0)
+                        .color(kit.c.icon_muted)
+                        .build(kit)
+                        .key("engine-spinner"),
+                )
+                .child(el().key("bar-spacer").grow(1.0).a11y_hidden());
+            // The verbs stand from the first frame, so the bar's right edge
+            // does not jump when the engine answers.
+            loading = loading.child(console_toggle(app, kit)).child(help(kit));
+            return loading;
+        }
+        Engine::Missing { binary, searched } => return missing(binary, searched, kit),
+        Engine::Ready => {}
+    }
+
     // Counted over the rows in the current scope, never the filter: the nav
     // owns the scope, and the bar's all-verbs count what they will act on.
     let in_scope = |id: &String| app.row(id).is_some_and(|row| app.scope.contains(row));
@@ -55,18 +168,39 @@ pub fn bar(app: &App, kit: &'static Kit) -> El {
         .iter()
         .filter(|id| in_scope(id) && app.running.contains(*id))
         .count();
-    let failing = failing(app);
-    let stopped = total - serving;
-    let count = RollingText::new("serving-count", serving.to_string())
-        .font(kit.ty.ui)
-        .color(kit.c.text_base)
-        .build(kit);
-    let question = IconButton::new(kit.glyph.dash)
-        .variant(IconButtonVariant::GhostMuted)
-        .label("Keyboard shortcuts")
-        .build(kit)
-        .key("engine-help");
-    let mut bar = row()
+    let failing = app.failing_count();
+    let stopped = total - serving - failing;
+    // The count's box holds two digits whatever it shows, so the chip beside
+    // it does not move when the count grows from 9 to 10.
+    let two_digits = rune::text::advance("10", kit.ty.mono.features("'tnum' 1"));
+    let count = el()
+        .key("serving-count-box")
+        .w(two_digits)
+        .h_full()
+        .justify_end()
+        .child(
+            RollingText::new("serving-count", serving.to_string())
+                .value(serving as f64)
+                .font(kit.ty.mono.features("'tnum' 1"))
+                .color(kit.c.text_base)
+                .build(kit),
+        );
+    let question = help(kit);
+    // `N failing` sits in the count's own group, right of it, and is omitted
+    // at zero: a press filters to Status=Failed. The label is built by hand so
+    // it wears the signal-stop text tone, never the kit button's ink.
+    let failing_button = (failing > 0).then(|| {
+        let words = format!("{failing} failing");
+        let tone = palette::tones(kit.dark).failed_text[0];
+        Button::new(words.clone())
+            .variant(ButtonVariant::Ghost)
+            .label_with(move |font, _| text(words.clone()).font(font).color(tone))
+            .help("Show only the failed configs")
+            .on_press(|app: &mut App| app.filter_failed())
+            .build(kit)
+            .key("failing")
+    });
+    row()
         .key("engine-bar")
         .role("toolbar")
         .label("Engine")
@@ -80,13 +214,14 @@ pub fn bar(app: &App, kit: &'static Kit) -> El {
             row()
                 .key("serving")
                 .role("status")
-                .label(format!("{serving} serving"))
+                .label(serving_string(app))
                 .gap(4.0)
                 .center_y()
+                // The dot in the mark's serving shape: the square a row wears.
                 .child(
                     el().key("dot")
                         .size(6.0, 6.0)
-                        .radius(3.0)
+                        .radius(2.0)
                         .fill(palette::serving_fill(kit))
                         .a11y_hidden(),
                 )
@@ -98,45 +233,130 @@ pub fn bar(app: &App, kit: &'static Kit) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(throughput(kit))
+        .children(failing_button)
+        .child(
+            text(console::throughput_text(app))
+                .key("throughput")
+                .role("status")
+                .font(kit.ty.mono.features("'tnum' 1"))
+                .color(kit.c.text_muted)
+                .shrink(),
+        )
+        // A spacer follows the count, so nothing beside it moves when it grows.
         .child(el().key("bar-spacer").grow(1.0).a11y_hidden())
         .children(verb("Start", BatchVerb::Start, stopped, kit, "start-all"))
         .children(verb("Stop", BatchVerb::Stop, serving, kit, "stop-all"))
-        .child(
-            Button::new("Console")
-                .variant(ButtonVariant::Ghost)
-                .expanded(app.console_open)
-                .on_press_tx(|app: &mut App, tx| app.toggle_console(tx))
-                .build(kit)
-                .key("console-toggle"),
-        )
-        .child(question);
-    // Omitted at zero, and after the count so nothing beside it moves.
-    if failing > 0 {
-        bar = bar.child(
-            text(format!("{failing} failing"))
-                .key("failing")
-                .role("status")
-                .font(kit.ty.ui)
-                .color(palette::tones(kit.dark).failed_text[0]),
-        );
-    }
-    bar
+        .child(console_toggle(app, kit))
+        .child(test_menu(app, kit, layer))
+        .child(question)
 }
 
-/// Throughput in the kit's mono face: empty in this task, always mounted so
-/// nothing beside the count moves when it arrives.
-fn throughput(kit: &'static Kit) -> El {
-    text("")
-        .key("throughput")
-        .font(kit.ty.mono.features("'tnum' 1"))
-        .color(kit.c.text_muted)
+/// `Console` with `expanded(open)`.
+fn console_toggle(app: &App, kit: &'static Kit) -> El {
+    Button::new("Console")
+        .variant(ButtonVariant::Ghost)
+        .expanded(app.console_open)
+        .help("Show or hide the console (Ctrl+`)")
+        .on_press_tx(|app: &mut App, tx| app.toggle_console(tx))
+        .build(kit)
+        .key("console-toggle")
+}
+
+/// `?`: the shortcuts list. Missing kit feature: `Glyphs` has no question
+/// mark, so the icon is drawn here, as the mark's stop square is.
+const QUESTION: rune::Icon = rune::Icon {
+    name: "manyproxy-question",
+    view: 16.0,
+    body: r#"<path d="M6.2 6.1a1.9 1.9 0 1 1 2.6 1.8c-.6.3-.8.7-.8 1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.6" r="0.9" fill="currentColor"/>"#,
+};
+
+/// `?`: the shortcuts list. The palette's task builds the list itself; until
+/// then the key names the shortcut that opens it.
+fn help(kit: &'static Kit) -> El {
+    IconButton::new(&QUESTION)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Keyboard shortcuts")
+        .help("Keyboard shortcuts")
+        .on_press(|app: &mut App| {
+            app.notice = Some(crate::Notice::Info(
+                "The shortcuts list arrives with the Settings task.".to_owned(),
+            ));
+        })
+        .build(kit)
+        .key("engine-help")
+}
+
+/// `Test ▾`: Test all, Stop testing, Clear results. Each opens the existing
+/// confirmations where one stands.
+fn test_menu(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
+    Menu::new("engine-test")
+        .trigger(
+            Button::new("Test")
+                .variant(ButtonVariant::Ghost)
+                .expanded(app.test_menu)
+                .help("Test every running config, stop the test, or clear its results")
+                .on_press(|app: &mut App| app.test_menu = !app.test_menu)
+                .build(kit)
+                .key("test"),
+        )
+        .label("Test")
+        .open(app.test_menu)
+        .on_close(|app: &mut App| app.test_menu = false)
+        .item(
+            MenuItem::new("Test all")
+                .key("engine-test-all")
+                .on_select(|app: &mut App| {
+                    app.test_menu = false;
+                    app.test_all();
+                }),
+        )
+        .item(
+            MenuItem::new("Stop testing")
+                .key("engine-stop-testing")
+                .on_select(|app: &mut App| {
+                    app.test_menu = false;
+                    app.stop_testing();
+                }),
+        )
+        .item(
+            MenuItem::new("Clear results")
+                .key("engine-clear-results")
+                .on_select(|app: &mut App| {
+                    app.test_menu = false;
+                    app.confirm = Some(Confirm::ClearHealth);
+                }),
+        )
+        .build(kit, layer)
 }
 
 impl App {
-    /// `Start all N` / `Stop all N` over the rows in view, through the batch
-    /// path: a Start leaves serving rows out, a Stop stops the serving ones,
-    /// and a LAN bind among them asks first.
+    /// Whether `row` is serving as the bar counts it: in the scope, and
+    /// running per the engine.
+    pub fn serving(&self, row: &manyproxy_core::ProxyConfig) -> bool {
+        self.scope.contains(row) && self.running.contains(&row.id)
+    }
+
+    /// The rows the bar names as failing: the scope's rows whose phase is
+    /// Failed, from the facts the worker's replies carry.
+    pub fn failing_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| self.scope.contains(row))
+            .filter(|row| self.phase(&row.id) == manyproxy_core::RowPhase::Failed)
+            .count()
+    }
+
+    /// A press on `N failing`: the Status facet narrows to Failed alone, so
+    /// the table shows exactly the rows the number counted. The rest of the
+    /// query stays; a second press through the facet's own menu lifts it.
+    pub fn filter_failed(&mut self) {
+        self.query.statuses = [manyproxy_core::StatusFacet::Dead].into_iter().collect();
+        self.sync();
+    }
+
+    /// `Start all N` / `Stop all N` over the rows in the scope, through the
+    /// batch path: a Start leaves serving rows out, a Stop stops the serving
+    /// ones, and a LAN bind among them asks first.
     pub fn all(&mut self, verb: BatchVerb) {
         let serving = |id: &String| self.running.contains(id);
         let ids: Vec<String> = self
@@ -148,6 +368,17 @@ impl App {
                     && serving(id) == (verb == BatchVerb::Stop)
             })
             .collect();
+        // Stop all keeps the old confirmation, whatever the count: it names
+        // every row it stops, and Cancel stops none.
+        if verb == BatchVerb::Stop && !ids.is_empty() {
+            let names: Vec<String> = ids
+                .iter()
+                .filter_map(|id| self.row(id))
+                .map(|row| row.name.clone())
+                .collect();
+            self.confirm = Some(Confirm::StopAll { ids, names });
+            return;
+        }
         self.batch_over(verb, ids);
     }
 }

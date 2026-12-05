@@ -25,7 +25,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
     let description = match confirm {
         Confirm::One { config } => lan_confirm_text(&config.name, &config.bind_ip),
         Confirm::Batch { lan, .. } => lan_confirm_description(lan),
-        Confirm::Delete { .. } | Confirm::ClearHealth => return,
+        Confirm::Delete { .. } | Confirm::ClearHealth | Confirm::StopAll { .. } => return,
     };
     dialog(
         Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
@@ -54,6 +54,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                                 }
                                 Some(Confirm::Delete { .. })
                                 | Some(Confirm::ClearHealth)
+                                | Some(Confirm::StopAll { .. })
                                 | None => {}
                             })
                             .build(kit)
@@ -256,11 +257,50 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
     );
 }
 
+/// The Stop all confirm: the count and every serving row's name, with Cancel
+/// on the safe answer. Nothing stops until the answer.
+fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<El>) {
+    let description = manyproxy_core::stop_all_confirm_description(names);
+    let ids = ids.to_vec();
+    dialog(
+        Dialog::new("stop-all-confirm", "Stop all endpoints")
+            .open(true)
+            .description(description)
+            .fit()
+            .on_close(|app: &mut App| app.confirm = None)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .on_press(|app: &mut App| app.confirm = None)
+                            .build(kit)
+                            .key("stop-all-cancel"),
+                    )
+                    .child(
+                        Button::new("Stop all")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |app: &mut App| {
+                                app.confirm = None;
+                                app.send_batch(BatchVerb::Stop, ids.clone());
+                            })
+                            .build(kit)
+                            .key("stop-all-stop"),
+                    ),
+            ),
+        kit,
+        layer,
+    );
+}
+
 /// Builds whichever dialogs `app` has open into the kit's overlay `layer`.
 pub fn overlays(app: &App, kit: &Kit, layer: &mut Vec<El>) {
     match &app.confirm {
         Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),
         Some(Confirm::ClearHealth) => clear_health_confirm(kit, layer),
+        Some(Confirm::StopAll { ids, names }) => stop_all_confirm(ids, names, kit, layer),
         Some(confirm) => lan_confirm(confirm, kit, layer),
         None => {}
     }

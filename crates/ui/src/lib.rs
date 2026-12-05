@@ -6,6 +6,7 @@
 
 mod batch;
 mod columns;
+mod console;
 mod engine_bar;
 mod filters;
 mod inspector;
@@ -39,6 +40,8 @@ use rune_kit::shell::{is_sidebar_toggle, PaneState};
 use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
 
 pub use batch::{BatchRun, BatchVerb};
+pub use console::{conn_copy_key, Conn, Line};
+pub use engine_bar::{Engine, HEIGHT as ENGINE_BAR_HEIGHT};
 pub use palette::contrast;
 
 #[cfg(not(test))]
@@ -117,6 +120,12 @@ enum Job {
     /// Delete every stored probe result, for the inspector's Clear test
     /// results and the engine bar's menu.
     ClearHealth,
+    /// One visit to the engine: probe the binary, drain its log lines, poll
+    /// the controllers for connections, read the stored traffic totals. Sent
+    /// on a cadence from the frame's poll, only while something shows it.
+    Poll,
+    /// Ask the running probe batch to stop at its next row.
+    StopTests,
 }
 
 /// One library read: every fact a repaint needs, in one reply.
@@ -133,6 +142,8 @@ struct RowsReply {
     logs: HashMap<String, Vec<String>>,
     test_url: String,
     preset_names: HashMap<String, String>,
+    /// The worker's clock when it read the library, in Unix seconds.
+    now: i64,
     error: Option<String>,
 }
 
@@ -181,6 +192,38 @@ enum Msg {
     HealthCleared {
         error: Option<String>,
     },
+    /// The engine's answer to a poll: its binary, the lines it wrote since
+    /// the last visit, the live connections, and the stored traffic totals.
+    Polled(Box<PollReply>),
+    /// The probe batch was asked to stop.
+    TestsStopped,
+}
+
+/// What one poll brought back.
+struct PollReply {
+    /// `Err` when the engine binary is not beside the app: the file name and
+    /// the folder that was looked in.
+    binary: Result<(), (String, String)>,
+    /// The engine's lines since the last poll, redacted, tagged with the
+    /// config each names.
+    lines: Vec<console::Line>,
+    /// The live connections, each with the core that reported it.
+    conns: Vec<console::Conn>,
+    /// Per-row stored traffic totals.
+    traffic: HashMap<String, (u64, u64)>,
+    /// The ids on a crashed shard, so a row can read Failed.
+    crashed: HashSet<String>,
+    /// The engine's shards and each one's CPU and memory sample, if any.
+    processes: Vec<(String, Option<(f32, f32)>)>,
+    /// The library file's size, when the worker could stat it.
+    database_bytes: Option<u64>,
+    /// The worker's clock when it made this visit, in Unix seconds. Every
+    /// relative figure the view paints is measured from this, so no view
+    /// reads a clock of its own.
+    now: i64,
+    /// When the worker thread started, in Unix seconds: the origin the
+    /// console's uptime is measured from.
+    started_at: i64,
 }
 
 /// The console's three views, in the strip's order.
@@ -221,6 +264,12 @@ pub enum Confirm {
     /// Clear test results: one dialog for the whole library, since the
     /// history is not per selection.
     ClearHealth,
+    /// Stop all: the dialog names every serving row it will stop, and Cancel
+    /// stops none.
+    StopAll {
+        ids: Vec<String>,
+        names: Vec<String>,
+    },
 }
 
 /// The engine and the library, reachable only from the worker thread.
@@ -232,10 +281,23 @@ struct Worker {
     /// read never has to reconstruct them from the history table.
     health: HealthStore,
     /// The engine's lines, tagged with the config each names, for the
-    /// inspector's log section.
+    /// inspector's log section and the console's ring.
     logs: LogStore,
     /// Whether the stored snapshots have been folded into `health`.
     hydrated: bool,
+    /// The flag a running probe batch reads between rows; `Stop testing`
+    /// sets it.
+    stop_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The per-shard CPU and memory rings and their baselines, one sample a
+    /// poll, as the old engine tick kept them.
+    rings: std::collections::BTreeMap<String, manyproxy_core::ShardRing>,
+    baselines: std::collections::BTreeMap<
+        String,
+        (u32, manyproxy_core::ProcessSample, std::time::Instant),
+    >,
+    /// When this thread started, in Unix seconds: the origin the console's
+    /// uptime is measured from. Read once, here, never in a view.
+    started_at: i64,
     #[cfg(not(test))]
     reaped: bool,
 }
@@ -248,6 +310,10 @@ impl Worker {
             health: HealthStore::default(),
             logs: LogStore::default(),
             hydrated: false,
+            stop_tests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rings: std::collections::BTreeMap::new(),
+            baselines: std::collections::BTreeMap::new(),
+            started_at: manyproxy_core::now_unix(),
             #[cfg(not(test))]
             reaped: false,
         }
@@ -256,6 +322,12 @@ impl Worker {
     fn exec(&mut self, job: Job) -> Msg {
         match job {
             Job::Load => self.rows(),
+            Job::Poll => self.poll(),
+            Job::StopTests => {
+                self.stop_tests
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Msg::TestsStopped
+            }
             Job::Batch {
                 verb,
                 ids,
@@ -369,6 +441,129 @@ impl Worker {
             .map_err(|error| error.clone())
     }
 
+    /// The rows as the store lists them, or the error that stopped the read.
+    fn list(&mut self) -> Result<Vec<ProxyConfig>, String> {
+        self.store_mut()
+            .and_then(|store| store.list().map_err(|error| error.to_string()))
+    }
+
+    /// Drains the engine's lines into the log store, each tagged with the
+    /// config it names, and hands back the same lines as the console keeps
+    /// them: only what this visit brought, so the ring grows by the delta.
+    fn ingest_logs(&mut self, rows: &[ProxyConfig]) -> Vec<console::Line> {
+        let lines = self.engine.drain_log_lines();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let tags = LogTagIndex::build(rows);
+        // The store may evict a line as it takes one, so what it holds is not
+        // what arrived; a scratch ring of the visit's own size is.
+        let mut fresh = LogStore::with_capacity(lines.len());
+        for line in &lines {
+            self.logs.push_raw(line, &tags);
+            fresh.push_raw(line, &tags);
+        }
+        fresh.all().iter().map(console::line_of).collect()
+    }
+
+    /// One visit to the engine, on the poll's cadence: is the binary there,
+    /// what did it write, who is connected, what has moved, and how are its
+    /// processes. Each read is bounded and off the UI thread.
+    fn poll(&mut self) -> Msg {
+        let binary =
+            manyproxy_core::resolve_engine_binary()
+                .map(|_| ())
+                .map_err(|error| match error {
+                    manyproxy_core::EngineError::MissingBinary { binary, searched } => {
+                        (binary, searched)
+                    }
+                    // Any other refusal names the same file and the folder looked in.
+                    other => {
+                        let searched = manyproxy_core::current_app_dir().map_or_else(
+                            || "no app directory".to_owned(),
+                            |dir| dir.display().to_string(),
+                        );
+                        (
+                            manyproxy_core::engine_binary_file_name(),
+                            format!("{searched} ({other})"),
+                        )
+                    }
+                });
+        let crashed: HashSet<String> = self.engine.ids_on_crashed_shards().into_iter().collect();
+        let rows = self.list().unwrap_or_default();
+        let lines = self.ingest_logs(&rows);
+        // The controllers poll over loopback, two seconds each, eight for the
+        // lot; a serving engine has at least one.
+        let mut conns: Vec<console::Conn> = Vec::new();
+        for (target, result) in manyproxy_core::poll_clash_targets(
+            &self.engine.live_clash_targets(),
+            manyproxy_core::CLASH_PER_CORE_TIMEOUT,
+            manyproxy_core::CLASH_TOTAL_DEADLINE,
+        ) {
+            if let Ok(entries) = result {
+                conns.extend(
+                    entries
+                        .iter()
+                        .map(|entry| console::conn_of(&target.core, entry)),
+                );
+            }
+        }
+        let traffic = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.traffic_totals().ok())
+            .unwrap_or_default();
+        // One sample a poll, over the engine's own children only.
+        let live: Vec<(String, u32)> = self
+            .engine
+            .shard_processes()
+            .into_iter()
+            .filter_map(|(label, pid)| pid.map(|pid| (label, pid)))
+            .collect();
+        manyproxy_core::fold_shard_samples(
+            &mut self.rings,
+            &mut self.baselines,
+            &live,
+            &manyproxy_core::win32_process_sample,
+            std::time::Instant::now(),
+        );
+        let processes: Vec<(String, Option<(f32, f32)>)> = self
+            .engine
+            .shard_processes()
+            .into_iter()
+            .map(|(label, _)| {
+                let ring = self.rings.get(&label);
+                let sample = ring.map(|ring| {
+                    (
+                        ring.cpu.last().copied().unwrap_or(0.0),
+                        ring.ram.last().copied().unwrap_or(0.0),
+                    )
+                });
+                (label, sample)
+            })
+            .collect();
+        // The library file's size. A test's library is in memory, so a test
+        // never reads the machine's own file.
+        let database_bytes = if cfg!(test) {
+            None
+        } else {
+            std::fs::metadata(Store::default_path())
+                .ok()
+                .map(|meta| meta.len())
+        };
+        Msg::Polled(Box::new(PollReply {
+            binary,
+            lines,
+            conns,
+            traffic,
+            crashed,
+            processes,
+            database_bytes,
+            now: manyproxy_core::now_unix(),
+            started_at: self.started_at,
+        }))
+    }
+
     /// One batch, in one visit to the engine. A Start hands core's additive
     /// path only the rows that are not serving yet, so a running row is
     /// skipped rather than re-applied, and reports the rows the engine
@@ -458,8 +653,22 @@ impl Worker {
                         .iter()
                         .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
                         .collect();
+                    let test_url = self
+                        .store_mut()
+                        .ok()
+                        .and_then(|store| store.test_url())
+                        .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
+                    // A fresh batch clears the flag a last one left, so Stop
+                    // testing stops the batch it was pressed in and none after.
+                    self.stop_tests
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     let prober = manyproxy_core::RealHealthProber::default();
-                    let outcomes = manyproxy_core::ping_all(&configs, &prober);
+                    let outcomes = manyproxy_core::test_all_stoppable(
+                        &configs,
+                        &test_url,
+                        &prober,
+                        &self.stop_tests,
+                    );
                     let mut applied = Vec::new();
                     let mut failed = Vec::new();
                     for outcome in &outcomes {
@@ -604,13 +813,7 @@ impl Worker {
                     self.health.hydrate(&snapshots);
                     self.hydrated = true;
                 }
-                let lines = self.engine.drain_log_lines();
-                if !lines.is_empty() {
-                    let tags = LogTagIndex::build(&rows);
-                    for line in &lines {
-                        self.logs.push_raw(line, &tags);
-                    }
-                }
+                self.ingest_logs(&rows);
                 let health = rows
                     .iter()
                     .map(|row| (row.id.clone(), self.health.status(&row.id)))
@@ -646,6 +849,7 @@ impl Worker {
                     logs,
                     test_url,
                     preset_names,
+                    now,
                     error: None,
                 }))
             }
@@ -662,6 +866,7 @@ impl Worker {
                 logs: HashMap::new(),
                 test_url: DEFAULT_TEST_URL.to_owned(),
                 preset_names: HashMap::new(),
+                now,
                 error: Some(error),
             })),
         }
@@ -731,9 +936,12 @@ pub struct App {
     filter_menu: bool,
     /// Each chain row's first hop, by name, keyed by row id. Rebuilt by
     /// [`App::sync`] with the rows, so a cell never parses params. A chain is
-    /// as live as its exit, but hop health arrives with the engine-status
-    /// task; until then the chain's own row gives its phase.
+    /// as live as its exit, and the exit's own health arrives with the poll;
+    /// until then the chain's own row gives its phase.
     via: HashMap<String, String>,
+    /// Each row's upstream as the Upstream column shows it, keyed by row id.
+    /// Rebuilt by [`App::sync`], so a cell never parses params.
+    upstreams: HashMap<String, String>,
     /// The column whose header last sorted descending, so the next click on
     /// it can clear the sort instead of restarting the kit's flip.
     sort_descending_on: Option<ColumnId>,
@@ -763,6 +971,44 @@ pub struct App {
     console_height: f32,
     /// The split's last laid-out height, for the divider's changes.
     console_span: Option<f32>,
+    /// The console's log ring, oldest first, capped at the newest
+    /// [`console::RING`]; `console_frozen` is the snapshot Pause took.
+    console_ring: Vec<console::Line>,
+    console_frozen: Option<Vec<console::Line>>,
+    /// The Logs tab's level filter; `None` is every level.
+    console_level: Option<manyproxy_core::LogLevel>,
+    console_level_menu: bool,
+    /// The live connections the last poll brought.
+    console_conns: Vec<console::Conn>,
+    /// The connection whose destination was last copied, by its copy key.
+    console_copied: Option<usize>,
+    /// The engine's state as the bar reads it. It starts `Loading` and the
+    /// first poll settles it; a scene seeds the state it shows.
+    engine: Engine,
+    /// The rows on a crashed shard, from the last poll: the fact that makes a
+    /// row Failed.
+    crashed: HashSet<String>,
+    /// The engine's shards and each one's last CPU and memory sample.
+    engine_processes: Vec<(String, Option<(f32, f32)>)>,
+    database_bytes: Option<u64>,
+    /// A probe batch is in flight; `Stop testing` is live.
+    testing: bool,
+    test_menu: bool,
+    /// The worker's clock as of the last reply that carried one, in Unix
+    /// seconds. Every relative figure a view paints is measured from this:
+    /// the console's uptime, the inspector's serving-since and last-probe, the
+    /// nav's freshness. `None` before the first reply, and then a view says so
+    /// rather than reading a clock of its own.
+    now: Option<i64>,
+    /// When the app opened, for the runtime line's uptime.
+    launched_at: Option<i64>,
+    /// When the next engine poll is due, in seconds since start; `None`
+    /// when nothing is scheduled.
+    poll_due: Option<f64>,
+    /// Whether the app polls the engine at all. `run()` arms it once the
+    /// window is ready; a harness or a scene never does, so a test's job
+    /// queue holds exactly the jobs the test sent.
+    polling: bool,
     /// A standing banner between the band and the slot, when the data folder
     /// refused a write.
     banner: Option<String>,
@@ -819,6 +1065,7 @@ impl App {
             protocol_menu: false,
             filter_menu: false,
             via: HashMap::new(),
+            upstreams: HashMap::new(),
             sort_descending_on: None,
             sheet: false,
             notice: None,
@@ -833,6 +1080,22 @@ impl App {
             console_open: false,
             console_height: 240.0,
             console_span: None,
+            console_ring: Vec::new(),
+            console_frozen: None,
+            console_level: None,
+            console_level_menu: false,
+            console_conns: Vec::new(),
+            console_copied: None,
+            engine: Engine::Loading,
+            crashed: HashSet::new(),
+            engine_processes: Vec::new(),
+            database_bytes: None,
+            testing: false,
+            test_menu: false,
+            launched_at: None,
+            now: None,
+            poll_due: None,
+            polling: false,
             banner: None,
             seen_panes: PaneLayout::default(),
             saved_panes: PaneLayout::default(),
@@ -854,6 +1117,7 @@ impl App {
     fn sync(&mut self) {
         columns::reconcile(&mut self.table, &self.layout);
         self.via = columns::first_hops(&self.rows);
+        self.upstreams = columns::upstreams(&self.rows);
         let mut sorted = self.rows.clone();
         if let Some((column, direction)) = self.table.sort() {
             if let Some(column) = ColumnId::from_id(column) {
@@ -885,15 +1149,17 @@ impl App {
         }
     }
 
-    /// The ids the query keeps, in table order.
+    /// The ids the query keeps, in table order. The query reads the same
+    /// facts the rows paint from, so `Status=Failed` keeps exactly the rows
+    /// the engine bar counted.
     fn visible_ids(&self) -> Vec<String> {
-        let empty_health = HashMap::new();
-        let empty_crashed = HashSet::new();
+        // No latency mirror exists yet, so the Latency facet sees none: an
+        // empty map costs no allocation.
         let empty_latency = HashMap::new();
         let facts = manyproxy_core::QueryFacts {
             running: &self.running,
-            health: &empty_health,
-            crashed: &empty_crashed,
+            health: &self.health,
+            crashed: &self.crashed,
             latency: &empty_latency,
         };
         let kept: HashSet<&str> = manyproxy_core::filter(
@@ -934,12 +1200,13 @@ impl App {
         self.via.get(id).map(String::as_str)
     }
 
-    /// A row's phase as the table reads it. Starting and Failed need facts
-    /// the worker's replies do not carry yet; they arrive with the
-    /// engine-status task. The mark and the reserve both read this, so a row
-    /// can never say one thing and show another.
+    /// A row's phase as the table reads it. Failed needs the crashed-shard
+    /// fact, which the poll carries; Starting needs one no reply carries yet,
+    /// so a row goes from Stopped to Serving on the engine's answer. The mark
+    /// and the reserve both read this, so a row can never say one thing and
+    /// show another.
     fn phase(&self, id: &str) -> RowPhase {
-        RowPhase::of(self.running.contains(id), false, false)
+        RowPhase::of(self.running.contains(id), false, self.crashed.contains(id))
     }
 
     /// Row `i` as the table shows it: the `i`-th in sorted order.
@@ -1116,6 +1383,40 @@ impl App {
         self.saved_panes = self.seen_panes;
     }
 
+    /// `Test all`: one batch over the rows in the current scope that are
+    /// serving, since a probe through a stopped row has nothing to answer.
+    /// A scope with no serving row says so and sends nothing.
+    pub fn test_all(&mut self) {
+        let ids: Vec<String> = self
+            .sorted
+            .iter()
+            .filter(|id| {
+                self.running.contains(*id)
+                    && self.row(id).is_some_and(|row| self.scope.contains(row))
+            })
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            self.notice = Some(Notice::Info("No running endpoints to test".to_owned()));
+            return;
+        }
+        if self.testing {
+            self.notice = Some(Notice::Info("A health test is already running".to_owned()));
+            return;
+        }
+        self.batch_over(BatchVerb::Test, ids);
+    }
+
+    /// `Stop testing`: the worker sets the flag the running probe batch reads
+    /// between rows. With nothing running it says so.
+    pub fn stop_testing(&mut self) {
+        if !self.testing {
+            self.notice = Some(Notice::Info("No group test is running".to_owned()));
+            return;
+        }
+        self.send(Job::StopTests);
+    }
+
     /// Opens or closes the console on the contract's `GLIDE` curve: the
     /// dock slides, and the table above lands its rows in place each frame.
     pub fn toggle_console(&mut self, tx: &mut Tx) {
@@ -1199,6 +1500,42 @@ impl App {
         self.commit_dragged_widths();
         false
     }
+
+    /// The frame's poll for the engine: one visit when it is due. The cadence
+    /// is the old one: a second while the console stands on Connections or
+    /// Traffic, five seconds otherwise. Nothing is sent until `run` arms the
+    /// poll, so a scene or a test keeps the state it seeded.
+    pub fn poll_engine(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.polling {
+            return false;
+        }
+        let fast = self.console_open
+            && matches!(
+                self.console_tab,
+                ConsoleTab::Connections | ConsoleTab::Traffic
+            );
+        let cadence = if fast {
+            manyproxy_core::TRAFFIC_FAST_TICK_SECS
+        } else {
+            manyproxy_core::ENGINE_POLL_TICK_SECS
+        } as f64;
+        let due = *self.poll_due.get_or_insert(now);
+        if now < due {
+            // A tab change that asks for a faster cadence pulls the next
+            // visit in; the slow one never postpones a visit already due.
+            let soonest = now + cadence;
+            if due > soonest {
+                self.poll_due = Some(soonest);
+                tx.wake_after(Duration::from_secs_f64(cadence));
+            } else {
+                tx.wake_after(Duration::from_secs_f64(due - now));
+            }
+            return false;
+        }
+        self.poll_due = Some(now + cadence);
+        self.send(Job::Poll);
+        false
+    }
 }
 
 /// The kit for a mode, built once per mode: the palette's tones set on the
@@ -1229,7 +1566,8 @@ fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
 fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let panes = app.poll_panes(now, tx);
     let columns = app.poll_columns(now, tx);
-    panes || columns
+    let engine = app.poll_engine(now, tx);
+    panes || columns || engine
 }
 
 /// Keys the focused control did not take: the kit's sidebar chord, the
@@ -1264,6 +1602,18 @@ fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             app.toggle_console(tx);
         }
+        return true;
+    }
+    // Ctrl+1..3 pick the console's view without opening or closing the dock.
+    for (index, digit) in ['1', '2', '3'].into_iter().enumerate() {
+        if ev.is_command(digit) && !ev.mods.shift {
+            app.select_console_tab(index);
+            return true;
+        }
+    }
+    // Ctrl+. stops a running probe batch.
+    if ev.key == rune::Key::Command('.') && !ev.mods.shift {
+        app.stop_testing();
         return true;
     }
     false
@@ -1328,7 +1678,12 @@ pub fn run() {
     // so a scene keeps the rows it seeded.
     app.init(move || App::new(jobs))
         .on_window(clamp_to_display)
-        .on_ready(move |_| handle.update(|app, _| app.load()))
+        .on_ready(move |_| {
+            handle.update(|app, _| {
+                app.polling = true;
+                app.load();
+            })
+        })
         .run();
 }
 
@@ -1339,7 +1694,6 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     sheet::overlays(app, kit, &mut overlays);
     root(window, overlays)
 }
-
 /// The status line for one selected row or none: the row's name and its
 /// phase, or nothing. A lingering keyboard cursor with an empty set reads as
 /// nothing selected.
@@ -1375,6 +1729,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 logs,
                 test_url,
                 preset_names,
+                now,
                 error,
             } = *reply;
             app.rows = rows;
@@ -1388,6 +1743,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.logs = logs;
             app.test_url = test_url;
             app.preset_names = preset_names;
+            app.now = Some(now);
             app.restore_panes(panes);
             app.sync();
             // A reply lands whole: the sparkline draws, it never animates.
@@ -1443,6 +1799,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             batch.applied = applied;
             batch.failed = failed;
             batch.finished = true;
+            if verb == BatchVerb::Test {
+                app.testing = false;
+            }
             for id in &running {
                 set_running(app, id, true);
             }
@@ -1571,15 +1930,56 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.sync();
             true
         }
+        Msg::Polled(reply) => {
+            let PollReply {
+                binary,
+                lines,
+                conns,
+                traffic,
+                crashed,
+                processes,
+                database_bytes,
+                now,
+                started_at,
+            } = *reply;
+            app.engine = match binary {
+                Ok(()) => Engine::Ready,
+                Err((binary, searched)) => Engine::Missing { binary, searched },
+            };
+            app.console_ring.extend(lines);
+            if app.console_ring.len() > console::RING {
+                let over = app.console_ring.len() - console::RING;
+                app.console_ring.drain(..over);
+            }
+            app.console_conns = conns;
+            app.traffic = traffic;
+            app.crashed = crashed;
+            app.engine_processes = processes;
+            app.database_bytes = database_bytes;
+            app.now = Some(now);
+            app.launched_at = Some(started_at);
+            // Data arriving changes text and mark in place: a reply lands at
+            // once, and no row animates on it.
+            _tx.instant();
+            app.sync();
+            true
+        }
+        Msg::TestsStopped => {
+            app.testing = false;
+            app.notice = Some(Notice::Info("Stopping the test.".to_owned()));
+            true
+        }
     }
 }
 
 fn set_running(app: &mut App, id: &str, running: bool) {
     if running {
         if app.running.insert(id.to_owned()) {
-            app.started_at
-                .entry(id.to_owned())
-                .or_insert_with(manyproxy_core::now_unix);
+            // The reply's own clock, so "Serving since" is measured from the
+            // same instant every other relative figure is.
+            if let Some(now) = app.now {
+                app.started_at.entry(id.to_owned()).or_insert(now);
+            }
         }
     } else {
         app.running.remove(id);
@@ -1698,10 +2098,15 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                     row,
                     column,
                     kit,
-                    &columns::Fold::of(&app.layout, app.density),
-                    app.via(&row.id),
-                    app.health.get(&row.id),
-                    app.history.get(&row.id).map(Vec::as_slice),
+                    columns::RowFacts {
+                        fold: &columns::Fold::of(&app.layout, app.density),
+                        via: app.via(&row.id),
+                        health: app.health.get(&row.id),
+                        history: app.history.get(&row.id).map(Vec::as_slice),
+                        upstream: app.upstreams.get(&row.id).map(String::as_str),
+                        traffic: app.traffic.get(&row.id).copied(),
+                        serving: app.running.contains(&row.id),
+                    },
                 ),
                 None => Cell::text(""),
             }
