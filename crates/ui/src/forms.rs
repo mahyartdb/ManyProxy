@@ -1,0 +1,20 @@
+//! The Add and Edit dialog's form, and the toasts that report what it did.
+//!
+//! Belongs: the draft, the fold that turns it into `params`, the naming of the
+//! field at fault, and the toast stack's own state. Not here: the store write
+//! or the engine call, which the worker makes (`crate::lib`), or the footer
+//! and field grammar (`crate::dialog`).
+
+pub(crate) mod config;
+mod failures;
+mod toasts;
+
+pub use config::{
+    dialog_protocol_choices, lan_hint_for_bind, ConfigForm, EditorKind, FormError, ProtocolChoice,
+    Section,
+};
+pub use failures::{delete_words, engine_words, restore_words, start_failure};
+pub use toasts::{
+    ToastAction, ToastKind, ToastRun, ToastSpec, Toasts, ERROR_HARD_CAP_SECS, ERROR_SECS,
+    MAX_ACTIONS, SUCCESS_SECS, UNDO_SECS,
+};

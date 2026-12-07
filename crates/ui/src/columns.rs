@@ -34,8 +34,8 @@ pub const CHIP_HEIGHT: f32 = 28.0;
 pub const CHIP_MIN_WIDTH: f32 = 96.0;
 
 /// The trailing reserve's width: always mounted, so the row's grid never
-/// shifts when its actions paint in.
-pub const RESERVE: f32 = 56.0;
+/// shifts when its actions paint in. Three 24pt squares and two 4pt gaps.
+pub const RESERVE: f32 = 80.0;
 
 /// The kit's `Glyphs` has no stop shape, and its `MINUS` reads as the Health
 /// cell's dash beside it, so Stop is the mark's own thrown square. Missing kit
@@ -44,6 +44,14 @@ const STOP: rune::Icon = rune::Icon {
     name: "manyproxy-stop",
     view: 16.0,
     body: r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1" fill="currentColor"/>"#,
+};
+
+/// The row's Edit pencil. Missing kit feature: a pencil in `Glyphs`, so it is
+/// drawn here as the stop square is.
+const PENCIL: rune::Icon = rune::Icon {
+    name: "manyproxy-pencil",
+    view: 16.0,
+    body: r#"<path d="M11.6 2.4a1.4 1.4 0 0 1 2 2L6.3 11.7l-2.6.7.7-2.6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>"#,
 };
 
 /// What a row's cells read from state, gathered once per row by the table's
@@ -245,7 +253,7 @@ fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str
 ///
 /// Not a Tab stop: the table is one focus stop, and a control in every row
 /// would multiply the stops by the mounted rows. The verb has two keyboard
-/// paths without it, `Ctrl+U` and the row's menu on the Menu key.
+/// paths without it, `Ctrl+E` and the inspector's Edit.
 fn chip(row: &ProxyConfig, kit: &'static Kit) -> El {
     let (socks, http) = proxy_urls(&row.bind_ip, row.port);
     let lan = requires_lan_confirm(&row.bind_ip);
@@ -311,12 +319,13 @@ pub fn keeps_actions(phase: manyproxy_core::RowPhase) -> bool {
     )
 }
 
-/// The Start or Stop of a row's reserve, and its More: each a 24pt square, so
-/// the two clear the pointer floor inside the 56pt reserve. `shown` keeps a
-/// row that is not stopped or serving with its verbs in view; every other
-/// row's are paint, revealed by the row's hover group. Each is a control
-/// inside the row, so a press on it never reaches the row's own handler: the
-/// selection does not move. Keys `row-{id}/actions/{start,stop,more}`.
+/// The Start or Stop of a row's reserve, its Edit pencil and its More: each a
+/// 24pt square, so the three clear the pointer floor inside the 56pt reserve.
+/// `shown` keeps a row that is not stopped or serving with its verbs in view;
+/// every other row's are paint, revealed by the row's hover group. Each is a
+/// control inside the row, so a press on it never reaches the row's own
+/// handler: the selection does not move. Keys `row-{id}/actions/{start,stop,
+/// edit,more}`.
 pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bool) -> El {
     let paint = |e: El| if shown { e } else { e.group_opacity(0.0, 1.0) };
     let (verb, word, key) = if running {
@@ -325,7 +334,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         (crate::BatchVerb::Start, "Start", "start")
     };
     let glyph: &rune::Icon = if running { &STOP } else { &glyphs::CARET_RIGHT };
-    let (press_id, more_id) = (id.to_owned(), id.to_owned());
+    let (press_id, more_id, edit_id) = (id.to_owned(), id.to_owned(), id.to_owned());
     row()
         .key("actions")
         .w(RESERVE)
@@ -343,6 +352,16 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
                 .key(key),
         ))
         .child(paint(
+            IconButton::new(&PENCIL)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("Edit endpoint for {name}"))
+                .on_press_tx(move |app: &mut crate::App, tx| {
+                    app.open_editor_for(&edit_id, crate::EditorKind::Endpoint, tx)
+                })
+                .build(kit)
+                .key("edit"),
+        ))
+        .child(paint(
             IconButton::new(kit.glyph.chevron_down)
                 .variant(IconButtonVariant::Ghost)
                 .label(format!("More actions for {name}"))
@@ -358,7 +377,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         ))
 }
 
-/// The trailing reserve of a row the table has no config for: the same 56pt,
+/// The trailing reserve of a row the table has no config for: the same width,
 /// empty, so the grid holds still.
 pub fn empty_reserve() -> El {
     el().key("actions").w(RESERVE).h(0.0)

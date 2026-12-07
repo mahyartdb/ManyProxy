@@ -347,6 +347,7 @@ fn operate_row(
     let more = inspector_more(app, rows, kit, layer, single);
     let start_id = id.clone();
     let test_id = id.clone();
+    let edit_id = id.clone();
     row()
         .key("inspector-operate")
         .w_full()
@@ -380,10 +381,12 @@ fn operate_row(
             Button::new("Edit endpoint")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(|app: &mut App| {
-                    app.notice = Some(Notice::Info(
-                        "The endpoint editor arrives with the config dialog task.".to_owned(),
-                    ));
+                .on_press_tx(move |app: &mut App, tx| {
+                    // The same draft the endpoint pencil and Ctrl+E open.
+                    match &edit_id {
+                        Some(id) => app.open_editor_for(id, crate::EditorKind::Endpoint, tx),
+                        None => app.open_editor(crate::EditorKind::Endpoint, tx),
+                    }
                 })
                 .build(kit)
                 .key("inspector-edit-endpoint"),

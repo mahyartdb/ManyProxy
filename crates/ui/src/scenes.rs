@@ -43,6 +43,11 @@ pub const SCENES: &[Scene] = &[
     ("console-connections", scene_console_connections),
     ("console-traffic", scene_console_traffic),
     ("engine-missing", scene_engine_missing),
+    ("config-add", scene_config_add),
+    ("config-edit", scene_config_edit),
+    ("config-error", scene_config_error),
+    ("toast-failure", scene_toast_failure),
+    ("toast-success", scene_toast_success),
 ];
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
@@ -613,4 +618,84 @@ fn scene_engine_missing(app: &mut App) {
         binary: "mihomo.exe".to_owned(),
         searched: "C:\\Tools\\ManyProxy\\".to_owned(),
     };
+}
+
+/// The Add dialog over the table scene: a blank draft, Advanced folded, the
+/// keyboard on Name.
+fn scene_config_add(app: &mut App) {
+    scene_table(app);
+    app.form = crate::forms::ConfigForm::blank();
+    app.editor = Some(crate::EditorKind::Config);
+    app.form.name.focused = true;
+}
+
+/// The Edit dialog on a VLESS row: every guided field read back out of the
+/// stored params, the protocol locked.
+fn scene_config_edit(app: &mut App) {
+    scene_table(app);
+    let mut row = demo(
+        "1".to_owned(),
+        "Amsterdam edge".to_owned(),
+        "127.0.0.1",
+        10801,
+    );
+    row.protocol = "vless".to_owned();
+    row.group = "work".to_owned();
+    row.params = Secret::new(
+        r#"{"type":"vless","server":"edge.example.net","server_port":443,"uuid":"3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234"}"#,
+    );
+    app.form = crate::forms::ConfigForm::prefilled(&row);
+    app.editor = Some(crate::EditorKind::Config);
+    app.form.name.focused = true;
+}
+
+/// The Edit dialog with a port that collides: the user has typed the port, the
+/// field has the keyboard, and the message names the row that already serves
+/// that address. 10803 is London gateway's, on the same loopback bind.
+fn scene_config_error(app: &mut App) {
+    scene_config_edit(app);
+    app.form.port.replace_text("10803");
+    app.form.touch("port");
+    app.form.port.focused = true;
+    app.form.name.focused = false;
+}
+
+/// A failure toast, its engine words behind the button that asks for them,
+/// over a table whose row the failure names. It is queued, and the frame's
+/// first poll mounts it on the frame's clock. Built the way a refused Start
+/// builds it, so the scene shows the product's own words.
+fn scene_toast_failure(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    let row = app
+        .rows
+        .iter()
+        .find(|row| row.name == "Tokyo edge")
+        .cloned()
+        .expect("the table scene holds Tokyo edge");
+    app.toast(crate::start_failure(
+        &row,
+        &manyproxy_core::EngineError::CheckFailed {
+            detail: "engine config check failed (parse proxy 0: invalid uuid)".to_owned(),
+        },
+        None,
+    ));
+}
+
+/// A success toast, which times out on its own clock: a delete that can be
+/// undone, in the words a delete's toast says, with the removed row riding
+/// it.
+fn scene_toast_success(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    let row = app
+        .rows
+        .iter()
+        .find(|row| row.name == "Tokyo edge")
+        .cloned()
+        .expect("the table scene holds Tokyo edge");
+    app.toast(
+        crate::ToastSpec::success(crate::delete_words(std::slice::from_ref(&row.name), &[]))
+            .undo(1, vec![row]),
+    );
 }

@@ -7,8 +7,10 @@
 mod batch;
 mod columns;
 mod console;
+mod dialog;
 mod engine_bar;
 mod filters;
+mod forms;
 mod inspector;
 mod mark;
 mod nav;
@@ -31,9 +33,10 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use manyproxy_core::{
-    ColumnId, ColumnLayout, Density, EngineController, FilterQuery, HealthHistoryEntry,
-    HealthSnapshot, HealthStore, LibraryScope, LogStore, LogTagIndex, PaneLayout, ProxyConfig,
-    RowHealth, RowPhase, RowSearchIndex, Store, Subscription, WindowGeometry, DEFAULT_TEST_URL,
+    ColumnId, ColumnLayout, ConfigPatch, Density, EngineController, EngineError, FilterQuery,
+    HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope, LogStore, LogTagIndex,
+    NewConfig, PaneLayout, ProxyConfig, RowHealth, RowPhase, RowSearchIndex, Store, StoreError,
+    Subscription, WindowGeometry, DEFAULT_TEST_URL,
 };
 use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
 use rune_kit::shell::{is_sidebar_toggle, PaneState};
@@ -41,7 +44,17 @@ use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableSt
 
 pub use batch::{BatchRun, BatchVerb};
 pub use console::{conn_copy_key, Conn, Line};
+pub use dialog::{
+    accessible_label, dialog_field, dialog_footer, field_error_target, footer_commit_label,
+    plain_dialog_footer, required_label, secret_state_caption, sheet_footer,
+};
 pub use engine_bar::{Engine, HEIGHT as ENGINE_BAR_HEIGHT};
+pub use forms::{
+    delete_words, dialog_protocol_choices, engine_words, lan_hint_for_bind, restore_words,
+    start_failure, ConfigForm, EditorKind, FormError, ProtocolChoice, Section, ToastAction,
+    ToastKind, ToastRun, ToastSpec, Toasts, ERROR_HARD_CAP_SECS, ERROR_SECS, MAX_ACTIONS,
+    SUCCESS_SECS, UNDO_SECS,
+};
 pub use palette::contrast;
 
 #[cfg(not(test))]
@@ -126,6 +139,27 @@ enum Job {
     Poll,
     /// Ask the running probe batch to stop at its next row.
     StopTests,
+    /// Write one new config. The reply carries the row the store made.
+    Add {
+        input: NewConfig,
+    },
+    /// Write one patch over an existing row. The reply says whether the row
+    /// was still there.
+    Update {
+        id: String,
+        patch: ConfigPatch,
+    },
+    /// Put a delete's rows back, by the batch its Undo named.
+    Restore {
+        batch: u64,
+        rows: Vec<ProxyConfig>,
+    },
+    /// Move one row to a free port and start it there: `Use <port> instead`
+    /// on a toast. One job, so the write and the Start land or fail together.
+    UsePort {
+        id: String,
+        port: u16,
+    },
 }
 
 /// One library read: every fact a repaint needs, in one reply.
@@ -150,11 +184,16 @@ struct RowsReply {
 /// A worker's reply; applied on the UI thread by [`apply`].
 enum Msg {
     Rows(Box<RowsReply>),
+    /// One row's Start. A refusal keeps its type, so §Copy's words come from
+    /// what actually went wrong and not from reading the engine's sentence
+    /// back.
     Started {
         id: String,
         generation: u64,
-        result: Result<(), String>,
+        result: Result<(), EngineError>,
         running: bool,
+        /// A free port on the row's bind, for `Use <port> instead`.
+        next_port: Option<u16>,
     },
     Stopped {
         id: String,
@@ -197,6 +236,65 @@ enum Msg {
     Polled(Box<PollReply>),
     /// The probe batch was asked to stop.
     TestsStopped,
+    /// One new config landed, or the store refused it.
+    Added {
+        result: Result<ProxyConfig, StoreError>,
+        /// Whether the draft's bind reaches beyond this machine.
+        lan: bool,
+    },
+    /// One patch landed, or the store refused it. `restart` says what became
+    /// of the serving it would interrupt.
+    Updated {
+        id: String,
+        result: Result<ProxyConfig, StoreError>,
+        restart: Restart,
+    },
+    /// An Undo put its rows back, or the store refused them. The batch is the
+    /// one its toast offered, so the reply can close that toast.
+    Restored {
+        batch: u64,
+        result: Result<Vec<ProxyConfig>, StoreError>,
+    },
+    /// `Use <port> instead` moved the row and started it, or the store
+    /// refused the move.
+    PortChanged {
+        id: String,
+        result: Result<ProxyConfig, StoreError>,
+    },
+}
+
+/// What a save did to a row that was serving. The restart is part of the
+/// save's own job, so no Stop and Start can race and nothing is left
+/// between the two.
+#[derive(Debug)]
+enum Restart {
+    /// The row was not serving, or the save was refused: nothing to restart.
+    NotServing,
+    /// The row serves the new settings.
+    Restarted,
+    /// The engine refused the new settings, and the row serves the previous
+    /// ones again: the store went back to what served.
+    RolledBack(EngineError),
+    /// The engine refused the new settings, and the previous ones could not
+    /// be put back either. The first error is the refusal; `rollback` says
+    /// which step of putting them back failed, so the user is told what the
+    /// store holds and whether anything serves.
+    Stranded {
+        refused: EngineError,
+        rollback: RollbackFailure,
+    },
+}
+
+/// Which step of a rollback failed, when the previous settings could not be
+/// put back whole.
+#[derive(Debug)]
+enum RollbackFailure {
+    /// The store still holds the new settings: writing the previous ones
+    /// back was refused, and they were not started.
+    NotWritten(String),
+    /// The store holds the previous settings, and the engine refused to
+    /// start them: the row is as it was, and nothing serves.
+    WrittenNotStarted(String),
 }
 
 /// What one poll brought back.
@@ -270,6 +368,12 @@ pub enum Confirm {
         ids: Vec<String>,
         names: Vec<String>,
     },
+    /// The editor's draft binds beyond the loopback: the same LAN confirm, and
+    /// Cancel commits nothing.
+    LanCommit {
+        name: String,
+        bind: String,
+    },
 }
 
 /// The engine and the library, reachable only from the worker thread.
@@ -328,21 +432,94 @@ impl Worker {
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 Msg::TestsStopped
             }
+            Job::Add { input } => {
+                let lan = manyproxy_core::requires_lan_confirm(&input.bind_ip);
+                let result = self.store_typed().and_then(|store| store.add(input));
+                Msg::Added { result, lan }
+            }
+            Job::Update { id, patch } => {
+                let was_running = self.engine.is_running(&id);
+                let before = self
+                    .store_typed()
+                    .and_then(|store| store.get(&id))
+                    .ok()
+                    .flatten();
+                let result = self
+                    .store_typed()
+                    .and_then(|store| store.update(&id, patch));
+                // A row that was not serving is only saved: nothing starts a
+                // lever the user did not pull.
+                let restart = match (result.as_ref(), was_running, before.as_ref()) {
+                    (Ok(updated), true, Some(before)) => self.restart_saved(&id, updated, before),
+                    _ => Restart::NotServing,
+                };
+                Msg::Updated {
+                    id,
+                    result,
+                    restart,
+                }
+            }
+            Job::Restore { batch, rows } => {
+                // As the old interface did: the rows come back through
+                // `add_batch`, disabled, exactly as a manual re-add would
+                // make them, and never restarting an engine.
+                let inputs: Vec<NewConfig> = rows
+                    .iter()
+                    .map(|row| NewConfig {
+                        name: row.name.clone(),
+                        protocol: row.protocol.clone(),
+                        params: row.params.clone(),
+                        group: row.group.clone(),
+                        bind_ip: row.bind_ip.clone(),
+                        // The original port unless another row took it
+                        // meanwhile: an auto port beats a silent conflict.
+                        port: row.port.to_string(),
+                    })
+                    .collect();
+                let result = self.store_typed().and_then(|store| store.add_batch(inputs));
+                Msg::Restored { batch, result }
+            }
+            Job::UsePort { id, port } => {
+                let result = self.store_typed().and_then(|store| {
+                    store.update(
+                        &id,
+                        ConfigPatch {
+                            port: Some(port.to_string()),
+                            ..ConfigPatch::default()
+                        },
+                    )
+                });
+                Msg::PortChanged { id, result }
+            }
             Job::Batch {
                 verb,
                 ids,
                 generations,
             } => self.batch(verb, ids, generations),
             Job::Start { config, generation } => {
-                let result = self
-                    .engine
-                    .start_one_confirmed(&config)
-                    .map_err(|error| error.to_string());
+                let result = self.engine.start_one_confirmed(&config);
+                // A port another program holds has a way out only if a free
+                // port on the same bind exists; the worker looks, so the
+                // suggestion is always one the store would accept.
+                let next_port = match &result {
+                    Err(manyproxy_core::EngineError::RowPortUnavailable { bind, .. }) => {
+                        let rows = self.list().unwrap_or_default();
+                        manyproxy_core::next_free_port(
+                            &rows,
+                            &config.id,
+                            bind,
+                            config.port.saturating_add(1),
+                        )
+                        .filter(|port| *port != config.port)
+                    }
+                    _ => None,
+                };
                 Msg::Started {
                     running: self.engine.is_running(&config.id),
                     id: config.id,
                     generation,
                     result,
+                    next_port,
                 }
             }
             Job::Stop { id, generation } => {
@@ -439,6 +616,38 @@ impl Worker {
             })
             .as_mut()
             .map_err(|error| error.clone())
+    }
+
+    /// The same library with the store's own typed error, for the dialog's
+    /// commit: the reply must say which field the store refused.
+    fn store_typed(&mut self) -> Result<&mut Store, StoreError> {
+        match self.store_mut() {
+            Ok(store) => Ok(store),
+            Err(error) => Err(StoreError::Schema(error)),
+        }
+    }
+
+    /// Restarts a serving row on the settings just saved. One start is the
+    /// restart: the engine replaces the row's slot and re-applies, and on a
+    /// refusal puts its own state back, so only the store has to be rolled
+    /// back, to `before`.
+    fn restart_saved(&mut self, id: &str, saved: &ProxyConfig, before: &ProxyConfig) -> Restart {
+        let Err(refused) = self.engine.start_one_confirmed(saved) else {
+            return Restart::Restarted;
+        };
+        let rollback = self
+            .store_typed()
+            .and_then(|store| store.update(id, patch_of(before)))
+            .map_err(|error| RollbackFailure::NotWritten(error.to_string()))
+            .and_then(|restored| {
+                self.engine
+                    .start_one_confirmed(&restored)
+                    .map_err(|error| RollbackFailure::WrittenNotStarted(error.to_string()))
+            });
+        match rollback {
+            Ok(()) => Restart::RolledBack(refused),
+            Err(rollback) => Restart::Stranded { refused, rollback },
+        }
     }
 
     /// The rows as the store lists them, or the error that stopped the read.
@@ -1031,6 +1240,19 @@ pub struct App {
     /// When the unsettled column widths are due to be saved, in seconds since
     /// start; `None` when nothing is pending.
     widths_due: Option<f64>,
+    /// The Add and Edit dialog's draft. It lives here whether or not a dialog
+    /// is open, so a field's `on_edit` accessor is always valid.
+    form: forms::ConfigForm,
+    /// Which surface opened the editor, and `None` when no editor is open.
+    editor: Option<forms::EditorKind>,
+    /// A commit is in flight; the dialog stays open until its reply lands.
+    committing: bool,
+    /// The toasts: what just happened, and what each one still offers.
+    toasts: Toasts,
+    /// Set by the toast region's press observer, which runs before the
+    /// table's, and taken by the table's: a press on a toast never clears the
+    /// selection.
+    press_on_toast: bool,
     jobs: Sender<Job>,
 }
 
@@ -1103,6 +1325,11 @@ impl App {
             density: Density::default(),
             widths_dragged: None,
             widths_due: None,
+            form: forms::ConfigForm::blank(),
+            editor: None,
+            committing: false,
+            toasts: Toasts::default(),
+            press_on_toast: false,
             jobs,
         }
     }
@@ -1536,6 +1763,202 @@ impl App {
         self.send(Job::Poll);
         false
     }
+
+    /// The frame's poll for the toasts: their clocks run only while the stack
+    /// is collapsed and the window shows, so a pointer resting on a toast buys
+    /// reading time, up to each read error's hard cap. Wakes at the next due
+    /// timer and closes what ran out.
+    pub fn poll_toasts(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.toasts.is_empty() {
+            return false;
+        }
+        let before = self.toasts.len();
+        let mut changed = false;
+        for effect in self.toasts.tick(now) {
+            match effect {
+                rune_kit::ToastEffect::WakeAt(due) => tx.wake_at(due),
+                rune_kit::ToastEffect::Closed(_) | rune_kit::ToastEffect::Pulse(_) => {
+                    changed = true
+                }
+            }
+        }
+        // A queued toast mounted this tick, so the view must run to show it.
+        changed |= self.toasts.len() != before;
+        // A queued toast, or a read error's cap, is the app's own timer: the
+        // kit knows of neither, so their wakes are asked for here. At rest a
+        // toast asks for nothing: the window draws no frame for a toast that
+        // is only standing there.
+        if let Some(due) = self.toasts.next_due() {
+            tx.wake_at(due);
+        }
+        changed
+    }
+
+    /// Opens the editor on `kind` for the row the keyboard is on, or on a new
+    /// draft. One editor per surface: the pencil, the inspector's Edit and
+    /// `Ctrl+E` all land here, so they open the same draft. The keyboard goes
+    /// to Name, the first field, and not to the header's close.
+    pub fn open_editor(&mut self, kind: forms::EditorKind, tx: &mut Tx) {
+        match self.single_selected().cloned() {
+            Some(row) => self.open_editor_for(&row.id, kind, tx),
+            None => self.open_editor_for_new(kind, tx),
+        }
+    }
+
+    /// Opens the editor on a blank draft: Add, whatever is selected.
+    pub fn open_editor_for_new(&mut self, kind: forms::EditorKind, tx: &mut Tx) {
+        self.form = forms::ConfigForm::blank();
+        self.editor = Some(kind);
+        self.committing = false;
+        self.row_menu = None;
+        self.inspector_more = false;
+        forms::ConfigForm::focus_field("name", tx);
+    }
+
+    /// Opens the editor for one named row, whichever surface asked.
+    pub fn open_editor_for(&mut self, id: &str, kind: forms::EditorKind, tx: &mut Tx) {
+        let Some(row) = self.row(id).cloned() else {
+            return;
+        };
+        self.form = forms::ConfigForm::prefilled(&row);
+        self.editor = Some(kind);
+        self.committing = false;
+        self.row_menu = None;
+        self.inspector_more = false;
+        forms::ConfigForm::focus_field("name", tx);
+    }
+
+    /// Whether a modal dialog is open: the editor, a confirm or the sheet.
+    /// Everything behind one is inert, so nothing back there may wear the
+    /// one accent fill: the modal's own primary is the primary on screen.
+    pub fn modal_open(&self) -> bool {
+        self.editor.is_some() || self.confirm.is_some() || self.sheet
+    }
+
+    /// Closes the editor without committing. Nothing was written, so nothing
+    /// is said: the library is exactly as it was.
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+        self.committing = false;
+        self.form.commit_error = None;
+    }
+
+    /// The dialog's commit: the draft goes to the worker, and the dialog
+    /// closes only when the reply says the write landed.
+    pub fn commit_editor(&mut self) {
+        if self.committing {
+            return;
+        }
+        let lan = manyproxy_core::requires_lan_confirm(self.form.bind.text.trim());
+        if lan {
+            // The same confirm every other LAN path uses: it names the config
+            // and the address, and Cancel commits nothing.
+            let name = if self.form.name.text.trim().is_empty() {
+                "This config".to_owned()
+            } else {
+                self.form.name.text.trim().to_owned()
+            };
+            self.confirm = Some(Confirm::LanCommit {
+                name,
+                bind: self.form.bind.text.trim().to_owned(),
+            });
+            return;
+        }
+        self.send_commit();
+    }
+
+    /// Sends the draft to the worker. The reply decides whether the dialog
+    /// closes.
+    pub fn send_commit(&mut self) {
+        if self.committing {
+            return;
+        }
+        self.committing = true;
+        self.form.commit_error = None;
+        match self.form.baseline.clone() {
+            Some(baseline) => {
+                let patch = self.form.as_patch_vs(&baseline);
+                self.send(Job::Update {
+                    id: baseline.id,
+                    patch,
+                });
+            }
+            None => self.send(Job::Add {
+                input: self.form.as_new(),
+            }),
+        }
+    }
+
+    /// Shows or hides the engine's own words behind the button that asks.
+    pub fn toggle_engine_words(&mut self) {
+        if let Some(error) = &mut self.form.commit_error {
+            error.revealed = !error.revealed;
+        }
+    }
+
+    /// Shows one toast. A `ToastSpec` with a key replaces the toast holding
+    /// it, so a repeated story is one line and not a stack. A toast queues
+    /// here and mounts on the stack when the frame's clock next polls, so
+    /// every timer runs on the one clock.
+    pub fn toast(&mut self, spec: ToastSpec) {
+        self.toasts.push(spec);
+    }
+
+    /// Closes one toast, by the id the stack gave it.
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.dismiss(id);
+    }
+
+    /// Shows or hides the engine's own words on one toast, behind the button
+    /// that asked for them.
+    pub fn toggle_toast_engine_words(&mut self, id: u64) {
+        if self.toasts.is_revealed(id) {
+            self.toasts.conceal(id);
+        } else {
+            self.toasts.reveal(id);
+        }
+    }
+
+    /// Runs one toast action. Undo puts its rows back and the toast that
+    /// offered it goes with its rows; the rest name a verb the app already
+    /// has. `key` is the action's own id, so a test can name the control.
+    pub fn run_toast_action(&mut self, run: forms::ToastRun, tx: &mut Tx) {
+        match run {
+            forms::ToastRun::Undo { batch } => {
+                if let Some(rows) = self.toasts.take_undo(batch) {
+                    self.send(Job::Restore { batch, rows });
+                }
+            }
+            forms::ToastRun::UsePort { id, port } => {
+                self.send(Job::UsePort { id, port });
+            }
+            forms::ToastRun::Retry { verb } => {
+                self.retry_verb(verb);
+                tx.request_poll();
+            }
+            forms::ToastRun::Open { surface } => {
+                self.open_surface(surface, tx);
+            }
+        }
+    }
+
+    /// Re-runs a verb a failed toast offered to retry.
+    fn retry_verb(&mut self, verb: &'static str) {
+        match verb {
+            "test" => self.batch(BatchVerb::Test),
+            "start" => self.batch(BatchVerb::Start),
+            _ => {}
+        }
+    }
+
+    /// Opens the surface a failed toast named.
+    fn open_surface(&mut self, surface: &'static str, tx: &mut Tx) {
+        match surface {
+            "endpoint" => self.open_editor(forms::EditorKind::Endpoint, tx),
+            "config" => self.open_editor(forms::EditorKind::Config, tx),
+            _ => {}
+        }
+    }
 }
 
 /// The kit for a mode, built once per mode: the palette's tones set on the
@@ -1567,7 +1990,8 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let panes = app.poll_panes(now, tx);
     let columns = app.poll_columns(now, tx);
     let engine = app.poll_engine(now, tx);
-    panes || columns || engine
+    let toasts = app.poll_toasts(now, tx);
+    panes || columns || engine || toasts
 }
 
 /// Keys the focused control did not take: the kit's sidebar chord, the
@@ -1614,6 +2038,23 @@ fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Ctrl+. stops a running probe batch.
     if ev.key == rune::Key::Command('.') && !ev.mods.shift {
         app.stop_testing();
+        return true;
+    }
+    // Ctrl+E and Ctrl+Shift+E open the one editor: the endpoint's own draft,
+    // or the whole config's. Both are ignored while a modal is open, which the
+    // modal's own trap already enforces.
+    if ev.is_command('e') {
+        let kind = if ev.mods.shift {
+            EditorKind::Config
+        } else {
+            EditorKind::Endpoint
+        };
+        app.open_editor(kind, tx);
+        return true;
+    }
+    // Ctrl+N opens a blank draft.
+    if ev.is_command('n') && !ev.mods.shift {
+        app.open_editor_for_new(EditorKind::Config, tx);
         return true;
     }
     false
@@ -1827,6 +2268,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             generation,
             result,
             running,
+            next_port,
         } => {
             if app.fence.get(&id) != Some(&generation) {
                 return false;
@@ -1834,10 +2276,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             let name = app
                 .row(&id)
                 .map_or_else(|| id.clone(), |row| row.name.clone());
-            app.notice = Some(match result {
+            app.notice = Some(match &result {
                 Ok(()) => Notice::Info(format!("{name} started")),
+                // The status line keeps the engine's words for the reader
+                // who wants them; the toast is where §Copy's shape lives.
                 Err(error) => Notice::Error(format!("{name}: {error}")),
             });
+            // A start that lands is the mark's colour and nothing louder: no
+            // toast on success. A refusal speaks once, and stays to be read.
+            if let (Err(error), Some(row)) = (&result, app.row(&id).cloned()) {
+                app.toast(start_failure(&row, error, next_port));
+            }
             set_running(app, &id, running);
             app.sync();
             true
@@ -1891,6 +2340,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 .selected_ids()
                 .iter()
                 .any(|id| gone.contains(id.as_str()));
+            // The rows as they were, for the Undo: taken before they go.
+            let removed_rows: Vec<ProxyConfig> = app
+                .rows
+                .iter()
+                .filter(|row| gone.contains(row.id.as_str()))
+                .cloned()
+                .collect();
             app.rows.retain(|row| !gone.contains(row.id.as_str()));
             for id in &removed_ids {
                 app.running.remove(id);
@@ -1898,10 +2354,21 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             if selected_removed {
                 app.reset_table_selection();
             }
+            // The status line keeps core's own sentence; the toast is the
+            // product speaking, so it says the count in the catalogue's
+            // voice. A delete is immediate, and one that can be undone says
+            // so: the removed rows ride the toast for exactly its lifetime.
             app.notice = Some(Notice::Info(manyproxy_core::bulk_delete_result_message(
                 &removed_names,
                 &failed,
             )));
+            let spec = if removed_rows.is_empty() {
+                ToastSpec::error(delete_words(&removed_names, &failed))
+            } else {
+                let batch = app.toasts.next_batch();
+                ToastSpec::success(delete_words(&removed_names, &failed)).undo(batch, removed_rows)
+            };
+            app.toast(spec);
             app.sync();
             true
         }
@@ -1969,6 +2436,214 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.notice = Some(Notice::Info("Stopping the test.".to_owned()));
             true
         }
+        Msg::Added { result, lan } => {
+            app.committing = false;
+            match result {
+                Ok(row) => {
+                    let name = row.name.clone();
+                    app.editor = None;
+                    app.rows.push(row.clone());
+                    app.sync();
+                    app.table.select(row_key(&row.id));
+                    app.cursor_moved();
+                    let words = if lan {
+                        format!("{name} added \u{b7} LAN-visible; starting it asks first")
+                    } else {
+                        format!("{name} added")
+                    };
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
+                    true
+                }
+                Err(error) => {
+                    // The dialog stays open with the failure on its field.
+                    app.form.commit_error = Some(forms::FormError {
+                        field: field_of(&error),
+                        message: format!("The config was not added: {}.", store_words(&error)),
+                        engine_words: Some(error.to_string()),
+                        revealed: false,
+                    });
+                    true
+                }
+            }
+        }
+        Msg::Updated {
+            id,
+            result,
+            restart,
+        } => {
+            app.committing = false;
+            match result {
+                Ok(row) => {
+                    app.editor = None;
+                    // The table shows what the store holds. A rolled-back
+                    // restart put the previous row back, and so does a
+                    // stranded one whose rollback reached the store; only a
+                    // rollback the store refused leaves the new row stored.
+                    let stored = match restart {
+                        Restart::RolledBack(_)
+                        | Restart::Stranded {
+                            rollback: RollbackFailure::WrittenNotStarted(_),
+                            ..
+                        } => app.row(&id).cloned(),
+                        _ => None,
+                    }
+                    .unwrap_or(row);
+                    let name = stored.name.clone();
+                    if let Some(slot) = app.rows.iter_mut().find(|other| other.id == id) {
+                        *slot = stored.clone();
+                    }
+                    app.sync();
+                    match restart {
+                        // The row was not serving, and is not now: the save
+                        // is the whole story.
+                        Restart::NotServing => {
+                            app.notice = Some(Notice::Info(format!("{name} saved")));
+                            app.toast(ToastSpec::success(format!("{name} saved")));
+                        }
+                        Restart::Restarted => {
+                            set_running(app, &id, true);
+                            let words = format!("{name} saved \u{b7} restarted to apply");
+                            app.notice = Some(Notice::Info(words.clone()));
+                            app.toast(ToastSpec::success(words));
+                        }
+                        // The engine refused the new settings; the previous
+                        // ones are back in the store and serving again.
+                        Restart::RolledBack(refused) => {
+                            set_running(app, &id, true);
+                            let words = crate::forms::engine_words(&refused);
+                            app.notice = Some(Notice::Error(format!(
+                                "{name} did not restart on the new settings"
+                            )));
+                            app.toast(
+                                ToastSpec::error(format!(
+                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings are back, and serving."
+                                ))
+                                .detail(words)
+                                .action(
+                                    "toast-edit-config",
+                                    "Edit config",
+                                    forms::ToastRun::Open { surface: "config" },
+                                ),
+                            );
+                        }
+                        // The new settings did not start, and neither did
+                        // the previous ones: the store holds the settings
+                        // that worked, and nothing serves.
+                        Restart::Stranded {
+                            refused,
+                            rollback: RollbackFailure::WrittenNotStarted(error),
+                        } => {
+                            set_running(app, &id, false);
+                            let words = crate::forms::engine_words(&refused);
+                            app.notice = Some(Notice::Error(format!(
+                                "{name} did not restart on the new settings"
+                            )));
+                            app.toast(
+                                ToastSpec::error(format!(
+                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings are kept, but could not be started either: {error}. The row is not serving."
+                                ))
+                                .detail(words)
+                                .action(
+                                    "toast-edit-config",
+                                    "Edit config",
+                                    forms::ToastRun::Open { surface: "config" },
+                                ),
+                            );
+                        }
+                        // The new settings did not start, and the previous
+                        // ones could not be written back: the store holds the
+                        // new settings, and nothing serves.
+                        Restart::Stranded {
+                            refused,
+                            rollback: RollbackFailure::NotWritten(error),
+                        } => {
+                            set_running(app, &id, false);
+                            let words = crate::forms::engine_words(&refused);
+                            app.notice = Some(Notice::Error(format!(
+                                "{name} did not restart on the new settings"
+                            )));
+                            app.toast(
+                                ToastSpec::error(format!(
+                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings could not be put back: {error}. The new settings are saved, and the row is not serving."
+                                ))
+                                .detail(words)
+                                .action(
+                                    "toast-edit-config",
+                                    "Edit config",
+                                    forms::ToastRun::Open { surface: "config" },
+                                ),
+                            );
+                        }
+                    }
+                    true
+                }
+                Err(error) => {
+                    let name = app
+                        .row(&id)
+                        .map_or_else(|| "The config".to_owned(), |row| row.name.clone());
+                    app.form.commit_error = Some(forms::FormError {
+                        field: field_of(&error),
+                        message: format!("{name} was not saved: {}.", store_words(&error)),
+                        engine_words: Some(error.to_string()),
+                        revealed: false,
+                    });
+                    true
+                }
+            }
+        }
+        Msg::Restored { batch, result } => {
+            // The offer is spent whichever way the write went: its toast goes.
+            app.toasts.close_undo(batch);
+            match result {
+                Ok(rows) => {
+                    let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
+                    app.rows.extend(rows);
+                    app.sync();
+                    app.notice = Some(Notice::Info(restore_words(&names, names.len())));
+                    app.toast(ToastSpec::success(restore_words(&names, names.len())));
+                }
+                Err(error) => {
+                    app.toast(
+                        ToastSpec::error(format!(
+                            "The delete could not be undone: {}.",
+                            store_words(&error)
+                        ))
+                        .detail(error.to_string()),
+                    );
+                }
+            }
+            true
+        }
+        Msg::PortChanged { id, result } => {
+            match result {
+                Ok(row) => {
+                    let name = row.name.clone();
+                    let port = row.port;
+                    if let Some(slot) = app.rows.iter_mut().find(|other| other.id == id) {
+                        *slot = row.clone();
+                    }
+                    app.sync();
+                    // The row was stopped when the port was found taken, so
+                    // the move is not a restart: it is the start that was
+                    // asked for, on the port that is free.
+                    app.notice = Some(Notice::Info(format!(
+                        "{name} moved to port {port} \u{b7} starting"
+                    )));
+                    app.start(row);
+                }
+                Err(error) => {
+                    app.toast(
+                        ToastSpec::error(format!(
+                            "The port could not be changed: {}.",
+                            store_words(&error)
+                        ))
+                        .detail(error.to_string()),
+                    );
+                }
+            }
+            true
+        }
     }
 }
 
@@ -1990,6 +2665,37 @@ fn set_running(app: &mut App, id: &str, running: bool) {
 /// The kit keys a row by its element key, `row-{id}`; state tracks the domain id.
 fn row_key(id: &str) -> String {
     format!("row-{id}")
+}
+
+/// The whole of `row` as a patch: what a rolled-back restart writes back.
+fn patch_of(row: &ProxyConfig) -> ConfigPatch {
+    ConfigPatch {
+        name: Some(row.name.clone()),
+        protocol: Some(row.protocol.clone()),
+        params: Some(row.params.clone()),
+        group: Some(row.group.clone()),
+        bind_ip: Some(row.bind_ip.clone()),
+        port: Some(row.port.to_string()),
+    }
+}
+
+/// The field a failed write names, so the dialog can put the message on
+/// it. A failure that belongs to no field reads as `None` and the dialog
+/// shows it at its foot.
+fn field_of(error: &StoreError) -> Option<&'static str> {
+    crate::dialog::field_error_target(error).map(|(field, _)| field)
+}
+
+/// The store's failure at the user's level: the first clause, without the
+/// field prefix the store prints for a log.
+fn store_words(error: &StoreError) -> String {
+    match error {
+        StoreError::Invalid(errors) => errors
+            .first()
+            .map(|first| first.message.clone())
+            .unwrap_or_else(|| "the store refused it".to_owned()),
+        other => other.to_string(),
+    }
 }
 
 fn domain_id(key: &str) -> &str {

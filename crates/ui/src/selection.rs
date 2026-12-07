@@ -116,7 +116,10 @@ impl App {
     /// so a press below the band is below the last row whenever the band ends
     /// inside the table.
     pub fn clear_on_chrome_press(&mut self, press: &PointerEvent, button: PointerButton) {
-        if button != PointerButton::Primary {
+        // A press the toast region claimed is the toast's, not the table's:
+        // the region is painted above and its observer ran first.
+        let on_toast = std::mem::take(&mut self.press_on_toast);
+        if button != PointerButton::Primary || on_toast {
             return;
         }
         let inside = press.x >= 0.0 && press.x <= press.w && press.y >= 0.0 && press.y <= press.h;

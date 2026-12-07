@@ -344,12 +344,16 @@ fn console_close_and_inspector_close_return_focus_to_the_table() {
         "closing the console lands focus on the table"
     );
 
+    // A control inside the inspector takes the keyboard. The Edit button now
+    // opens a modal, which owns every key, so Test stands in as the control:
+    // it sends a probe and leaves the pane as it is.
     let (x, y) = rt
-        .find("inspector-edit-endpoint")
+        .find("inspector-test")
         .expect("a control in the inspector");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.editor.is_none(), "no modal opened");
     rt.key(ctrl_i());
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.inspector.is_open());

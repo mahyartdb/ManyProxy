@@ -488,21 +488,42 @@ fn exactly_one_element_is_filled_with_the_accent() {
         rt.frame(1.0 / 60.0);
     }
     let accent = kit(true).c.bg_accent;
-    let filled: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| {
-            e.fill.a >= 0.999
-                && e.fill.r == accent.r
-                && e.fill.g == accent.g
-                && e.fill.b == accent.b
-        })
-        .map(|e| e.key.clone().unwrap_or_else(|| e.path.clone()))
-        .collect();
+    let accent_filled = |rt: &Runtime<App>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                e.fill.a >= 0.999
+                    && e.fill.r == accent.r
+                    && e.fill.g == accent.g
+                    && e.fill.b == accent.b
+            })
+            .map(|e| e.key.clone().unwrap_or_else(|| e.path.clone()))
+            .collect()
+    };
+    let filled = accent_filled(&rt);
     assert_eq!(
         filled.len(),
         1,
         "exactly one element is filled with the accent: {filled:?}"
+    );
+    assert_eq!(
+        filled[0], "start-stop",
+        "and it is the one primary on screen"
+    );
+
+    // A dialog's commit is the primary on screen. The shell behind a modal is
+    // inert, and its Start must not keep the accent under it.
+    let mut rt = runtime_at((1100.0, 720.0));
+    seed_running(&mut rt);
+    rt.update(|app, tx| app.open_editor_for_new(crate::EditorKind::Config, tx));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let filled = accent_filled(&rt);
+    assert_eq!(
+        filled,
+        ["config-commit"],
+        "with a dialog open its commit is the one accent fill: {filled:?}"
     );
 }
 

@@ -55,10 +55,10 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
         .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
-/// The band: the title, the library total, and the Columns sheet's entry
-/// point. The contract's `N of M` is the filtered count and belongs to the
-/// filter row; until that lands the band carries the total. Search, Import,
-/// Add and the palette anchor arrive with their tasks.
+/// The band: the title, the library total, the Columns sheet's entry point
+/// and Add. The contract's `N of M` is the filtered count and belongs to the
+/// filter row; until that lands the band carries the total. Search, Import
+/// and the palette anchor arrive with their tasks.
 fn band(app: &App, kit: &'static Kit) -> Toolbar {
     let total = app.rows.len();
     Toolbar::new()
@@ -72,6 +72,15 @@ fn band(app: &App, kit: &'static Kit) -> Toolbar {
             .key("shown-count")
             .font(kit.ty.ui)
             .color(kit.c.text_muted),
+        )
+        .trailing(
+            Button::new("Add")
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(|app: &mut App, tx| {
+                    app.open_editor_for_new(crate::EditorKind::Config, tx)
+                })
+                .build(kit)
+                .key("add-action"),
         )
         .trailing(
             Button::new("Columns")

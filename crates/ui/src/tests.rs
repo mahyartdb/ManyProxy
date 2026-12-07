@@ -56,8 +56,14 @@ struct Harness {
 
 impl Harness {
     fn new(store: Store) -> Harness {
-        let (job_tx, jobs) = mpsc::channel();
         let (engine, _) = EngineController::fake();
+        Harness::with_engine(store, engine)
+    }
+
+    /// A harness over `store` whose engine a test holds the fake handle of,
+    /// so it can make one Start refuse.
+    fn with_engine(store: Store, engine: EngineController) -> Harness {
+        let (job_tx, jobs) = mpsc::channel();
         let mut worker = Worker::new(engine);
         worker.library = Some(Ok(store));
         let env = Env {
@@ -1072,3 +1078,6 @@ mod inspector_tests;
 
 #[path = "tests_engine.rs"]
 mod engine_tests;
+
+#[path = "tests_dialog.rs"]
+mod dialog_tests;

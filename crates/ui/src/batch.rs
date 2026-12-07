@@ -102,9 +102,15 @@ impl App {
 
     /// Opens the destructive confirm for the selected set. The dialog names
     /// every row and the count; Cancel removes none.
+    /// The batch bar's Delete. Two or more rows confirm, naming every one;
+    /// one row is immediate, with Undo on the toast the reply shows.
     pub fn confirm_delete(&mut self) {
         let ids = self.selected_ids();
         if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            self.delete_rows(ids);
             return;
         }
         let names: Vec<String> = ids

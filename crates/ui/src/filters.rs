@@ -221,7 +221,14 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         )
         .child(
             Button::new(action)
-                .variant(ButtonVariant::Submit)
+                // Behind a modal the shell is inert, and its Start is no
+                // longer the primary on screen: the modal's commit is, and
+                // only one element wears the accent.
+                .variant(if app.modal_open() {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Submit
+                })
                 .on_press(|app: &mut App| app.primary())
                 .build(kit)
                 .key("start-stop"),
