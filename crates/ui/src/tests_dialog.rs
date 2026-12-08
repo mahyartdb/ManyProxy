@@ -33,7 +33,7 @@ fn runtime_at(size: (f32, f32)) -> Runtime<App> {
 }
 
 /// The element keyed `key`, as the tree reports it this frame.
-fn element(rt: &Runtime<App>, key: &str) -> rune::runtime::ElementInfo {
+pub(super) fn element(rt: &Runtime<App>, key: &str) -> rune::runtime::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
@@ -81,14 +81,14 @@ fn reveal(rt: &mut Runtime<App>, key: &str) {
 }
 
 /// Whether the element keyed `key` is built and not leaving.
-fn built(rt: &Runtime<App>, key: &str) -> bool {
+pub(super) fn built(rt: &Runtime<App>, key: &str) -> bool {
     rt.elements()
         .iter()
         .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
 /// The texts under an element key, in tree order.
-fn texts_under(rt: &Runtime<App>, key: &str) -> Vec<String> {
+pub(super) fn texts_under(rt: &Runtime<App>, key: &str) -> Vec<String> {
     rt.elements()
         .into_iter()
         .filter(|e| !e.exiting && e.path.split('/').any(|segment| segment == key))
@@ -219,7 +219,7 @@ fn editor_dialog(rt: &Runtime<App>) -> Option<rune::runtime::ElementInfo> {
 }
 
 /// How many dialogs are on screen, not leaving.
-fn dialogs(rt: &Runtime<App>) -> usize {
+pub(super) fn dialogs(rt: &Runtime<App>) -> usize {
     rt.elements()
         .iter()
         .filter(|e| e.role == "dialog" && !e.exiting)
@@ -1410,7 +1410,7 @@ fn an_error_has_three_sentences_and_a_button() {
 }
 
 /// The toast's own words, as the tree reports them.
-fn toast_words(rt: &Runtime<App>) -> String {
+pub(super) fn toast_words(rt: &Runtime<App>) -> String {
     rt.elements()
         .into_iter()
         .filter(|e| !e.exiting && e.path.contains("toast-"))

@@ -48,7 +48,130 @@ pub const SCENES: &[Scene] = &[
     ("config-error", scene_config_error),
     ("toast-failure", scene_toast_failure),
     ("toast-success", scene_toast_success),
+    ("first-run", scene_first_run),
+    ("first-run-no-engine", scene_first_run_no_engine),
+    ("emptied", scene_emptied),
+    ("import-preview", scene_import_preview),
+    ("subscriptions", scene_subscriptions),
 ];
+
+/// First run: a library that has never held a config, and the engine beside
+/// the app. The plate carries the lesson and the paste field.
+fn scene_first_run(app: &mut App) {
+    scene_empty(app);
+    app.engine = crate::Engine::Ready;
+    // The plate stands only once the worker has read the library: the reply's
+    // clock is what says so, so the scene seeds one, as every scene that
+    // shows a relative figure does.
+    app.now = Some(now_unix());
+}
+
+/// The same plate with the engine missing: the engine line is the stop tone
+/// and names the folder, with the one action that fixes it.
+fn scene_first_run_no_engine(app: &mut App) {
+    scene_empty(app);
+    app.now = Some(now_unix());
+    app.engine = crate::Engine::Missing {
+        binary: "mihomo.exe".to_owned(),
+        searched: "C:\\Tools\\ManyProxy\\".to_owned(),
+    };
+}
+
+/// Emptied: the user deleted their last config in this session. The same
+/// plate without the lesson, the promise or the hint.
+fn scene_emptied(app: &mut App) {
+    scene_first_run(app);
+    app.ever_had_configs = true;
+}
+
+/// The import preview over the table: two picked files and a typed link, one
+/// line that did not parse. The files are named by their basenames.
+fn scene_import_preview(app: &mut App) {
+    use crate::forms::import::{Intake, Preview};
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    app.preview = Some(Preview::read(Intake {
+        text: "vless://11111111-2222-4333-8444-555555555555@a.example.com:443#typed\nopenvpn://user:pw@vpn.example.com".to_owned(),
+        files: vec![
+            std::path::PathBuf::from("C:\\Users\\ada\\Downloads\\home.conf"),
+            std::path::PathBuf::from("team-links.txt"),
+        ],
+    }));
+}
+
+/// The subscription manager over the table: a blank draft on top, three
+/// sources under it. One is fresh, one has never refreshed, one failed.
+fn scene_subscriptions(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    app.now = Some(now_unix());
+    let now = now_unix();
+    let sub = |id: &str,
+               label: &str,
+               url: &str,
+               group: &str,
+               last: Option<i64>,
+               error: Option<&str>,
+               auto: bool,
+               every: i64| {
+        Subscription {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            url: Secret::new(url),
+            group: group.to_owned(),
+            auto_refresh: auto,
+            last_refresh_at: last,
+            last_error: error.map(str::to_owned),
+            failures: Vec::new(),
+            interval_secs: every,
+            quota_used: None,
+            quota_total: None,
+            quota_expire: None,
+        }
+    };
+    // The failed source carries the transport's own words for an `https://`
+    // URL, built the way the worker builds them, so the scene shows what the
+    // product really says and not a hand-written stand-in.
+    let refused = crate::update::FetchError::Unsupported("https".to_owned()).message();
+    app.subscriptions = vec![
+        sub(
+            "1",
+            "Northwind",
+            "https://northwind.example.com/sub?token=SECRET-1",
+            "work",
+            Some(now - 3_600),
+            None,
+            true,
+            86_400,
+        ),
+        sub(
+            "2",
+            "Contoso",
+            "https://user:pw@contoso.example.net:8443/feed",
+            "personal",
+            None,
+            None,
+            true,
+            3_600,
+        ),
+        sub(
+            "3",
+            "Fabrikam",
+            "https://fabrikam.example.org/list.txt",
+            "work",
+            Some(now - 90_000),
+            Some(&refused),
+            false,
+            604_800,
+        ),
+    ];
+    for row in app.rows.iter_mut().take(3) {
+        row.subscription_id = Some("1".to_owned());
+    }
+    app.sub_form = crate::forms::SubForm::blank();
+    app.subscriptions_open = true;
+    app.sync();
+}
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
     ProxyConfig {

@@ -8,7 +8,7 @@
 //! or Clear.
 
 use manyproxy_core::{lan_confirm_description, lan_confirm_text, ColumnLayout, LAN_CONFIRM_TITLE};
-use rune::{col, row, El};
+use rune::{col, row, text, El};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
 };
@@ -351,6 +351,122 @@ fn config_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     );
 }
 
+/// The import preview: what the files, or the paste with something wrong in
+/// it, will become. Its footer commits or cancels, and neither leaves a row
+/// behind: Cancel writes nothing, and the commit's own reply says what
+/// landed. The files are read again at the commit, so the counts the preview
+/// shows are what it read, and the toast after is what was written.
+fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mut Vec<El>) {
+    let mut body = col()
+        .key("import-preview-body")
+        .w_full()
+        .gap(12.0)
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .child(
+            text(preview.summary())
+                .key("import-preview-summary")
+                .role("status")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base),
+        );
+    if !preview.names.is_empty() {
+        body = body.child(
+            text(format!("Files: {}", preview.names.join(", ")))
+                .key("import-files")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+    }
+    if let Some(first) = &preview.first_failure {
+        body = body.child(
+            text(format!(
+                "{}. First: {first}.",
+                crate::forms::import::counted(
+                    preview.failures,
+                    "item did not parse and is skipped",
+                    "items did not parse and are skipped"
+                )
+            ))
+            .key("import-preview-failures")
+            .role("status")
+            .font(kit.ty.ui)
+            .color(crate::palette::tones(kit.dark).advisory_text[0])
+            .wrap(),
+        );
+    }
+    body = body.child(crate::dialog::dialog_footer(
+        kit,
+        "import",
+        "import-cancel",
+        "import-commit",
+        // A preview with nothing to add still takes the press: the commit
+        // writes nothing, says so, and the dialog stays for the reason.
+        true,
+        |app: &mut App| app.close_import_preview(),
+        |app: &mut App| app.commit_import_preview(),
+    ));
+    dialog(
+        Dialog::new("import-dialog", "Import configs")
+            .open(true)
+            .description(
+                "Check what was found before it joins the library. Each config is added stopped.",
+            )
+            .width(460.0)
+            .fit()
+            .on_close(|app: &mut App| app.close_import_preview())
+            .child(body),
+        kit,
+        layer,
+    );
+}
+
+/// The subscription manager: the form on top, every source under it. The
+/// footer's commit adds the source the form describes, or saves the one it
+/// edits. The body scrolls inside; the footer stays pinned.
+fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
+    let editing = app.sub_form.baseline.is_some();
+    let body = app
+        .sub_form
+        .element(app, kit)
+        .w_full()
+        // The form scrolls inside and the footer stays pinned under it, as
+        // the config editor's does: the body takes what the footer leaves.
+        .grow(1.0)
+        .min_h(0.0)
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .child(crate::dialog::dialog_footer(
+            kit,
+            if editing {
+                "subscription-edit"
+            } else {
+                "subscriptions"
+            },
+            "sub-cancel",
+            "sub-commit",
+            app.sub_form.can_commit(),
+            |app: &mut App| app.close_subscriptions(),
+            |app: &mut App| app.commit_subscription(),
+        ));
+    dialog(
+        Dialog::new(
+            "subscriptions-dialog",
+            if editing {
+                "Edit subscription"
+            } else {
+                "Add subscription"
+            },
+        )
+        .open(true)
+        .description("A source of configs that refreshes from a URL.")
+        .width(crate::forms::config::DIALOG_WIDTH)
+        .on_close(|app: &mut App| app.close_subscriptions())
+        .child(body),
+        kit,
+        layer,
+    );
+}
+
 /// Builds whichever dialogs `app` has open into the kit's overlay `layer`, and
 /// the toast region above them: a toast traps nothing, so it stays visible and
 /// inert under a dialog and its actions work when the dialog closes.
@@ -365,6 +481,12 @@ pub fn overlays(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     }
     if app.editor.is_some() {
         config_editor(app, kit, layer);
+    }
+    if let Some(preview) = &app.preview {
+        import_preview(preview, kit, layer);
+    }
+    if app.subscriptions_open {
+        subscriptions(app, kit, layer);
     }
     match &app.confirm {
         Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),

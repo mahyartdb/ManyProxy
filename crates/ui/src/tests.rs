@@ -1081,3 +1081,6 @@ mod engine_tests;
 
 #[path = "tests_dialog.rs"]
 mod dialog_tests;
+
+#[path = "tests_import.rs"]
+mod import_tests;

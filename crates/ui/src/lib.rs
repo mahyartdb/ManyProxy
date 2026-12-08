@@ -10,6 +10,7 @@ mod console;
 mod dialog;
 mod engine_bar;
 mod filters;
+mod first_run;
 mod forms;
 mod inspector;
 mod mark;
@@ -17,6 +18,7 @@ mod nav;
 mod palette;
 mod scenes;
 mod selection;
+mod update;
 
 #[cfg(test)]
 pub(crate) use scenes::{
@@ -125,10 +127,25 @@ enum Job {
     Delete {
         ids: Vec<String>,
     },
-    /// Ask the sources named to refresh. Fetching lands with the import task;
-    /// this job exists so the UI proves it names only the scoped sources.
+    /// Ask the sources named to refresh: each is fetched off this thread and
+    /// its body comes back as an [`Job::ApplyRefresh`], so a slow or silent
+    /// host never holds a Start, a Stop or the engine poll behind it.
+    /// `expected` is the URL each was fetched from, and `running` the rows the
+    /// engine held when the user asked: see [`Job::ApplyRefresh`].
     RefreshSources {
         ids: Vec<String>,
+    },
+    /// A fetched body, for the worker to apply. The fetch itself ran on a
+    /// thread of its own; only this write touches the store and the engine.
+    ApplyRefresh {
+        /// The source the body was fetched for.
+        id: String,
+        /// The URL it was fetched from. A different current URL means the
+        /// source was edited while the fetch was in flight, and the body
+        /// belongs to the old address: it is dropped, never applied.
+        url: String,
+        /// The body, or the reason there is none.
+        fetched: Result<update::Fetched, String>,
     },
     /// Delete every stored probe result, for the inspector's Clear test
     /// results and the engine bar's menu.
@@ -139,6 +156,34 @@ enum Job {
     Poll,
     /// Ask the running probe batch to stop at its next row.
     StopTests,
+    /// Write what an intake parses to: the text and the files, read again at
+    /// the commit so what lands is what is on disk now. The reply carries the
+    /// store's own counts: a link that names a config the library already
+    /// has is a duplicate there, and never counted as imported.
+    Import {
+        intake: forms::import::Intake,
+    },
+    /// Add a subscription, unless the library already follows that URL.
+    AddSubscription {
+        label: String,
+        url: String,
+        group: String,
+        auto_refresh: bool,
+        interval_secs: i64,
+    },
+    /// Write a subscription's label, URL, group, switch and interval.
+    UpdateSubscription {
+        id: String,
+        label: String,
+        url: String,
+        group: String,
+        auto_refresh: bool,
+        interval_secs: i64,
+    },
+    /// Remove a subscription. Its configs stay in the library, unowned.
+    RemoveSubscription {
+        id: String,
+    },
     /// Write one new config. The reply carries the row the store made.
     Add {
         input: NewConfig,
@@ -224,9 +269,44 @@ enum Msg {
         removed_names: Vec<String>,
         failed: Vec<String>,
     },
+    /// The sources asked to refresh are being fetched; each one's own reply
+    /// follows with its body.
+    RefreshesStarted,
+    /// The sources a refresh finished for, and what each became. A source the
+    /// fetch could not reach keeps its last error, and the reply says why.
     Refreshed {
-        ids: Vec<String>,
+        /// Each source's outcome, by id. The worker fetched them one at a time
+        /// on threads of their own; the replies land as each body is applied.
+        id: String,
+        label: String,
+        /// `None` when the refresh landed; otherwise the reason, at the
+        /// user's level.
         error: Option<String>,
+        /// What the refresh changed, when it landed.
+        outcome: Option<forms::sub::RefreshSummary>,
+    },
+    /// An intake landed, or the store refused it. The counts are the store's:
+    /// a link that names a config the library already has is a duplicate.
+    Imported {
+        result: Result<ImportSummary, String>,
+    },
+    /// A subscription was added, or why it was not.
+    SubscriptionAdded {
+        result: Result<Subscription, String>,
+        /// A source for the same URL was already followed: nothing was added,
+        /// and this is the label it already goes by.
+        existing: Option<String>,
+    },
+    /// A subscription was written, or why it was not.
+    SubscriptionUpdated {
+        result: Result<Subscription, String>,
+    },
+    /// A subscription was removed, or why it was not. `removed` is false when
+    /// it was already gone.
+    SubscriptionRemoved {
+        id: String,
+        label: String,
+        result: Result<bool, String>,
     },
     HealthCleared {
         error: Option<String>,
@@ -295,6 +375,21 @@ enum RollbackFailure {
     /// The store holds the previous settings, and the engine refused to
     /// start them: the row is as it was, and nothing serves.
     WrittenNotStarted(String),
+}
+
+/// What one import wrote, as the store counted it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    /// The rows the store wrote.
+    pub imported: usize,
+    /// The ids of the rows the store wrote, so the table can show the first.
+    pub imported_ids: Vec<String>,
+    /// The links that named a config the library already had.
+    pub duplicates: usize,
+    /// The links that did not parse: the first reason, at the user's level,
+    /// and how many there were.
+    pub refused: Option<String>,
+    pub failed: usize,
 }
 
 /// What one poll brought back.
@@ -402,6 +497,10 @@ struct Worker {
     /// When this thread started, in Unix seconds: the origin the console's
     /// uptime is measured from. Read once, here, never in a view.
     started_at: i64,
+    /// The worker's own queue, so a fetch that ran on a thread of its own
+    /// hands its body back as a job. `None` in a test that drives `exec`
+    /// itself: there the test sends [`Job::ApplyRefresh`] by hand.
+    jobs: Option<Sender<Job>>,
     #[cfg(not(test))]
     reaped: bool,
 }
@@ -418,6 +517,7 @@ impl Worker {
             rings: std::collections::BTreeMap::new(),
             baselines: std::collections::BTreeMap::new(),
             started_at: manyproxy_core::now_unix(),
+            jobs: None,
             #[cfg(not(test))]
             reaped: false,
         }
@@ -583,13 +683,27 @@ impl Worker {
                     failed,
                 }
             }
-            Job::RefreshSources { ids } => Msg::Refreshed {
-                ids,
-                error: Some(
-                    "Subscription refresh arrives with the import task; no source was fetched."
-                        .to_owned(),
-                ),
-            },
+            // Each of these is a method of its own: a refresh spans two jobs
+            // and a thread, and a subscription write is three store calls.
+            Job::RefreshSources { ids } => self.start_refreshes(ids),
+            Job::ApplyRefresh { id, url, fetched } => self.apply_refresh(&id, &url, fetched),
+            Job::Import { intake } => self.import(intake),
+            Job::AddSubscription {
+                label,
+                url,
+                group,
+                auto_refresh,
+                interval_secs,
+            } => self.add_subscription(&label, &url, &group, auto_refresh, interval_secs),
+            Job::UpdateSubscription {
+                id,
+                label,
+                url,
+                group,
+                auto_refresh,
+                interval_secs,
+            } => self.update_subscription(&id, &label, &url, &group, auto_refresh, interval_secs),
+            Job::RemoveSubscription { id } => self.remove_subscription(&id),
             Job::ClearHealth => {
                 let cleared = self.store_mut().and_then(|store| {
                     store
@@ -624,6 +738,239 @@ impl Worker {
         match self.store_mut() {
             Ok(store) => Ok(store),
             Err(error) => Err(StoreError::Schema(error)),
+        }
+    }
+
+    /// The rows the engine holds, so a refresh leaves each one exactly as it
+    /// is: a serving row's params must not change under the engine's copy.
+    /// The engine already knows them; no store read is needed.
+    fn engine_running(&self) -> HashSet<String> {
+        self.engine.active_ids().into_iter().collect()
+    }
+
+    /// Starts a fetch for each source named, on a thread of its own. The
+    /// fetch takes up to the resolve deadline and the request timeout, and
+    /// it never runs on this thread: this thread owns the engine, and a Start
+    /// pressed while a host hangs must still land at once. Each body comes
+    /// back as an `ApplyRefresh` job. A source that cannot be read is
+    /// answered the same way, with the reason, so the others still go.
+    fn start_refreshes(&mut self, ids: Vec<String>) -> Msg {
+        for id in ids {
+            let fetched = match self.store_mut().and_then(|store| {
+                store
+                    .get_subscription(&id)
+                    .map_err(|error| error.to_string())
+            }) {
+                Ok(Some(sub)) => Ok(sub.url.expose().to_owned()),
+                Ok(None) => Err("That subscription is no longer in the library.".to_owned()),
+                Err(error) => Err(format!("The subscription could not be read: {error}")),
+            };
+            let jobs = self.jobs.clone();
+            match fetched {
+                Ok(url) => std::thread::spawn(move || {
+                    let fetched = update::fetch_subscription(&url).map_err(|error| error.message());
+                    if let Some(jobs) = jobs {
+                        let _ = jobs.send(Job::ApplyRefresh { id, url, fetched });
+                    }
+                }),
+                Err(reason) => std::thread::spawn(move || {
+                    if let Some(jobs) = jobs {
+                        let _ = jobs.send(Job::ApplyRefresh {
+                            id,
+                            url: String::new(),
+                            fetched: Err(reason),
+                        });
+                    }
+                }),
+            };
+        }
+        Msg::RefreshesStarted
+    }
+
+    /// Applies a fetched body to its source. A body fetched for one URL is
+    /// never applied to a source whose URL has changed since: the fetch
+    /// belonged to the old address. A failed fetch records the reason on the
+    /// source and leaves its members as they are.
+    fn apply_refresh(
+        &mut self,
+        id: &str,
+        url: &str,
+        fetched: Result<update::Fetched, String>,
+    ) -> Msg {
+        let label = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.get_subscription(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |sub| sub.label);
+        let refused = |error: String| Msg::Refreshed {
+            id: id.to_owned(),
+            label: label.clone(),
+            error: Some(error),
+            outcome: None,
+        };
+        let now = manyproxy_core::now_unix();
+        let store = match self.store_mut() {
+            Ok(store) => store,
+            Err(error) => return refused(error),
+        };
+        let current = match store.get_subscription(id) {
+            Ok(Some(sub)) => sub,
+            Ok(None) => {
+                return refused("That subscription is no longer in the library.".to_owned())
+            }
+            Err(error) => return refused(format!("The subscription could not be read: {error}")),
+        };
+        if current.url.expose() != url {
+            return refused(
+                "The subscription's URL was changed while it refreshed, so what was fetched was not applied.".to_owned(),
+            );
+        }
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                let _ = store.record_subscription_error(id, &error);
+                return refused(error);
+            }
+        };
+        let running = self.engine_running();
+        let store = match self.store_mut() {
+            Ok(store) => store,
+            Err(error) => return refused(error),
+        };
+        match store.refresh_with_body_running(id, &fetched.body, now, &running) {
+            Ok(outcome) => {
+                if let Some(error) = outcome.error {
+                    return refused(error);
+                }
+                if let Err(error) = store.set_subscription_quota(id, fetched.quota) {
+                    return refused(format!("The quota could not be saved: {error}"));
+                }
+                Msg::Refreshed {
+                    id: id.to_owned(),
+                    label,
+                    error: None,
+                    outcome: Some(forms::sub::RefreshSummary {
+                        added: outcome.added,
+                        updated: outcome.updated,
+                        removed: outcome.removed,
+                        failed: outcome.failures.len(),
+                    }),
+                }
+            }
+            Err(error) => refused(format!("The refresh could not be written: {error}")),
+        }
+    }
+
+    /// Writes what an intake parses to. The files are read here, at the
+    /// commit, so what lands is what is on disk now. The counts are the
+    /// store's: a link that names a config the library already has is a
+    /// duplicate, and never counted as imported.
+    fn import(&mut self, intake: forms::import::Intake) -> Msg {
+        let (batch, unreadable) = forms::import::parse(&intake);
+        let lines = forms::import::source_lines(&intake.text);
+        let refused = batch
+            .failures
+            .first()
+            .map(|failure| forms::import::refusal_reason(failure, &lines))
+            .or_else(|| {
+                unreadable
+                    .first()
+                    .map(|name| format!("{name} could not be read"))
+            });
+        let failed = batch.failures.len() + unreadable.len();
+        let outcome = self
+            .store_typed()
+            .and_then(|store| manyproxy_core::commit_batch(store, batch, ""));
+        Msg::Imported {
+            result: match outcome {
+                Ok(outcome) => Ok(ImportSummary {
+                    imported: outcome.imported,
+                    imported_ids: outcome.imported_ids,
+                    duplicates: outcome.duplicates,
+                    refused,
+                    failed,
+                }),
+                Err(error) => Err(format!(
+                    "The configs were not imported: {}.",
+                    store_words(&error)
+                )),
+            },
+        }
+    }
+
+    /// Adds a subscription. A URL the library already follows is not added
+    /// twice: the reply names the source it already goes by.
+    fn add_subscription(
+        &mut self,
+        label: &str,
+        url: &str,
+        group: &str,
+        auto_refresh: bool,
+        interval_secs: i64,
+    ) -> Msg {
+        let existing = self
+            .store_typed()
+            .and_then(|store| store.find_subscription_by_url(url));
+        match existing {
+            Ok(Some(existing)) => {
+                return Msg::SubscriptionAdded {
+                    result: Err(String::new()),
+                    existing: Some(existing.label),
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Msg::SubscriptionAdded {
+                    result: Err(store_words(&error)),
+                    existing: None,
+                };
+            }
+        }
+        let added = self.store_typed().and_then(|store| {
+            let sub = store.add_subscription(label, url, group, auto_refresh)?;
+            store.set_subscription_interval(&sub.id, interval_secs)
+        });
+        Msg::SubscriptionAdded {
+            result: added.map_err(|error| store_words(&error)),
+            existing: None,
+        }
+    }
+
+    /// Writes a subscription. The label, URL and group are one store write;
+    /// the switch and the interval are the store's own two, in that order.
+    fn update_subscription(
+        &mut self,
+        id: &str,
+        label: &str,
+        url: &str,
+        group: &str,
+        auto_refresh: bool,
+        interval_secs: i64,
+    ) -> Msg {
+        let result = self.store_typed().and_then(|store| {
+            store.update_subscription(id, label, url, group)?;
+            store.set_subscription_auto_refresh(id, auto_refresh)?;
+            store.set_subscription_interval(id, interval_secs)
+        });
+        Msg::SubscriptionUpdated {
+            result: result.map_err(|error| store_words(&error)),
+        }
+    }
+
+    /// Removes a subscription. Its configs stay in the library, unowned.
+    fn remove_subscription(&mut self, id: &str) -> Msg {
+        let label = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.get_subscription(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |sub| sub.label);
+        let result = self
+            .store_typed()
+            .and_then(|store| store.remove_subscription(id));
+        Msg::SubscriptionRemoved {
+            id: id.to_owned(),
+            label,
+            result: result.map_err(|error| store_words(&error)),
         }
     }
 
@@ -1247,6 +1594,37 @@ pub struct App {
     editor: Option<forms::EditorKind>,
     /// A commit is in flight; the dialog stays open until its reply lands.
     committing: bool,
+    /// The first-run plate: its paste field, and what the last paste became.
+    pub(crate) plate: first_run::Plate,
+    /// Whether the library has held a config in this session. The first-run
+    /// lesson shows only until one exists; after that an empty library is the
+    /// emptied plate. Nothing persists this across launches: the store does
+    /// not say whether a library has ever held a config.
+    ever_had_configs: bool,
+    /// Whether the plate has asked for the keyboard. It asks once, on the
+    /// first empty reply, so a later read never pulls it back.
+    plate_focus_asked: bool,
+    /// The import preview: the intake waiting for its commit, and what it
+    /// parses to. `None` when no preview is open.
+    pub(crate) preview: Option<forms::import::Preview>,
+    /// An import is on its way to the worker; a second press sends nothing.
+    importing: bool,
+    /// The subscription manager's draft. It lives here whether or not the
+    /// dialog is open, like the config form.
+    pub(crate) sub_form: forms::SubForm,
+    /// The subscription manager is open.
+    pub(crate) subscriptions_open: bool,
+    /// A subscription write is in flight.
+    sub_committing: bool,
+    /// Each source's share of the batch in flight, until the last one lands
+    /// and the batch is said in one toast.
+    pub(crate) refresh_results: Vec<forms::sub::RefreshResult>,
+    /// The ids of the sources with a refresh in flight, so a second press on
+    /// the same source joins the fetch that is running.
+    pub(crate) refreshing: HashSet<String>,
+    /// When the next due-subscription check runs, in seconds since start.
+    /// Only armed while the app polls: a scene or a test never auto-fetches.
+    due_check_at: Option<f64>,
     /// The toasts: what just happened, and what each one still offers.
     toasts: Toasts,
     /// Set by the toast region's press observer, which runs before the
@@ -1328,6 +1706,17 @@ impl App {
             form: forms::ConfigForm::blank(),
             editor: None,
             committing: false,
+            plate: first_run::Plate::default(),
+            ever_had_configs: false,
+            plate_focus_asked: false,
+            preview: None,
+            importing: false,
+            sub_form: forms::SubForm::blank(),
+            subscriptions_open: false,
+            sub_committing: false,
+            refresh_results: Vec::new(),
+            refreshing: HashSet::new(),
+            due_check_at: None,
             toasts: Toasts::default(),
             press_on_toast: false,
             jobs,
@@ -1956,9 +2345,214 @@ impl App {
         match surface {
             "endpoint" => self.open_editor(forms::EditorKind::Endpoint, tx),
             "config" => self.open_editor(forms::EditorKind::Config, tx),
+            "subscriptions" => self.open_subscriptions(None, tx),
             _ => {}
         }
     }
+}
+
+/// Every way in for configs that already exist somewhere else: a paste, a
+/// picked file, a dropped file, and the sources that bring them back.
+impl App {
+    /// The one door every import goes through. It reads the intake once to
+    /// decide what it is, and then does only that: a clean paste is written
+    /// at once, a file or a mixed paste opens the preview, a subscription
+    /// address opens the manager with the address filled in, and anything
+    /// else is refused with its reason. It never asks Add or Import.
+    pub fn intake(&mut self, intake: forms::import::Intake, tx: &mut Tx) {
+        use forms::import::Verdict;
+        if self.importing {
+            return;
+        }
+        match forms::import::decide(&intake) {
+            Verdict::Direct => self.send_import(intake),
+            Verdict::Preview => {
+                self.preview = Some(forms::import::Preview::read(intake));
+                tx.focus("import-commit", true);
+            }
+            Verdict::Subscription { url } => self.open_subscriptions(Some(url), tx),
+            Verdict::Refused { words } => {
+                let words = trim_sentence(&words).to_owned();
+                self.notice = Some(Notice::Error(words.clone()));
+                // The plate says what the paste did where the user is looking:
+                // the same sentence the toast carries, and it clears with the
+                // next keystroke.
+                self.plate.report = Some(first_run::Report {
+                    imported: 0,
+                    duplicates: 0,
+                    refused: Some(format!("{words}.")),
+                });
+                self.toast(ToastSpec::error(words));
+            }
+        }
+    }
+
+    /// A paste or a commit on its way to the worker.
+    fn send_import(&mut self, intake: forms::import::Intake) {
+        self.importing = true;
+        self.send(Job::Import { intake });
+    }
+
+    /// `Import a file or subscription`, the band's Import, and `Ctrl+O`: the
+    /// file picker. Its answer is an intake like any other, so a picked file
+    /// goes through the preview and never lands unseen.
+    pub fn browse_for_import(&mut self, tx: &mut Tx) {
+        tx.open_files(
+            rune::FileDialogOptions {
+                title: "Import configs".to_owned(),
+                ..Default::default()
+            },
+            |app: &mut App, answer, tx| match answer {
+                Ok(Some(paths)) if !paths.is_empty() => {
+                    app.intake(forms::import::Intake::files(paths), tx)
+                }
+                // Cancelled: nothing was picked, so nothing is said.
+                Ok(_) => {}
+                Err(error) => {
+                    let words = format!(
+                        "The file picker did not open: {error}. Paste the link, or drop the file on the window."
+                    );
+                    app.notice = Some(Notice::Error(words.clone()));
+                    app.toast(ToastSpec::error(words));
+                }
+            },
+        );
+    }
+
+    /// Cancel on the preview: it closes and no row is written.
+    pub fn close_import_preview(&mut self) {
+        self.preview = None;
+    }
+
+    /// Import on the preview. The intake goes to the worker and the dialog
+    /// stays until the reply: rows landed, so it closes; nothing did, so it
+    /// stays with the reason. A second press while one is on its way sends
+    /// nothing.
+    pub fn commit_import_preview(&mut self) {
+        if self.importing {
+            return;
+        }
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let intake = preview.intake.clone();
+        self.send_import(intake);
+    }
+
+    /// The subscription manager: a blank draft, or one over `sub`. With a
+    /// `url`, the draft starts on that address, as a paste of one asks.
+    pub fn open_subscriptions(&mut self, url: Option<String>, tx: &mut Tx) {
+        self.sub_form = forms::SubForm::blank();
+        if let Some(url) = url {
+            self.sub_form.url.replace_text(url);
+            // The address came from the user's paste, so it is theirs to see
+            // judged: a URL the policy refuses says so at once, not after a
+            // keystroke that never comes.
+            self.sub_form.touched = true;
+        }
+        self.subscriptions_open = true;
+        self.sub_committing = false;
+        self.row_menu = None;
+        self.inspector_more = false;
+        forms::sub::focus_field(tx);
+    }
+
+    /// The manager on one source: its fields read back from it.
+    pub fn edit_subscription(&mut self, sub: &Subscription) {
+        self.sub_form = forms::SubForm::prefilled(sub);
+        self.subscriptions_open = true;
+        self.sub_committing = false;
+    }
+
+    pub fn close_subscriptions(&mut self) {
+        self.subscriptions_open = false;
+        self.sub_committing = false;
+        self.sub_form.commit_error = None;
+    }
+
+    /// Add on the manager, or Save on one: the draft goes to the worker, and
+    /// the dialog closes only when the reply says the write landed.
+    pub fn commit_subscription(&mut self) {
+        if self.sub_committing || !self.sub_form.can_commit() {
+            return;
+        }
+        self.sub_committing = true;
+        self.sub_form.commit_error = None;
+        let form = &self.sub_form;
+        let label = form.effective_label();
+        let url = form.effective_url();
+        let group = form.effective_group();
+        let auto_refresh = form.auto_refresh;
+        let interval_secs = form.interval_secs;
+        match &form.baseline {
+            Some(sub) => self.send(Job::UpdateSubscription {
+                id: sub.id.clone(),
+                label,
+                url,
+                group,
+                auto_refresh,
+                interval_secs,
+            }),
+            None => self.send(Job::AddSubscription {
+                label,
+                url,
+                group,
+                auto_refresh,
+                interval_secs,
+            }),
+        }
+    }
+
+    /// Remove on the manager. Its configs stay in the library, so this is not
+    /// a delete and asks nothing.
+    pub fn remove_subscription(&mut self, id: &str) {
+        self.send(Job::RemoveSubscription { id: id.to_owned() });
+    }
+
+    /// The frame's poll for subscriptions that refresh themselves. Only a
+    /// subscription whose auto-refresh is on is ever fetched without a press,
+    /// and only while the app polls: a scene or a test never auto-fetches.
+    pub fn poll_subscriptions(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.polling {
+            return false;
+        }
+        let due = *self.due_check_at.get_or_insert(now);
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        // Core's own cadence for the due check.
+        self.due_check_at = Some(now + manyproxy_core::DUE_SUBSCRIPTION_TICK_SECS as f64);
+        // Due-ness is judged on the worker's clock, the one the last refresh
+        // was stamped with. Before the first reply there is no such clock, so
+        // nothing is judged due, and nothing fetches.
+        let Some(now_unix) = self.now else {
+            tx.wake_after(Duration::from_secs(
+                manyproxy_core::DUE_SUBSCRIPTION_TICK_SECS,
+            ));
+            return false;
+        };
+        let ids: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|sub| manyproxy_core::due_for_refresh_for(sub, now_unix))
+            .map(|sub| sub.id.clone())
+            .collect();
+        if ids.is_empty() {
+            tx.wake_after(Duration::from_secs(
+                manyproxy_core::DUE_SUBSCRIPTION_TICK_SECS,
+            ));
+            return false;
+        }
+        self.refresh_sources(ids);
+        true
+    }
+}
+
+/// Core's sentence without its trailing full stop, so the caller's sentence
+/// can end it once.
+fn trim_sentence(words: &str) -> &str {
+    words.trim().trim_end_matches('.')
 }
 
 /// The kit for a mode, built once per mode: the palette's tones set on the
@@ -1976,8 +2570,12 @@ fn kit(dark: bool) -> &'static Kit {
 /// Runs the engine off the UI thread and posts each reply back with `deliver`.
 fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
     let (jobs, queue) = mpsc::channel::<Job>();
+    // The worker's own handle on its queue: a fetch thread posts the body
+    // back through it, so the worker thread applies it between other jobs.
+    let own = jobs.clone();
     std::thread::spawn(move || {
         let mut worker = Worker::new(EngineController::production());
+        worker.jobs = Some(own);
         while let Ok(job) = queue.recv() {
             deliver(worker.exec(job));
         }
@@ -1990,8 +2588,9 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let panes = app.poll_panes(now, tx);
     let columns = app.poll_columns(now, tx);
     let engine = app.poll_engine(now, tx);
+    let subscriptions = app.poll_subscriptions(now, tx);
     let toasts = app.poll_toasts(now, tx);
-    panes || columns || engine || toasts
+    panes || columns || engine || subscriptions || toasts
 }
 
 /// Keys the focused control did not take: the kit's sidebar chord, the
@@ -2185,6 +2784,20 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.test_url = test_url;
             app.preset_names = preset_names;
             app.now = Some(now);
+            // Once a reply has brought a row, an empty library is one the
+            // user emptied, not a first run: the lesson does not show again.
+            // Nothing persists this across launches, because nothing in the
+            // store says whether a library has ever held a config.
+            if !app.rows.is_empty() {
+                app.ever_had_configs = true;
+            } else if !app.plate_focus_asked {
+                // The paste field has the keyboard when the plate opens: the
+                // first thing a new user does is paste, and the field is where
+                // the paste lands. Asked once, on the first empty reply, so a
+                // later read never pulls the keyboard back from the table.
+                app.plate_focus_asked = true;
+                _tx.focus("first-run-paste", false);
+            }
             app.restore_panes(panes);
             app.sync();
             // A reply lands whole: the sparkline draws, it never animates.
@@ -2372,12 +2985,213 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.sync();
             true
         }
-        Msg::Refreshed { ids, error } => {
-            app.notice = Some(match error {
-                Some(error) => Notice::Error(error),
-                None if ids.len() == 1 => Notice::Info("Refreshed 1 source".to_owned()),
-                None => Notice::Info(format!("Refreshed {} sources", ids.len())),
+        Msg::RefreshesStarted => {
+            // Nothing changed on screen yet: each source's own reply is
+            // what shows. The poll keeps running so the body's job lands.
+            false
+        }
+        Msg::Refreshed {
+            id,
+            label,
+            error,
+            outcome,
+        } => {
+            app.refreshing.remove(&id);
+            // One refresh, one story: a batch over several sources is said
+            // once, when the last of them lands, and never one toast each.
+            app.refresh_results.push(forms::sub::RefreshResult {
+                label,
+                error,
+                outcome,
             });
+            if app.refreshing.is_empty() {
+                // The store moved: its rows and the sources' own facts are
+                // read again, whole, the way every other write lands. One
+                // read for the batch, not one per source.
+                app.load();
+                let results = std::mem::take(&mut app.refresh_results);
+                let words = forms::sub::refresh_words(&results);
+                app.notice = Some(if words.failed {
+                    Notice::Error(words.words.clone())
+                } else {
+                    Notice::Info(words.words.clone())
+                });
+                let spec = if words.failed {
+                    ToastSpec::error(words.words).action(
+                        "toast-show-subscriptions",
+                        "Show subscriptions",
+                        forms::ToastRun::Open {
+                            surface: "subscriptions",
+                        },
+                    )
+                } else {
+                    ToastSpec::success(words.words)
+                };
+                app.toast(spec);
+            }
+            true
+        }
+        Msg::Imported { result } => {
+            app.importing = false;
+            match result {
+                Ok(summary) => {
+                    // What landed is the store's count, never the parse's: a
+                    // link that names a config the library already had is
+                    // said as a duplicate, and not as imported.
+                    if !summary.imported_ids.is_empty() {
+                        app.load();
+                    }
+                    // The refusal's sentence is built once: the toast and the
+                    // plate say the same words. `reason` is the first
+                    // refusal's cause, a clause with no full stop of its own;
+                    // with more than one line refused it is the first of them.
+                    let refusal = summary
+                        .refused
+                        .clone()
+                        .filter(|_| summary.imported == 0)
+                        .map(|reason| {
+                            if summary.failed > 1 {
+                                format!(
+                                    "Nothing was imported: {reason}. {} more did not parse either.",
+                                    summary.failed - 1
+                                )
+                            } else {
+                                format!("Nothing was imported: {reason}.")
+                            }
+                        });
+                    app.plate.report = Some(first_run::Report {
+                        imported: summary.imported,
+                        duplicates: summary.duplicates,
+                        refused: refusal.clone(),
+                    });
+                    // The preview closes when something landed. With nothing
+                    // imported it stays open, so the line that did not parse
+                    // and the reason stay in front of the user.
+                    if summary.imported > 0 && app.preview.take().is_some() {
+                        app.plate.edit = rune::TextEdit::default();
+                    }
+                    if let Some(words) = refusal {
+                        app.notice = Some(Notice::Error(words.clone()));
+                        app.toast(ToastSpec::error(words));
+                    } else {
+                        // The voice: the count first, then what did not
+                        // happen as its own sentence. Never a clause hung
+                        // off a dot, and never a count the store did not
+                        // write.
+                        let mut words = forms::import::imported_words(summary.imported);
+                        words.push('.');
+                        if summary.duplicates > 0 {
+                            words.push_str(&format!(
+                                " {} already in the library.",
+                                forms::import::counted(summary.duplicates, "was", "were")
+                            ));
+                        }
+                        if summary.refused.is_some() {
+                            words.push_str(&format!(
+                                " {} did not import.",
+                                forms::import::counted(summary.failed, "item", "items")
+                            ));
+                        }
+                        app.notice = Some(Notice::Info(words.clone()));
+                        // Some lines landed and some did not: a warning, so
+                        // it stays to be read rather than timing out.
+                        app.toast(if summary.failed > 0 {
+                            ToastSpec::warning(words)
+                        } else {
+                            ToastSpec::success(words)
+                        });
+                    }
+                }
+                Err(error) => {
+                    app.notice = Some(Notice::Error(error.clone()));
+                    app.toast(ToastSpec::error(error));
+                }
+            }
+            true
+        }
+        Msg::SubscriptionAdded { result, existing } => {
+            app.sub_committing = false;
+            match (result, existing) {
+                (_, Some(label)) => {
+                    app.sub_form.commit_error = Some(format!(
+                        "\"{}\" already follows that URL. No duplicate was added.",
+                        label
+                    ));
+                }
+                (Ok(sub), None) => {
+                    let label = sub.label.clone();
+                    app.sub_form = forms::SubForm::blank();
+                    app.load();
+                    // Adding is a request: the first fetch is the user's.
+                    app.refresh_source(&sub.id);
+                    app.notice = Some(Notice::Info(format!(
+                        "\"{label}\" added \u{b7} fetching its configs"
+                    )));
+                    app.toast(ToastSpec::success(format!("\"{label}\" added")));
+                }
+                (Err(error), None) => {
+                    app.sub_form.commit_error = Some(format!(
+                        "The subscription was not added: {}.",
+                        trim_sentence(&error)
+                    ));
+                }
+            }
+            true
+        }
+        Msg::SubscriptionUpdated { result } => {
+            app.sub_committing = false;
+            match result {
+                Ok(sub) => {
+                    app.sub_form = forms::SubForm::blank();
+                    app.load();
+                    app.notice = Some(Notice::Info(format!("\"{}\" saved", sub.label)));
+                    app.toast(ToastSpec::success(format!("\"{}\" saved", sub.label)));
+                }
+                Err(error) => {
+                    app.sub_form.commit_error = Some(format!(
+                        "The subscription was not saved: {}.",
+                        trim_sentence(&error)
+                    ));
+                }
+            }
+            true
+        }
+        Msg::SubscriptionRemoved { id, label, result } => {
+            match result {
+                Ok(true) => {
+                    if app
+                        .sub_form
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|sub| sub.id == id)
+                    {
+                        app.sub_form = forms::SubForm::blank();
+                    }
+                    app.load();
+                    app.notice = Some(Notice::Info(format!(
+                        "\"{label}\" removed \u{b7} its configs stay in the library"
+                    )));
+                    app.toast(ToastSpec::success(format!(
+                        "\"{label}\" removed. Its configs stay in the library."
+                    )));
+                }
+                Ok(false) => {
+                    app.notice = Some(Notice::Info(format!("\"{label}\" was already removed")));
+                    app.toast(ToastSpec::warning(format!(
+                        "\"{label}\" was already removed."
+                    )));
+                }
+                Err(error) => {
+                    app.notice = Some(Notice::Error(format!(
+                        "\"{label}\" was not removed: {}",
+                        trim_sentence(&error)
+                    )));
+                    app.toast(ToastSpec::error(format!(
+                        "\"{label}\" was not removed: {}. Nothing changed.",
+                        trim_sentence(&error)
+                    )));
+                }
+            }
             true
         }
         Msg::HealthCleared { error } => {

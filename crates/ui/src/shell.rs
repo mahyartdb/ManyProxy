@@ -4,7 +4,7 @@
 
 use manyproxy_core::Density;
 
-use rune::{col, el, row, text, Cx, El};
+use rune::{col, el, row, text, Cx, El, Tx};
 use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
@@ -44,20 +44,24 @@ pub fn console_height(span: f32, ratio: f32) -> f32 {
 }
 
 /// The window: the shell, then the engine bar. `root` wraps both so the
-/// dialogs paint above.
+/// dialogs paint above. Files dropped anywhere on it are an import: the
+/// one place that takes them, so a drop on the nav or the bar is not lost.
 pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let shell = shell(app, cx, kit, overlays);
     col()
         .key("window")
         .w_full()
         .h_full()
+        .on_drop_files(|app: &mut App, files, tx| {
+            app.intake(crate::forms::import::Intake::files(files.to_vec()), tx);
+        })
         .child(shell.grow(1.0).min_h(0.0))
         .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
-/// The band: the title, the library total, the Columns sheet's entry point
-/// and Add. The contract's `N of M` is the filtered count and belongs to the
-/// filter row; until that lands the band carries the total. Search, Import
+/// The band: the title, the library total, the Columns sheet's entry point,
+/// Import and Add. The contract's `N of M` is the filtered count and belongs
+/// to the filter row; until that lands the band carries the total. Search
 /// and the palette anchor arrive with their tasks.
 fn band(app: &App, kit: &'static Kit) -> Toolbar {
     let total = app.rows.len();
@@ -72,6 +76,13 @@ fn band(app: &App, kit: &'static Kit) -> Toolbar {
             .key("shown-count")
             .font(kit.ty.ui)
             .color(kit.c.text_muted),
+        )
+        .trailing(
+            Button::new("Import")
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
+                .build(kit)
+                .key("import-action"),
         )
         .trailing(
             Button::new("Add")
@@ -125,7 +136,31 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
 /// The main column, top to bottom: the banner slot, the 36pt slot, then the
 /// table over the console. The console starts collapsed: closed, the split
 /// holds the table alone.
+///
+/// With no config in the library the plate stands where the slot and the
+/// table would: no filter row, no header, no Start. The console keeps its
+/// place under it.
+///
+/// The plate appears only once the worker has said the library is empty.
+/// Before the first reply the app does not know whether this is a first run
+/// or a library still loading, and a plate that mounted for one frame would
+/// be a flash, and an exit animation the table would pay for in commits.
 pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    if app.rows.is_empty() && app.now.is_some() {
+        return col()
+            .key("main")
+            .w_full()
+            .h_full()
+            .clip_soft(0.0)
+            .child(banner(app, kit))
+            .child(
+                el().key("first-run-slot")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(crate::first_run::plate(app, kit, !app.ever_had_configs)),
+            );
+    }
     let slot = if app.table.selected_len() >= 2 {
         row()
             .key("controls")

@@ -10,7 +10,7 @@
 use manyproxy_core::{
     format_bytes, format_expire, format_last_refresh, LibraryScope, Subscription, DEFAULT_GROUP,
 };
-use rune::{col, el, row, text, El};
+use rune::{col, el, row, text, El, Tx};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{Button, ButtonVariant, Kit};
 
@@ -105,7 +105,7 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
             sources = sources.row(
                 SidebarRow::new(sub.label.clone())
                     .detail(count.to_string())
-                    .status(RowStatus::Other(freshness_dot(sub, kit)))
+                    .status(RowStatus::Other(source_freshness(sub, kit)))
                     .selected(app.scope == scope)
                     .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
                     .build(kit)
@@ -132,11 +132,13 @@ fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
 }
 
 /// A source's freshness as a dot: red after a failed refresh, amber when it
-/// has never refreshed, green otherwise.
-fn freshness_dot(sub: &Subscription, kit: &'static Kit) -> El {
-    let tone = if sub.last_error.is_some() {
+/// has never refreshed, green otherwise. The nav and the subscription
+/// manager read the same dot, so a source is never fresh in one and failed
+/// in the other.
+pub(crate) fn freshness_dot(failed: bool, refreshed: bool, kit: &'static Kit) -> El {
+    let tone = if failed {
         kit.c.danger.icon
-    } else if sub.last_refresh_at.is_none() {
+    } else if !refreshed {
         kit.c.warning.icon
     } else {
         kit.c.success.icon
@@ -146,6 +148,11 @@ fn freshness_dot(sub: &Subscription, kit: &'static Kit) -> El {
         .radius(3.0)
         .fill(tone)
         .a11y_hidden()
+}
+
+/// A source's freshness as the nav reads it, from the store's two facts.
+pub(crate) fn source_freshness(sub: &Subscription, kit: &'static Kit) -> El {
+    freshness_dot(sub.last_error.is_some(), sub.last_refresh_at.is_some(), kit)
 }
 
 /// The strip under a source scope: its label and freshness, the rows it holds,
@@ -242,11 +249,8 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
                         Button::new("Manage")
                             .variant(ButtonVariant::Ghost)
                             .control_size(rune_kit::ControlSize::Small)
-                            .on_press(move |app: &mut App| {
-                                app.notice = Some(Notice::Info(
-                                    "The subscription manager arrives with the import task."
-                                        .to_owned(),
-                                ));
+                            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                                app.open_subscriptions(None, tx);
                             })
                             .build(kit)
                             .key("source-manage"),
@@ -258,9 +262,7 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
 impl App {
     /// Refresh the one source a source scope names.
     pub fn refresh_source(&mut self, id: &str) {
-        self.send(Job::RefreshSources {
-            ids: vec![id.to_owned()],
-        });
+        self.refresh_sources(vec![id.to_owned()]);
     }
 
     /// Refresh every source the current scope names: one for a source, every
@@ -277,8 +279,24 @@ impl App {
             })
             .map(|sub| sub.id.clone())
             .collect();
-        if !ids.is_empty() {
-            self.send(Job::RefreshSources { ids });
+        self.refresh_sources(ids);
+    }
+
+    /// The one path every refresh takes, a press and the auto-refresh alike:
+    /// each source is marked in flight and named once to the worker. A source
+    /// already being fetched is not fetched again: the press joins the fetch
+    /// that is running, and its reply lands for both.
+    pub(crate) fn refresh_sources(&mut self, ids: Vec<String>) {
+        let fresh: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.refreshing.insert(id.clone()))
+            .collect();
+        if fresh.is_empty() {
+            if !self.refreshing.is_empty() {
+                self.notice = Some(Notice::Info("Already refreshing.".to_owned()));
+            }
+            return;
         }
+        self.send(Job::RefreshSources { ids: fresh });
     }
 }
