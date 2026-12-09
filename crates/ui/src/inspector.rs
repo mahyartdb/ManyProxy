@@ -649,18 +649,57 @@ fn route_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
             "route-auto-start",
             kit,
         ))
-        .child(
-            text(if config.preset_id.is_some() {
-                format!("Preset \u{b7} {}", preset_name(app, config))
-            } else {
-                "Preset \u{b7} none \u{2014} rules are kept but not applied".to_owned()
-            })
-            .key("route-preset")
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-            .wrap(),
-        );
+        .child(preset_line(app, config, kit));
     section("inspector-route", "Route", app, kit, body)
+}
+
+/// The route's preset line. `Preset · none` when the config uses none, and
+/// the preset's name with "rules are kept but not applied" when it does: the
+/// engine does not apply a preset's rules yet, so an attached one must not
+/// read as if it routes anything. The line is the attach door: it opens the
+/// picker.
+fn preset_line(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
+    let attached = config
+        .preset_id
+        .as_deref()
+        .and_then(|id| app.preset_name(id));
+    let words = match attached {
+        Some(name) => format!("Preset \u{b7} {name} \u{b7} rules are kept but not applied"),
+        None => "Preset \u{b7} none".to_owned(),
+    };
+    let id = config.id.clone();
+    row()
+        .key("route-preset")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(words.clone())
+                .key("route-preset-text")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            Button::new(if attached.is_some() {
+                "Change"
+            } else {
+                "Attach"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help(if attached.is_some() {
+                "Choose another routing preset, or detach this one"
+            } else {
+                "Choose a routing preset for this config"
+            })
+            .on_press(move |app: &mut App| app.open_attach(&id))
+            .build(kit)
+            .key("route-preset-attach"),
+        )
 }
 
 fn hop_row(app: &App, node: Option<&str>, index: usize, kit: &Kit) -> El {

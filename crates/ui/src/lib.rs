@@ -37,8 +37,8 @@ use std::time::Duration;
 use manyproxy_core::{
     ColumnId, ColumnLayout, ConfigPatch, Density, EngineController, EngineError, FilterQuery,
     HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope, LogStore, LogTagIndex,
-    NewConfig, PaneLayout, ProxyConfig, RowHealth, RowPhase, RowSearchIndex, Store, StoreError,
-    Subscription, WindowGeometry, DEFAULT_TEST_URL,
+    NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase, RowSearchIndex,
+    RuleSetRow, Store, StoreError, Subscription, WindowGeometry, DEFAULT_TEST_URL,
 };
 use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
 use rune_kit::shell::{is_sidebar_toggle, PaneState};
@@ -184,6 +184,27 @@ enum Job {
     RemoveSubscription {
         id: String,
     },
+    /// Add a routing preset: its name and its rules, judged by the store.
+    AddPreset {
+        name: String,
+        rules: Vec<serde_json::Value>,
+    },
+    /// Write a preset's name and rules.
+    UpdatePreset {
+        id: String,
+        name: String,
+        rules: Vec<serde_json::Value>,
+    },
+    /// Remove a preset, detaching every config that used it. Sent only after
+    /// the confirm that names them.
+    RemovePreset {
+        id: String,
+    },
+    /// Attach a preset to one config, or detach it with `None`.
+    AttachPreset {
+        config: String,
+        preset: Option<String>,
+    },
     /// Write one new config. The reply carries the row the store made.
     Add {
         input: NewConfig,
@@ -220,7 +241,10 @@ struct RowsReply {
     history: HashMap<String, Vec<HealthHistoryEntry>>,
     logs: HashMap<String, Vec<String>>,
     test_url: String,
-    preset_names: HashMap<String, String>,
+    presets: Vec<RoutePreset>,
+    /// The rule sets staged, for whether a rule set a preset names is
+    /// there yet.
+    rule_sets: Vec<RuleSetRow>,
     /// The worker's clock when it read the library, in Unix seconds.
     now: i64,
     error: Option<String>,
@@ -307,6 +331,25 @@ enum Msg {
         id: String,
         label: String,
         result: Result<bool, String>,
+    },
+    /// A preset was added, written, or why it was not.
+    PresetSaved {
+        /// `Some` when the draft edited an existing preset.
+        id: Option<String>,
+        result: Result<RoutePreset, StoreError>,
+    },
+    /// A preset was removed, or why it was not. `removed` is false when it was
+    /// already gone.
+    PresetRemoved {
+        id: String,
+        name: String,
+        result: Result<bool, String>,
+    },
+    /// A preset was attached to a config, or detached from it, or why not.
+    PresetAttached {
+        config: String,
+        preset: Option<String>,
+        result: Result<ProxyConfig, StoreError>,
     },
     HealthCleared {
         error: Option<String>,
@@ -468,6 +511,13 @@ pub enum Confirm {
     LanCommit {
         name: String,
         bind: String,
+    },
+    /// Removing a routing preset: the dialog names it and how many configs
+    /// still use it, and Cancel removes nothing.
+    RemovePreset {
+        id: String,
+        name: String,
+        attached: usize,
     },
 }
 
@@ -704,6 +754,10 @@ impl Worker {
                 interval_secs,
             } => self.update_subscription(&id, &label, &url, &group, auto_refresh, interval_secs),
             Job::RemoveSubscription { id } => self.remove_subscription(&id),
+            Job::AddPreset { name, rules } => self.add_preset(&name, &rules),
+            Job::UpdatePreset { id, name, rules } => self.update_preset(&id, &name, &rules),
+            Job::RemovePreset { id } => self.remove_preset(&id),
+            Job::AttachPreset { config, preset } => self.attach_preset(&config, preset.as_deref()),
             Job::ClearHealth => {
                 let cleared = self.store_mut().and_then(|store| {
                     store
@@ -971,6 +1025,69 @@ impl Worker {
             id: id.to_owned(),
             label,
             result: result.map_err(|error| store_words(&error)),
+        }
+    }
+
+    /// Adds a routing preset. The store judges the name and the rules, and
+    /// its typed error says which field it refused.
+    fn add_preset(&mut self, name: &str, rules: &[serde_json::Value]) -> Msg {
+        let result = self
+            .store_typed()
+            .and_then(|store| store.create_preset(name, "manual", None, rules));
+        Msg::PresetSaved { id: None, result }
+    }
+
+    /// Writes a preset. The rules are judged before the store is touched, and
+    /// the name goes before the rules: a name the store refuses (another
+    /// preset has it) then leaves nothing written, and the rules, already
+    /// judged, are the last write.
+    fn update_preset(&mut self, id: &str, name: &str, rules: &[serde_json::Value]) -> Msg {
+        let result = manyproxy_core::preset::validate_preset_rules(rules)
+            .map_err(|error| StoreError::Preset(error.message))
+            .and_then(|()| {
+                self.store_typed()
+                    .and_then(|store| store.rename_preset(id, name))
+            })
+            .and_then(|_| {
+                self.store_typed()
+                    .and_then(|store| store.set_preset_rules(id, rules))
+            });
+        Msg::PresetSaved {
+            id: Some(id.to_owned()),
+            result,
+        }
+    }
+
+    /// Removes a preset, detaching the configs that used it. Its rules go
+    /// with it.
+    fn remove_preset(&mut self, id: &str) -> Msg {
+        let name = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.get_preset(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |preset| preset.name);
+        let result = self
+            .store_typed()
+            .and_then(|store| store.delete_preset_detaching(id))
+            .map_err(|error| error.to_string());
+        Msg::PresetRemoved {
+            id: id.to_owned(),
+            name,
+            result,
+        }
+    }
+
+    /// Attaches a preset to a config, or detaches it. The store judges the
+    /// attachment: a preset with no rules, or one whose rules name a rule set
+    /// that is not staged, is refused with its own words.
+    fn attach_preset(&mut self, config: &str, preset: Option<&str>) -> Msg {
+        let result = self
+            .store_typed()
+            .and_then(|store| store.set_config_preset(config, preset));
+        Msg::PresetAttached {
+            config: config.to_owned(),
+            preset: preset.map(str::to_owned),
+            result,
         }
     }
 
@@ -1308,12 +1425,8 @@ impl Worker {
             let test_url = store
                 .test_url()
                 .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
-            let preset_names = store
-                .list_presets()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|preset| (preset.id, preset.name))
-                .collect();
+            let presets = store.list_presets().unwrap_or_default();
+            let rule_sets = store.list_rule_sets().unwrap_or_default();
             let snapshots = store.load_health_snapshots().unwrap_or_default();
             store
                 .list()
@@ -1337,7 +1450,8 @@ impl Worker {
                         subscriptions,
                         traffic,
                         test_url,
-                        preset_names,
+                        presets,
+                        rule_sets,
                         snapshots,
                         history,
                     )
@@ -1353,7 +1467,8 @@ impl Worker {
                 subscriptions,
                 traffic,
                 test_url,
-                preset_names,
+                presets,
+                rule_sets,
                 snapshots,
                 history,
             )) => {
@@ -1404,7 +1519,8 @@ impl Worker {
                     history,
                     logs,
                     test_url,
-                    preset_names,
+                    presets,
+                    rule_sets,
                     now,
                     error: None,
                 }))
@@ -1421,7 +1537,8 @@ impl Worker {
                 history: HashMap::new(),
                 logs: HashMap::new(),
                 test_url: DEFAULT_TEST_URL.to_owned(),
-                preset_names: HashMap::new(),
+                presets: Vec::new(),
+                rule_sets: Vec::new(),
                 now,
                 error: Some(error),
             })),
@@ -1478,7 +1595,12 @@ pub struct App {
     /// The test URL every probe uses.
     test_url: String,
     /// Preset names by id, for the route section and the search index.
+    /// Derived from `presets` whenever a reply lands.
     preset_names: HashMap<String, String>,
+    /// The routing presets, as the worker last read them: the manager's list.
+    pub(crate) presets: Vec<RoutePreset>,
+    /// The rule sets staged, as the worker last read them.
+    pub(crate) rule_sets: Vec<RuleSetRow>,
     /// The inspector sections the user folded shut.
     inspector_closed: HashSet<&'static str>,
     /// The inspector's More menu is open.
@@ -1616,6 +1738,21 @@ pub struct App {
     pub(crate) subscriptions_open: bool,
     /// A subscription write is in flight.
     sub_committing: bool,
+    /// The preset manager's draft: the preset being added or edited, with its
+    /// rules. It lives here whether or not the manager is open.
+    pub(crate) preset_form: forms::PresetForm,
+    /// The rule editor's draft. It lives here whether or not the editor is
+    /// open, like the config form, so a field's accessor is always valid.
+    pub(crate) rule_draft: forms::RuleDraft,
+    /// The preset manager is open.
+    pub(crate) presets_open: bool,
+    /// The rule editor is open, over the manager.
+    pub(crate) rule_editor: bool,
+    /// A preset write is in flight.
+    preset_committing: bool,
+    /// The attach dialog: the config it attaches a preset to. `None` when it
+    /// is closed.
+    pub(crate) attaching: Option<String>,
     /// Each source's share of the batch in flight, until the last one lands
     /// and the batch is said in one toast.
     pub(crate) refresh_results: Vec<forms::sub::RefreshResult>,
@@ -1657,6 +1794,8 @@ impl App {
             started_at: HashMap::new(),
             test_url: DEFAULT_TEST_URL.to_owned(),
             preset_names: HashMap::new(),
+            presets: Vec::new(),
+            rule_sets: Vec::new(),
             inspector_closed: HashSet::new(),
             inspector_more: false,
             console_scope: ConsoleScope::All,
@@ -1714,6 +1853,12 @@ impl App {
             sub_form: forms::SubForm::blank(),
             subscriptions_open: false,
             sub_committing: false,
+            preset_form: forms::PresetForm::blank(),
+            rule_draft: forms::RuleDraft::default(),
+            presets_open: false,
+            rule_editor: false,
+            preset_committing: false,
+            attaching: None,
             refresh_results: Vec::new(),
             refreshing: HashSet::new(),
             due_check_at: None,
@@ -2217,11 +2362,20 @@ impl App {
         forms::ConfigForm::focus_field("name", tx);
     }
 
-    /// Whether a modal dialog is open: the editor, a confirm or the sheet.
-    /// Everything behind one is inert, so nothing back there may wear the
-    /// one accent fill: the modal's own primary is the primary on screen.
+    /// Whether a modal dialog is open: the editor, a confirm, the sheet, or
+    /// any preset surface. Everything behind one is inert, so nothing back
+    /// there may wear the one accent fill: the modal's own primary is the
+    /// primary on screen.
+    ///
+    /// shortcut: the import preview and the subscription manager are modals
+    /// too and are not listed here; widen when their one-accent case is
+    /// tested.
     pub fn modal_open(&self) -> bool {
-        self.editor.is_some() || self.confirm.is_some() || self.sheet
+        self.editor.is_some()
+            || self.confirm.is_some()
+            || self.sheet
+            || self.presets_open
+            || self.attaching.is_some()
     }
 
     /// Closes the editor without committing. Nothing was written, so nothing
@@ -2549,6 +2703,203 @@ impl App {
     }
 }
 
+/// Routing presets: the manager from the nav, the preset and rule editors
+/// over it, and the attach picker from a config. Presets are kept and shown;
+/// the engine does not apply their rules yet, and every surface here says so.
+impl App {
+    /// Takes the presets a reply brought: the list, and the names by id that
+    /// the route line and the search index read, derived together so the two
+    /// never disagree.
+    pub(crate) fn set_presets(&mut self, presets: Vec<RoutePreset>) {
+        self.preset_names = presets
+            .iter()
+            .map(|preset| (preset.id.clone(), preset.name.clone()))
+            .collect();
+        self.presets = presets;
+    }
+
+    /// The name of the preset with `id`, if it is still in the library.
+    pub fn preset_name(&self, id: &str) -> Option<&str> {
+        self.preset_names.get(id).map(String::as_str)
+    }
+
+    /// How many configs in the library use preset `id`.
+    pub fn preset_attachments(&self, id: &str) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.preset_id.as_deref() == Some(id))
+            .count()
+    }
+
+    /// The preset manager, from the nav's `Routing presets`: the list. The
+    /// keyboard goes to New preset.
+    pub fn open_presets(&mut self, tx: &mut Tx) {
+        self.preset_form = forms::PresetForm::blank();
+        self.presets_open = true;
+        self.rule_editor = false;
+        self.preset_committing = false;
+        self.row_menu = None;
+        self.inspector_more = false;
+        forms::preset::focus_name(false, tx);
+    }
+
+    pub fn close_presets(&mut self) {
+        self.presets_open = false;
+        self.rule_editor = false;
+        self.preset_committing = false;
+        self.preset_form.commit_error = None;
+    }
+
+    /// New preset on the manager: a blank, clean draft being composed, with
+    /// the keyboard on its name.
+    pub fn new_preset(&mut self, tx: &mut Tx) {
+        self.preset_form = forms::PresetForm {
+            composing: true,
+            ..forms::PresetForm::blank()
+        };
+        self.rule_editor = false;
+        self.preset_committing = false;
+        forms::preset::focus_name(true, tx);
+    }
+
+    /// Edit on the manager: the draft becomes `preset`, every field read
+    /// back from it. A locked preset's rules are not edited: its Edit is
+    /// unavailable and says why; this is the backstop for any other caller.
+    pub fn edit_preset(&mut self, preset: &RoutePreset, tx: &mut Tx) {
+        if preset.locked {
+            self.notice = Some(Notice::Info(format!(
+                "\"{}\" is locked. Its rules cannot be edited.",
+                preset.name
+            )));
+            return;
+        }
+        self.preset_form = forms::PresetForm::prefilled(preset);
+        self.rule_editor = false;
+        self.preset_committing = false;
+        forms::preset::focus_name(true, tx);
+    }
+
+    /// Cancel on a draft: back to no draft, so the manager stays open and
+    /// nothing of the edit is kept.
+    pub fn edit_preset_to_new(&mut self) {
+        self.preset_form = forms::PresetForm::blank();
+        self.rule_editor = false;
+    }
+
+    /// Takes a rule set out of every rule of the draft that names it.
+    pub fn drop_rule_set(&mut self, name: &str) {
+        self.preset_form.drop_rule_set(name);
+    }
+
+    /// Takes the pasted intake into the draft, or says why it was refused, at
+    /// the draft's foot beside the intake.
+    pub fn take_preset_intake(&mut self) {
+        if let Err(error) = self.preset_form.take_intake() {
+            self.preset_form.commit_error = Some(error);
+        }
+    }
+
+    /// Save on the editor, or Add: the draft goes to the worker, and the
+    /// editor closes only when the reply says the write landed. A draft that
+    /// cannot be written is not sent.
+    pub fn commit_preset(&mut self) {
+        if self.preset_committing || self.preset_form.live_error().is_some() {
+            return;
+        }
+        self.preset_committing = true;
+        self.preset_form.commit_error = None;
+        let name = self.preset_form.effective_name();
+        let rules = self.preset_form.rules.clone();
+        match &self.preset_form.baseline {
+            Some(preset) => self.send(Job::UpdatePreset {
+                id: preset.id.clone(),
+                name,
+                rules,
+            }),
+            None => self.send(Job::AddPreset { name, rules }),
+        }
+    }
+
+    /// Remove on the manager: the confirm that names the preset and how many
+    /// configs still use it. Nothing is removed until the answer.
+    pub fn remove_preset(&mut self, id: &str) {
+        let Some(name) = self.preset_name(id).map(str::to_owned) else {
+            return;
+        };
+        self.confirm = Some(Confirm::RemovePreset {
+            id: id.to_owned(),
+            name,
+            attached: self.preset_attachments(id),
+        });
+    }
+
+    /// The confirm's Remove: the preset goes, and the configs that used it
+    /// are detached.
+    pub fn confirm_remove_preset(&mut self) {
+        let Some(Confirm::RemovePreset { id, .. }) = self.confirm.take() else {
+            return;
+        };
+        self.send(Job::RemovePreset { id });
+    }
+
+    /// Opens the rule editor on rule `index` of the preset draft, or on a new
+    /// rule. The draft is read back out of the rule.
+    pub fn open_rule_editor(&mut self, index: Option<usize>) {
+        let Some(rule) = self.preset_form.rule_at(index) else {
+            return;
+        };
+        self.rule_draft = forms::RuleDraft::of(index, &rule);
+        self.rule_editor = true;
+    }
+
+    /// Closes the rule editor and keeps nothing of its draft.
+    pub fn close_rule_editor(&mut self) {
+        self.rule_editor = false;
+    }
+
+    /// Save rule: the draft becomes the rule at its index, or a new rule at
+    /// the end. A rule core refuses stays in the editor: `RuleDraft::save`
+    /// has put core's reason on the draft.
+    pub fn save_rule(&mut self) {
+        let Ok(rule) = self.rule_draft.save() else {
+            return;
+        };
+        let index = self.rule_draft.index;
+        self.preset_form.take_rule(index, rule);
+        self.rule_editor = false;
+    }
+
+    /// Delete rule on the draft: the rule leaves it. Nothing is written until
+    /// the preset is saved.
+    pub fn remove_rule(&mut self, index: usize) {
+        self.preset_form.remove_rule(index);
+    }
+
+    /// Routing preset… on a config: the picker, with the config's own preset
+    /// marked. With no preset in the library it says where presets come from.
+    pub fn open_attach(&mut self, config: &str) {
+        if self.row(config).is_none() {
+            return;
+        }
+        self.attaching = Some(config.to_owned());
+        self.row_menu = None;
+        self.inspector_more = false;
+    }
+
+    pub fn close_attach(&mut self) {
+        self.attaching = None;
+    }
+
+    /// Attach or Detach in the picker: the config's preset is written, and
+    /// the picker stays open until the reply so the line reads back true.
+    pub fn attach_preset(&mut self, preset: Option<String>) {
+        let Some(config) = self.attaching.clone() else {
+            return;
+        };
+        self.send(Job::AttachPreset { config, preset });
+    }
+}
+
 /// Core's sentence without its trailing full stop, so the caller's sentence
 /// can end it once.
 fn trim_sentence(words: &str) -> &str {
@@ -2768,7 +3119,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 history,
                 logs,
                 test_url,
-                preset_names,
+                presets,
+                rule_sets,
                 now,
                 error,
             } = *reply;
@@ -2782,7 +3134,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.history = history;
             app.logs = logs;
             app.test_url = test_url;
-            app.preset_names = preset_names;
+            app.set_presets(presets);
+            app.rule_sets = rule_sets;
             app.now = Some(now);
             // Once a reply has brought a row, an empty library is one the
             // user emptied, not a first run: the lesson does not show again.
@@ -3189,6 +3542,93 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     app.toast(ToastSpec::error(format!(
                         "\"{label}\" was not removed: {}. Nothing changed.",
                         trim_sentence(&error)
+                    )));
+                }
+            }
+            true
+        }
+        Msg::PresetSaved { id, result } => {
+            app.preset_committing = false;
+            match result {
+                Ok(preset) => {
+                    let rules = forms::preset::rules_words(
+                        preset.rules().map(|rules| rules.len()).unwrap_or(0),
+                    );
+                    let verb = if id.is_some() { "saved" } else { "added" };
+                    let words = format!("\"{}\" {verb} \u{b7} {rules}", preset.name);
+                    app.preset_form = forms::PresetForm::blank();
+                    app.load();
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
+                }
+                Err(error) => {
+                    let what = if id.is_some() { "saved" } else { "added" };
+                    app.preset_form.commit_error = Some(format!(
+                        "The routing preset was not {what}: {}.",
+                        trim_sentence(&store_words(&error))
+                    ));
+                }
+            }
+            true
+        }
+        Msg::PresetRemoved { id, name, result } => {
+            match result {
+                Ok(true) => {
+                    // The draft was on the preset that is gone: it is a blank
+                    // draft now, and the rule editor over it closes with it.
+                    if app
+                        .preset_form
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|preset| preset.id == id)
+                    {
+                        app.preset_form = forms::PresetForm::blank();
+                        app.rule_editor = false;
+                    }
+                    app.load();
+                    let words = format!("\"{name}\" removed");
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
+                }
+                Ok(false) => {
+                    let words = format!("\"{name}\" was already removed");
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::warning(format!("{words}.")));
+                }
+                Err(error) => {
+                    let words = format!("\"{name}\" was not removed: {}", trim_sentence(&error));
+                    app.notice = Some(Notice::Error(words.clone()));
+                    app.toast(ToastSpec::error(format!("{words}. Nothing changed.")));
+                }
+            }
+            true
+        }
+        Msg::PresetAttached {
+            config,
+            preset,
+            result,
+        } => {
+            match result {
+                Ok(row) => {
+                    let name = row.name.clone();
+                    if let Some(slot) = app.rows.iter_mut().find(|other| other.id == config) {
+                        *slot = row;
+                    }
+                    app.sync();
+                    let words = match preset.as_deref() {
+                        Some(id) => format!(
+                            "\"{name}\" now has routing preset \"{}\"",
+                            app.preset_name(id).unwrap_or(id)
+                        ),
+                        None => format!("\"{name}\" no longer has a routing preset"),
+                    };
+                    app.notice = Some(Notice::Info(words));
+                }
+                Err(error) => {
+                    let name = app.row(&config).map_or(config, |row| row.name.clone());
+                    app.notice = Some(Notice::Error(format!(
+                        "\"{name}\" kept its routing preset: {}",
+                        trim_sentence(&store_words(&error))
                     )));
                 }
             }

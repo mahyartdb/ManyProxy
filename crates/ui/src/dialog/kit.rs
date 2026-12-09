@@ -47,7 +47,7 @@ pub fn labelled_textarea(label: &str, edit: &TextEdit) -> TextArea {
 /// their accessible name and their role on the parts inside them, so this
 /// wrapper adds neither: it is transparent to assistive technology, and only
 /// gives a tree read, a `Tx::focus` and a test one key to find the control by.
-pub fn field_control(key: &'static str, control: El) -> El {
+pub fn field_control(key: impl Into<String>, control: El) -> El {
     row().key(key).w_full().child(control)
 }
 
@@ -63,7 +63,7 @@ pub fn field_control(key: &'static str, control: El) -> El {
 /// once. The kit's own prefix and suffix keep the help text under the control.
 pub fn dialog_field(
     kit: &Kit,
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     required: bool,
     help: Option<&str>,
@@ -106,6 +106,8 @@ pub fn footer_commit_label(dialog: &str) -> String {
         "export" => "Export".to_owned(),
         "subscriptions" => "Add subscription".to_owned(),
         "preset-edit" | "subscription-edit" | "group-edit" | "settings" => "Save".to_owned(),
+        // The manager's blank draft adds the preset it describes.
+        "preset-add" => "Add preset".to_owned(),
         "bulk-move" => "Move".to_owned(),
         "group-rename" => "Rename".to_owned(),
         "logs" => "Apply filter".to_owned(),

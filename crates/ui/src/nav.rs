@@ -16,8 +16,9 @@ use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::{App, Job, Notice};
 
-/// The footer's destinations. Each opens nothing yet; each is keyed and
-/// selectable, so the row exists before the surface it will open does.
+/// The footer's destinations. `Routing presets` opens the presets manager;
+/// `Settings` opens nothing yet. Each is keyed and selectable, so the row
+/// exists before the surface it will open does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     Presets,
@@ -124,11 +125,19 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
 }
 
 fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
-    SidebarRow::new(destination.name())
-        .selected(app.nav == NavSelection::Destination(destination))
-        .on_select(move |app: &mut App, _| app.nav = NavSelection::Destination(destination))
-        .build(kit)
-        .key(destination.key())
+    let row = SidebarRow::new(destination.name())
+        .selected(app.nav == NavSelection::Destination(destination));
+    // `Routing presets` opens the manager; `Settings` waits for its task.
+    let row = match destination {
+        Destination::Presets => row.on_select(|app: &mut App, tx: &mut Tx| {
+            app.nav = NavSelection::Destination(Destination::Presets);
+            app.open_presets(tx);
+        }),
+        Destination::Settings => {
+            row.on_select(move |app: &mut App, _| app.nav = NavSelection::Destination(destination))
+        }
+    };
+    row.build(kit).key(destination.key())
 }
 
 /// A source's freshness as a dot: red after a failed refresh, amber when it

@@ -1519,6 +1519,9 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("groups.rs"),
             include_str!("../engine.rs"),
+            // The interface's preset code: the rule editor and the manager.
+            include_str!("../../../ui/src/forms/rules.rs"),
+            include_str!("../../../ui/src/forms/preset.rs"),
         ] {
             assert!(
                 !source.contains(&banned_action),

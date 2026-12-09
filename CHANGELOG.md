@@ -4,6 +4,10 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Routing presets open from the nav. The manager lists each preset with how many rules it has and how many configs use it; a preset can be created, edited, removed, attached to a config and detached. Removing one asks first and detaches it from every config that used it. A preset's rules are edited one rule at a time: each has an action chosen from a fixed list and fields for what it matches. Their rules are kept and shown but not applied yet, and the manager, the attach picker and the inspector each say so.
+
 ### Changed
 
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.

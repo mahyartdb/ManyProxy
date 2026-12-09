@@ -1084,3 +1084,6 @@ mod dialog_tests;
 
 #[path = "tests_import.rs"]
 mod import_tests;
+
+#[path = "tests_preset.rs"]
+mod preset_tests;

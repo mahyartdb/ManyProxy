@@ -1737,6 +1737,7 @@ dependencies = [
  "manyproxy-core",
  "rune",
  "rune-kit",
+ "serde_json",
 ]
 
 [[package]]

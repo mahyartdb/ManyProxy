@@ -361,7 +361,13 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
     let items = menu_items(&h.rt);
     assert_eq!(
         items,
-        ["Start", "Copy SOCKS URL", "Copy HTTP URL", "Copy both"],
+        [
+            "Start",
+            "Copy SOCKS URL",
+            "Copy HTTP URL",
+            "Copy both",
+            "Routing preset\u{2026}",
+        ],
         "every verb that exists, in the contract's order"
     );
     // Nothing is shown disabled: the kit drops a disabled item's handler.
@@ -370,6 +376,7 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
         format!("row-menu-{third}-copy-0"),
         format!("row-menu-{third}-copy-1"),
         format!("row-menu-{third}-copy-both"),
+        format!("row-menu-{third}-preset"),
     ] {
         let node = a11y_node(&h.rt, &key);
         assert!(
@@ -513,7 +520,13 @@ fn the_reserve_shows_on_keyboard_focus() {
     press(&mut h.rt, Key::ContextMenu);
     assert_eq!(
         menu_items(&h.rt),
-        ["Start", "Copy SOCKS URL", "Copy HTTP URL", "Copy both"],
+        [
+            "Start",
+            "Copy SOCKS URL",
+            "Copy HTTP URL",
+            "Copy both",
+            "Routing preset\u{2026}",
+        ],
         "the Menu key opens the row's menu"
     );
     press(&mut h.rt, Key::Escape);

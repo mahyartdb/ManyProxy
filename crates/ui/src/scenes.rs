@@ -53,6 +53,9 @@ pub const SCENES: &[Scene] = &[
     ("emptied", scene_emptied),
     ("import-preview", scene_import_preview),
     ("subscriptions", scene_subscriptions),
+    ("presets", scene_presets),
+    ("preset-rules", scene_preset_rules),
+    ("preset-attach", scene_preset_attach),
 ];
 
 /// First run: a library that has never held a config, and the engine beside
@@ -171,6 +174,110 @@ fn scene_subscriptions(app: &mut App) {
     app.sub_form = crate::forms::SubForm::blank();
     app.subscriptions_open = true;
     app.sync();
+}
+
+/// Three presets the manager lists, as the store would hand them back: each
+/// is built from rules core's own parser accepts, so the scene shows rules
+/// the store would really hold. A rule core refuses leaves that preset out.
+fn preset_rows() -> Vec<manyproxy_core::RoutePreset> {
+    let preset = |id: &str, name: &str, rules: serde_json::Value, locked: bool| {
+        let parsed = manyproxy_core::preset::parse_preset_json(
+            &serde_json::json!({"name": name, "rules": rules}).to_string(),
+            "",
+        )
+        .ok()?;
+        Some(manyproxy_core::RoutePreset {
+            id: id.to_owned(),
+            name: parsed.name,
+            source: "manual".to_owned(),
+            source_url: None,
+            rules_json: serde_json::Value::Array(parsed.rules).to_string(),
+            updated_at: None,
+            description: None,
+            is_builtin: false,
+            last_used_at: None,
+            locked,
+        })
+    };
+    [
+        preset(
+            "1",
+            "Office exit",
+            serde_json::json!([
+                {"action": "route", "name": "Office exit", "domain_suffix": ["corp.example"], "source_ip_cidr": ["10.0.0.0/8"]},
+                {"action": "direct", "domain_suffix": ["lan"]},
+            ]),
+            false,
+        ),
+        preset(
+            "2",
+            "Block ads",
+            serde_json::json!([
+                {"action": "reject", "domain_keyword": ["ads", "tracker"]},
+                {"action": "block", "domain_suffix": ["doubleclick.net"]},
+                {"action": "reject", "method": "drop", "network": "udp", "port": [443]},
+            ]),
+            false,
+        ),
+        preset(
+            "3",
+            "Streaming direct",
+            serde_json::json!([{"action": "direct", "rule_set": ["streaming"]}]),
+            true,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The manager over the table: the note, then the three presets with their
+/// rule counts and what is attached. Two configs use the first, and the
+/// third is locked, so the rows say different things and its Edit is
+/// unavailable. No draft is composed: the list is what the manager opens on.
+fn scene_presets(app: &mut App) {
+    scene_table(app);
+    app.now = Some(now_unix());
+    app.set_presets(preset_rows());
+    // Two configs use Office exit, so the row says "attached to 2 configs".
+    for row in app.rows.iter_mut().take(2) {
+        row.preset_id = Some("1".to_owned());
+    }
+    app.preset_form = crate::forms::PresetForm::blank();
+    app.presets_open = true;
+    app.sync();
+}
+
+/// The rule editor over the manager, on a rule that has several attribute
+/// tabs: it opens on the first tab after Action, as it does for a user. The
+/// draft is read back out of the rule the way the editor reads it.
+fn scene_preset_rules(app: &mut App) {
+    scene_presets(app);
+    let preset = app.presets[0].clone();
+    let Ok(mut rules) = preset.rules() else {
+        return;
+    };
+    let rule = rules.remove(0);
+    app.preset_form = crate::forms::PresetForm::prefilled(&preset);
+    app.rule_draft = crate::forms::RuleDraft::of(Some(0), &rule);
+    app.rule_editor = true;
+}
+
+/// The attach picker, from a config that uses a preset: the note, then every
+/// preset with Attach, or Detach on the one the config already uses. The
+/// picker is what a config's `Preset · …` line and its More menu open, over
+/// the table.
+fn scene_preset_attach(app: &mut App) {
+    scene_table(app);
+    app.now = Some(now_unix());
+    app.set_presets(preset_rows());
+    // Amsterdam edge uses Office exit: its row offers Detach.
+    let first = app.rows[0].id.clone();
+    for row in app.rows.iter_mut().take(2) {
+        row.preset_id = Some("1".to_owned());
+    }
+    app.sync();
+    app.attaching = Some(first);
 }
 
 fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {

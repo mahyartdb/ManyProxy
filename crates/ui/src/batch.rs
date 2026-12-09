@@ -317,6 +317,15 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
                 app.copy_url(&id, tx, 2);
             })
     };
+    let preset = {
+        let id = id.to_owned();
+        MenuItem::new("Routing preset\u{2026}")
+            .key(format!("row-menu-{id}-preset"))
+            .on_select(move |app: &mut App| {
+                app.row_menu = None;
+                app.open_attach(&id);
+            })
+    };
     let item = |verb: BatchVerb| {
         let id = id.to_owned();
         MenuItem::new(verb.word())
@@ -332,6 +341,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
         .item(copy("SOCKS", 0))
         .item(copy("HTTP", 1))
         .item(both)
+        .item(preset)
         .open(true)
         .at(point.x, point.y)
         .on_close(|app: &mut App| app.row_menu = None)

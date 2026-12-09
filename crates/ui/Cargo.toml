@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 manyproxy-core = { path = "../core" }
+# The preset rule editor builds and edits rules as JSON values, the shape
+# core's preset API (`validate_preset_rules`, `set_rule_action`,
+# `rule_attribute_tabs`) takes and returns. The same crate core resolves.
+serde_json = "1"
 # `native-file-dialog`: Rune's own Open dialog (rfd on Windows and macOS), for
 # `Import a file`. Without the feature the request is refused at run time.
 rune = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", features = ["tooling", "native-file-dialog"] }
