@@ -4,8 +4,10 @@
 //! One dedicated thread owns the engine and touches the database, because
 //! `EngineController` is not `Send` and the frame loop must not block.
 
+mod appearance;
 mod batch;
 mod columns;
+mod commands;
 mod console;
 mod dialog;
 mod engine_bar;
@@ -18,16 +20,17 @@ mod nav;
 mod palette;
 mod scenes;
 mod selection;
+mod settings;
+mod sheet;
+mod shell;
 mod update;
-
+mod verbs;
 #[cfg(test)]
 pub(crate) use scenes::{
     scene_inspector, scene_inspector_aggregate, scene_inspector_resting, scene_inspector_stopped,
     scene_running, seed,
 };
 pub use scenes::{Scene, SCENES};
-mod sheet;
-mod shell;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -35,14 +38,19 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use manyproxy_core::{
-    ColumnId, ColumnLayout, ConfigPatch, Density, EngineController, EngineError, FilterQuery,
-    HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope, LogStore, LogTagIndex,
-    NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase, RowSearchIndex,
-    RuleSetRow, Store, StoreError, Subscription, WindowGeometry, DEFAULT_TEST_URL,
+    Accent, ColumnId, ColumnLayout, ConfigPatch, Density, EngineController, EngineError,
+    FilterQuery, HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope, LogStore,
+    LogTagIndex, NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase,
+    RowSearchIndex, RuleSetRow, Store, StoreError, Subscription, TextSize, WindowGeometry,
+    DEFAULT_TEST_URL,
 };
 use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
-use rune_kit::shell::{is_sidebar_toggle, PaneState};
-use rune_kit::{root, Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
+use rune_kit::shell::PaneState;
+use rune_kit::{
+    root, Cell, ComboboxState, Kit, SortDir, Table, TableColumn, TableState, TableStyle,
+};
+
+use settings::{CardId, Setting, Settings, CARDS};
 
 pub use batch::{BatchRun, BatchVerb};
 pub use console::{conn_copy_key, Conn, Line};
@@ -81,14 +89,21 @@ const FIT_CHROME: f32 = 34.0;
 /// value: the worker saves nothing on quit, so the store keeps the previous one.
 const PANE_SETTLE: Duration = Duration::from_millis(300);
 
-/// The table's metrics at one density: the one source of the row pitch and
-/// the header height. The kit's `TableStyle`, the press test that decides
-/// whether a click landed on the header or below the last row, and the
-/// table's minimum height all read these two numbers.
+/// The table's metrics at one density and text size: the one source of the
+/// row pitch and the header height. The kit's `TableStyle`, the press test
+/// that decides whether a click landed on the header or below the last row,
+/// and the table's minimum height all read these two numbers.
+///
+/// The pitch is core's, scaled by the kit's type: the text-size setting
+/// scales every word, and the row height follows, so nothing overlaps at a
+/// larger size. Core owns the pitch at 100% and has no text size; the scale
+/// is read off the kit, the one place the setting reaches, so there is no
+/// second copy of it here.
 pub fn table_style(density: Density, kit: &Kit) -> TableStyle {
+    let scale = kit.ty.ui.size / crate::base_kit(kit.dark).ty.ui.size;
     TableStyle {
-        row_height: density.pitch(),
-        header_height: density.header_height(),
+        row_height: (density.pitch() * scale).round(),
+        header_height: (density.header_height() * scale).round(),
         ..TableStyle::from_kit(kit)
     }
 }
@@ -220,6 +235,11 @@ enum Job {
         batch: u64,
         rows: Vec<ProxyConfig>,
     },
+    /// Save one setting the Settings page changed. The reply carries every
+    /// setting back as the store holds them.
+    SaveSetting {
+        setting: Setting,
+    },
     /// Move one row to a free port and start it there: `Use <port> instead`
     /// on a toast. One job, so the write and the Start land or fail together.
     UsePort {
@@ -240,11 +260,12 @@ struct RowsReply {
     health: HashMap<String, RowHealth>,
     history: HashMap<String, Vec<HealthHistoryEntry>>,
     logs: HashMap<String, Vec<String>>,
-    test_url: String,
     presets: Vec<RoutePreset>,
     /// The rule sets staged, for whether a rule set a preset names is
     /// there yet.
     rule_sets: Vec<RuleSetRow>,
+    /// The stored settings, as the store holds them.
+    settings: Settings,
     /// The worker's clock when it read the library, in Unix seconds.
     now: i64,
     error: Option<String>,
@@ -383,6 +404,13 @@ enum Msg {
     PortChanged {
         id: String,
         result: Result<ProxyConfig, StoreError>,
+    },
+    /// A setting was written, or why it was not. Either way `held` is every
+    /// stored setting as the store holds it after the write, read back: the
+    /// window lands on the store's truth and never on a value it only hoped
+    /// for. A refusal names the setting that was not saved.
+    SettingsSaved {
+        result: Result<Box<Settings>, (Setting, String)>,
     },
 }
 
@@ -758,6 +786,19 @@ impl Worker {
             Job::UpdatePreset { id, name, rules } => self.update_preset(&id, &name, &rules),
             Job::RemovePreset { id } => self.remove_preset(&id),
             Job::AttachPreset { config, preset } => self.attach_preset(&config, preset.as_deref()),
+            Job::SaveSetting { setting } => {
+                // What the store holds afterwards is the answer, written or
+                // not: the window lands on the store's truth either way.
+                let result = self
+                    .store_mut()
+                    .map_err(|error| (setting.clone(), error))
+                    .and_then(|store| {
+                        settings::write(store, &setting)
+                            .map_err(|error| (setting, error.to_string()))
+                            .map(|()| Box::new(Settings::read(store)))
+                    });
+                Msg::SettingsSaved { result }
+            }
             Job::ClearHealth => {
                 let cleared = self.store_mut().and_then(|store| {
                     store
@@ -1422,12 +1463,10 @@ impl Worker {
             let groups = store.group_counts().unwrap_or_default();
             let subscriptions = store.list_subscriptions().unwrap_or_default();
             let traffic = store.traffic_totals().unwrap_or_default();
-            let test_url = store
-                .test_url()
-                .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
             let presets = store.list_presets().unwrap_or_default();
             let rule_sets = store.list_rule_sets().unwrap_or_default();
             let snapshots = store.load_health_snapshots().unwrap_or_default();
+            let settings = Settings::read(store);
             store
                 .list()
                 .map(|rows| {
@@ -1449,10 +1488,10 @@ impl Worker {
                         groups,
                         subscriptions,
                         traffic,
-                        test_url,
                         presets,
                         rule_sets,
                         snapshots,
+                        settings,
                         history,
                     )
                 })
@@ -1466,10 +1505,10 @@ impl Worker {
                 groups,
                 subscriptions,
                 traffic,
-                test_url,
                 presets,
                 rule_sets,
                 snapshots,
+                settings,
                 history,
             )) => {
                 // The sweep shells out to netstat; the test suite proves nothing
@@ -1518,9 +1557,9 @@ impl Worker {
                     health,
                     history,
                     logs,
-                    test_url,
                     presets,
                     rule_sets,
+                    settings,
                     now,
                     error: None,
                 }))
@@ -1536,9 +1575,9 @@ impl Worker {
                 health: HashMap::new(),
                 history: HashMap::new(),
                 logs: HashMap::new(),
-                test_url: DEFAULT_TEST_URL.to_owned(),
                 presets: Vec::new(),
                 rule_sets: Vec::new(),
+                settings: Settings::default(),
                 now,
                 error: Some(error),
             })),
@@ -1592,8 +1631,6 @@ pub struct App {
     /// When a serving row started, in Unix seconds, so the session section can
     /// say since when and for how long.
     started_at: HashMap<String, i64>,
-    /// The test URL every probe uses.
-    test_url: String,
     /// Preset names by id, for the route section and the search index.
     /// Derived from `presets` whenever a reply lands.
     preset_names: HashMap<String, String>,
@@ -1699,9 +1736,27 @@ pub struct App {
     /// When the unsettled pane layout is due to be saved, in seconds since
     /// start; `None` when nothing is pending.
     panes_due: Option<f64>,
-    /// The row pitch: comfortable or compact. The one density switch; it
-    /// reaches nothing here until the Settings task exposes it.
-    density: Density,
+    /// The row pitch: comfortable or compact, from the Settings card and the
+    /// palette.
+    pub(crate) density: Density,
+    /// The stored settings, as the worker last read them: the window's
+    /// appearance among them. Until the first reply these are the store's
+    /// own defaults.
+    pub(crate) settings: Settings,
+    /// The settings the store holds as of the last reply, so the poll can
+    /// tell a text size the user is still dragging from a saved one.
+    saved_settings: Settings,
+    /// The text size the poll last saw, and when an unsettled one is due to
+    /// be saved; `None` when nothing is pending. As `seen_panes` and
+    /// `panes_due` are for the panes.
+    settings_seen: TextSize,
+    settings_due: Option<f64>,
+    /// The Settings page: what the user folded, typed and searched, and the
+    /// refusal a card shows until its next write lands.
+    pub(crate) settings_page: settings::Page,
+    /// The command palette: the kit's `Combobox` state, open or closed with
+    /// its search and highlight.
+    pub(crate) palette: ComboboxState,
     /// The kit's widths that disagree with the layout as last read by
     /// [`App::poll_columns`], so a drag that keeps moving re-arms the deadline
     /// while the frames between moves leave it running down.
@@ -1792,7 +1847,6 @@ impl App {
             history: HashMap::new(),
             logs: HashMap::new(),
             started_at: HashMap::new(),
-            test_url: DEFAULT_TEST_URL.to_owned(),
             preset_names: HashMap::new(),
             presets: Vec::new(),
             rule_sets: Vec::new(),
@@ -1840,6 +1894,12 @@ impl App {
             saved_panes: PaneLayout::default(),
             panes_due: None,
             density: Density::default(),
+            settings: Settings::default(),
+            saved_settings: Settings::default(),
+            settings_seen: TextSize::default(),
+            settings_due: None,
+            settings_page: settings::Page::default(),
+            palette: ComboboxState::default(),
             widths_dragged: None,
             widths_due: None,
             form: forms::ConfigForm::blank(),
@@ -2056,7 +2116,7 @@ impl App {
     /// button and a double-click on a header edge ask. Name stops flexing the
     /// moment it has a width, which is the signed behaviour.
     fn fit_column(&mut self, column: ColumnId) {
-        let kit = kit(true);
+        let kit = base_kit(true);
         let header = format!("{}{}", column.label(), SORT_MARKER);
         let mut widest = rune::text::advance(&header, kit.ty.text_small_medium);
         for row in &self.rows {
@@ -2378,6 +2438,16 @@ impl App {
             || self.attaching.is_some()
     }
 
+    /// Whether a key the app binds must be left alone: a modal is open and
+    /// would have the window behind it change under it. Every modal, the
+    /// two `modal_open` leaves out as well: the import preview, which is
+    /// `preview` and not the `importing` flag (that one is a paste on its
+    /// way to the worker), and the subscription manager. The chord is the
+    /// app's own hook, which the kit's trap does not stop.
+    pub(crate) fn chord_blocked(&self) -> bool {
+        self.modal_open() || self.preview.is_some() || self.subscriptions_open
+    }
+
     /// Closes the editor without committing. Nothing was written, so nothing
     /// is said: the library is exactly as it was.
     pub fn close_editor(&mut self) {
@@ -2502,6 +2572,266 @@ impl App {
             "subscriptions" => self.open_subscriptions(None, tx),
             _ => {}
         }
+    }
+}
+
+/// The stored settings: what the window shows, and how a change reaches the
+/// store. A setter changes what the window shows and asks the worker to
+/// write it; no handler touches the store.
+impl App {
+    /// Takes every stored setting a reply brought. The stored settings are
+    /// the store's truth; the shown ones become them, and a refusal that a
+    /// later write cleared goes with it.
+    ///
+    /// The text cards' fields take the store's values. A field holding
+    /// words the store does not have is typing the user has not committed,
+    /// and stays theirs.
+    fn take_settings(&mut self, settings: Settings) {
+        self.settings = settings.clone();
+        self.saved_settings = settings;
+        self.settings_page.take_stored(&self.settings);
+        self.settings_page.failure = None;
+    }
+
+    /// The kit this frame paints with: the appearance in effect, at the
+    /// stored text size.
+    pub(crate) fn kit_now(&self, system_dark: bool) -> &'static Kit {
+        kit(
+            self.settings.appearance.dark(system_dark),
+            self.settings.accent,
+            self.settings.text_size,
+        )
+    }
+
+    /// Changes one stored setting. The window shows the new value at once;
+    /// the write goes through the worker. A setting a control fires often,
+    /// the text-size slider on every stop of a drag, is shown now and saved
+    /// by [`App::poll_settings`] once its value has rested. A text setting
+    /// is judged first: a refused value is returned for the card to show,
+    /// and nothing is shown or sent.
+    pub fn set_setting(&mut self, setting: Setting) -> Result<(), String> {
+        let setting = setting.judge()?;
+        self.apply_setting(&setting);
+        if !setting.debounced() {
+            self.send(Job::SaveSetting { setting });
+        }
+        Ok(())
+    }
+
+    /// Shows `setting` in the window without saving it.
+    fn apply_setting(&mut self, setting: &Setting) {
+        match setting {
+            Setting::Appearance(appearance) => self.settings.appearance = *appearance,
+            Setting::Accent(accent) => self.settings.accent = *accent,
+            Setting::TextSize(size) => self.settings.text_size = *size,
+            Setting::Density(density) => {
+                self.density = *density;
+                self.settings.density = *density;
+            }
+            Setting::RestoreRunning(on) => self.settings.restore_running = *on,
+            Setting::CloseAction(action) => self.settings.close_action = *action,
+            Setting::ShowTrayIcon(show) => self.settings.show_tray_icon = *show,
+            Setting::ProbeTimeout(secs) => self.settings.probe_timeout_secs = *secs,
+            Setting::LogMaxLines(cap) => self.settings.log_max_lines = *cap,
+            Setting::TestUrl(url) => url.clone_into(&mut self.settings.test_url),
+        }
+    }
+
+    /// Opens Settings: the nav's `Settings` destination is selected, the
+    /// page opens on `section`, and the keyboard goes to `card`. The one
+    /// way in for the nav's row, the inspector's `Change` and the palette.
+    /// The way out is any other nav row, and it leaves the scope and the
+    /// selection as they were: leaving a page is not a scope change the
+    /// user made.
+    ///
+    /// The scroll and the focus are the page's own mount doing, and over a
+    /// page already showing this handler's: a `Tx` ask sent with the change
+    /// that first builds the page finds no element to act on.
+    pub fn open_settings(&mut self, section: settings::Section, card: CardId, tx: &mut Tx) {
+        let showing = self.nav == NavSelection::Destination(nav::Destination::Settings);
+        self.show_settings(section, card);
+        if showing {
+            self.settings_page.on_show(tx);
+        }
+    }
+
+    /// Opens Settings on a section with no card to land on: Shortcuts, whose
+    /// rows are verbs. The section's own header takes the keyboard.
+    pub fn open_settings_section(&mut self, section: settings::Section, tx: &mut Tx) {
+        let showing = self.nav == NavSelection::Destination(nav::Destination::Settings);
+        self.show_settings_section(section);
+        if showing {
+            self.settings_page.on_show(tx);
+        }
+    }
+
+    /// The state [`App::open_settings`] changes; the page's own mount then
+    /// scrolls and takes the keyboard. A scene sets this alone, with no
+    /// `Tx`, and the mount acts on it the same way.
+    pub(crate) fn show_settings(&mut self, section: settings::Section, card: CardId) {
+        self.nav = NavSelection::Destination(nav::Destination::Settings);
+        self.settings_page.at = Some(section);
+        self.settings_page.folded.remove(&section);
+        self.settings_page.focus = Some(card);
+    }
+
+    /// The state [`App::open_settings_section`] changes, as
+    /// [`App::show_settings`] is for a section with a card.
+    pub(crate) fn show_settings_section(&mut self, section: settings::Section) {
+        self.nav = NavSelection::Destination(nav::Destination::Settings);
+        self.settings_page.at = Some(section);
+        self.settings_page.folded.remove(&section);
+        self.settings_page.focus = None;
+    }
+
+    /// Opens the command palette: the kit's `Combobox` listing every verb.
+    /// Any open menu goes first, as the contract asks: the palette opens
+    /// over no dialog.
+    pub fn open_palette(&mut self) {
+        self.row_menu = None;
+        self.inspector_more = false;
+        self.more = false;
+        self.status_menu = false;
+        self.protocol_menu = false;
+        self.filter_menu = false;
+        self.test_menu = false;
+        self.console_level_menu = false;
+        self.palette
+            .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    }
+
+    /// Closes the palette.
+    pub fn close_palette(&mut self) {
+        self.palette.close();
+    }
+
+    /// Opens the palette, or closes it when it is open: `Ctrl+K`.
+    pub fn toggle_palette(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    /// Runs the palette verb `id`, the one a `Combobox` row names. A verb
+    /// that needs a selection, chosen with none, says so in the status line
+    /// and is never disabled: the kit drops a disabled row's handler, and a
+    /// verb the user cannot choose cannot tell them what it needs.
+    pub fn run_palette_verb(&mut self, id: &str, tx: &mut Tx) {
+        let Some(verb) = verbs::VERBS.iter().find(|verb| verb.id == id) else {
+            return;
+        };
+        match verbs::run(self, verb, tx) {
+            verbs::Ran::Done => {}
+            verbs::Ran::NeedsSelection(words) => {
+                self.notice = Some(Notice::Info(format!("{}. {words}", verb.name)));
+            }
+        }
+    }
+
+    /// Folds one section shut, as its header's press does.
+    pub(crate) fn fold_settings_section(&mut self, section: settings::Section) {
+        self.settings_page.folded.insert(section);
+    }
+
+    /// The frame's poll for the text size, which a slider drag changes many
+    /// times a second: saved once it has held still since the last change
+    /// for `PANE_SETTLE`, so a drag across the band sends one job and never
+    /// one per stop. The stored size is what the last reply said; a
+    /// difference from the shown one arms the deadline, and a change while
+    /// it runs re-arms it.
+    pub fn poll_settings(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let shown = self.settings.text_size;
+        if shown == self.saved_settings.text_size {
+            self.settings_due = None;
+            return false;
+        }
+        if shown != self.settings_seen {
+            self.settings_seen = shown;
+            self.settings_due = Some(now + PANE_SETTLE.as_secs_f64());
+        }
+        let Some(due) = self.settings_due else {
+            return false;
+        };
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        self.settings_due = None;
+        // The reply's stored size settles the difference; until it lands the
+        // shown size is what the window keeps.
+        self.saved_settings.text_size = shown;
+        self.send(Job::SaveSetting {
+            setting: Setting::TextSize(shown),
+        });
+        false
+    }
+}
+
+/// Verbs that act on the selection, as the palette and the chords reach
+/// them. Each is the one row's own path or the batch's, so a verb never
+/// starts a lever the single Start button would have asked about first.
+impl App {
+    /// Start the selected rows. One row is the single Start, which asks
+    /// before a LAN bind; two or more are the batch bar's Start.
+    pub fn start_selection(&mut self) {
+        if self.table.selected_len() == 1 {
+            self.primary();
+        } else {
+            self.batch(BatchVerb::Start);
+        }
+    }
+
+    /// Stop the selected rows, as Start above.
+    pub fn stop_selection(&mut self) {
+        if self.table.selected_len() == 1 {
+            self.primary();
+        } else {
+            self.batch(BatchVerb::Stop);
+        }
+    }
+
+    /// Copy the one selected row's URL: `0` the SOCKS URL, `1` the HTTP
+    /// URL, `2` both, one a line. The same choice the row's More menu
+    /// offers, and the status line names the row.
+    pub fn copy_selection(&mut self, which: usize, tx: &mut Tx) {
+        let Some(row) = self.single_selected().cloned() else {
+            return;
+        };
+        self.copy_urls_of(&row, tx, which);
+        self.notice = Some(Notice::Info(format!("Copied {}'s URL", row.name)));
+    }
+
+    /// Open the routing preset picker for the one selected row.
+    pub fn attach_preset_to_selection(&mut self) {
+        if let Some(row) = self.single_selected() {
+            let id = row.id.clone();
+            self.open_attach(&id);
+        }
+    }
+
+    /// Clear the whole selection: the set, the anchor and the focus, as
+    /// Escape does with the table focused.
+    pub fn clear_selection(&mut self) {
+        self.table.clear_selection();
+        self.selection_changed();
+    }
+
+    /// The text size toggles between 100% and the 125% stop, as the old
+    /// palette's "Toggle large text" did. The poll saves it once it rests.
+    pub fn toggle_large_text(&mut self) {
+        let next = if self.settings.text_size == TextSize::DEFAULT {
+            TextSize::LARGE
+        } else {
+            TextSize::DEFAULT
+        };
+        let _ = self.set_setting(Setting::TextSize(next));
+    }
+
+    /// The row density, from the palette and the Settings card.
+    pub fn set_density_setting(&mut self, density: Density) {
+        let _ = self.set_setting(Setting::Density(density));
     }
 }
 
@@ -2906,16 +3236,43 @@ fn trim_sentence(words: &str) -> &str {
     words.trim().trim_end_matches('.')
 }
 
-/// The kit for a mode, built once per mode: the palette's tones set on the
-/// kit's own tokens.
-fn kit(dark: bool) -> &'static Kit {
-    static DARK: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
-    static LIGHT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
-    if dark {
-        DARK.get_or_init(|| palette::kit(true))
-    } else {
-        LIGHT.get_or_init(|| palette::kit(false))
+/// The kit for an appearance, built once per `(mode, accent, text size)`:
+/// the palette's tones set on the kit's own tokens, then its type scaled.
+/// At most two modes times seven accents times eleven text sizes are ever
+/// built, and only the ones a user reaches.
+fn kit(dark: bool, accent: Accent, size: TextSize) -> &'static Kit {
+    type Slot = std::sync::Mutex<Vec<((bool, Accent, u32), &'static Kit)>>;
+    static KITS: std::sync::OnceLock<Slot> = std::sync::OnceLock::new();
+    let kits = KITS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let key = (dark, accent, size.percent());
+    // A poisoned lock still holds a sound table: every kit is immutable once
+    // pushed, so a panic elsewhere left nothing half-built behind it.
+    let mut kits = kits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, kit)) = kits.iter().find(|(have, _)| *have == key) {
+        return kit;
     }
+    let built: &'static Kit = Box::leak(Box::new(appearance::scaled(
+        palette::kit(dark, accent),
+        size,
+    )));
+    kits.push((key, built));
+    built
+}
+
+/// The base kit for a mode: the Blue accent at 100%. For a measurement of
+/// colours or of type at the base size, which the user's accent and text
+/// size must not move. A view paints with [`kit`].
+pub(crate) fn base_kit(dark: bool) -> &'static Kit {
+    kit(dark, Accent::Blue, TextSize::DEFAULT)
+}
+
+/// The Blue kit for a mode at the user's text size: for a measurement that
+/// moves with the text size and not with the accent, the press test's pitch
+/// and the table's floor, which agree with the painted table at every size.
+pub(crate) fn scaled_kit(dark: bool, size: TextSize) -> &'static Kit {
+    kit(dark, Accent::Blue, size)
 }
 
 /// Runs the engine off the UI thread and posts each reply back with `deliver`.
@@ -2940,74 +3297,47 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let columns = app.poll_columns(now, tx);
     let engine = app.poll_engine(now, tx);
     let subscriptions = app.poll_subscriptions(now, tx);
+    let settings = app.poll_settings(now, tx);
     let toasts = app.poll_toasts(now, tx);
-    panes || columns || engine || subscriptions || toasts
+    panes || columns || engine || subscriptions || settings || toasts
 }
 
-/// Keys the focused control did not take: the kit's sidebar chord, the
-/// inspector's and the console's. `Ctrl+Shift+B` is the kit's own toggle,
-/// handled here because the kit's `SplitView` binds no key itself.
+/// Keys the focused control did not take. Every chord is the verb table's:
+/// `VERBS` says which chord does what, and this asks the table, so a chord
+/// cannot be bound here and missing from the Shortcuts section or the
+/// palette. Bare keys (`Delete`, `Escape`, `F5`) are chords the table names
+/// too; a focused field or the kit's table took theirs already, which is why
+/// this runs after them.
+///
+/// A chord stops at a modal. The kit's own trap keeps a modal's keys from
+/// the controls behind it, but this hook is the app's and the runtime calls
+/// it either way: without the gate, Ctrl+N behind the open palette would
+/// open the editor under it.
 fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if is_sidebar_toggle(ev) {
-        app.nav_pane.toggle();
-        return true;
+    let Some(verb) = verbs::verb_for(ev) else {
+        return false;
+    };
+    // Chords stop at a modal: the palette while it is open (its own chord
+    // toggles it), and every modal dialog.
+    if (app.palette.is_open() && verb.id != "palette") || app.chord_blocked() {
+        return false;
     }
-    if ev.is_command('f') && !ev.mods.shift {
-        tx.focus("filter-search", true);
-        return true;
-    }
-    if ev.is_command('r') && !ev.mods.shift {
-        app.refresh_scope();
-        return true;
-    }
-    if ev.is_command('i') && !ev.mods.shift {
-        if app.inspector.is_open() {
+    match verb.id {
+        // A toggle's way out returns the keyboard to the table, as closing
+        // the dock by its button does.
+        "inspector" if app.inspector.is_open() => {
             app.inspector.toggle();
             tx.focus("table", false);
-        } else {
-            app.inspector.toggle();
         }
-        return true;
-    }
-    if ev.is_command('`') && !ev.mods.shift {
-        if app.console_open {
+        "console" if app.console_open => {
             app.console_open = false;
             tx.focus("table", false);
-        } else {
-            app.toggle_console(tx);
         }
-        return true;
-    }
-    // Ctrl+1..3 pick the console's view without opening or closing the dock.
-    for (index, digit) in ['1', '2', '3'].into_iter().enumerate() {
-        if ev.is_command(digit) && !ev.mods.shift {
-            app.select_console_tab(index);
-            return true;
+        _ => {
+            verbs::run(app, verb, tx);
         }
     }
-    // Ctrl+. stops a running probe batch.
-    if ev.key == rune::Key::Command('.') && !ev.mods.shift {
-        app.stop_testing();
-        return true;
-    }
-    // Ctrl+E and Ctrl+Shift+E open the one editor: the endpoint's own draft,
-    // or the whole config's. Both are ignored while a modal is open, which the
-    // modal's own trap already enforces.
-    if ev.is_command('e') {
-        let kind = if ev.mods.shift {
-            EditorKind::Config
-        } else {
-            EditorKind::Endpoint
-        };
-        app.open_editor(kind, tx);
-        return true;
-    }
-    // Ctrl+N opens a blank draft.
-    if ev.is_command('n') && !ev.mods.shift {
-        app.open_editor_for_new(EditorKind::Config, tx);
-        return true;
-    }
-    false
+    true
 }
 
 /// The spec `run` opens and the headless tooling renders: the minimum is
@@ -3079,7 +3409,7 @@ pub fn run() {
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let kit = kit(cx.system_dark());
+    let kit = app.kit_now(cx.system_dark());
     let mut overlays: Vec<El> = Vec::new();
     let window = shell::window(app, cx, kit, &mut overlays);
     sheet::overlays(app, kit, &mut overlays);
@@ -3118,9 +3448,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 health,
                 history,
                 logs,
-                test_url,
                 presets,
                 rule_sets,
+                settings,
                 now,
                 error,
             } = *reply;
@@ -3133,7 +3463,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.health = health;
             app.history = history;
             app.logs = logs;
-            app.test_url = test_url;
+            app.take_settings(settings);
+            app.density = app.settings.density;
             app.set_presets(presets);
             app.rule_sets = rule_sets;
             app.now = Some(now);
@@ -3865,6 +4196,26 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         ))
                         .detail(error.to_string()),
                     );
+                }
+            }
+            true
+        }
+        Msg::SettingsSaved { result } => {
+            match result {
+                // The store's truth, whatever the window showed meanwhile.
+                Ok(settings) => app.take_settings(*settings),
+                Err((setting, error)) => {
+                    // The card that asked says so, where the user is looking;
+                    // the status line says it too, for a card scrolled away.
+                    let name = CARDS
+                        .iter()
+                        .find(|card| card.id == setting.card())
+                        .map_or("The setting", |card| card.name);
+                    app.notice = Some(Notice::Error(format!(
+                        "{name} was not saved: {}.",
+                        trim_sentence(&error)
+                    )));
+                    app.settings_page.failure = Some((setting.card(), error));
                 }
             }
             true

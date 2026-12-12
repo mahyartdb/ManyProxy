@@ -140,7 +140,7 @@ fn the_table_keeps_five_rows_with_the_console_open() {
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
-    let style = rune_kit::TableStyle::from_kit(kit(true));
+    let style = rune_kit::TableStyle::from_kit(base_kit(true));
     let floor = style.header_height + 5.0 * style.row_height;
     let (table, console) = (rect(&rt, "table"), rect(&rt, "console"));
     assert!(
@@ -332,7 +332,7 @@ struct MarkShape {
 /// The view the six-pair test mounts: the four lamps side by side, each
 /// keyed by its state, so the tree reports all four alike.
 fn lamps(_: &(), _: &mut Cx<()>) -> El {
-    let kit = kit(true);
+    let kit = base_kit(true);
     row()
         .key("lamps")
         .gap(20.0)
@@ -487,7 +487,7 @@ fn exactly_one_element_is_filled_with_the_accent() {
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
-    let accent = kit(true).c.bg_accent;
+    let accent = base_kit(true).c.bg_accent;
     let accent_filled = |rt: &Runtime<App>| -> Vec<String> {
         rt.elements()
             .into_iter()

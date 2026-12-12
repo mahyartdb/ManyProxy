@@ -255,7 +255,7 @@ fn a_lan_bind_shows_the_lan_caption_in_the_warn_tone() {
     assert_eq!(loop_text.as_deref(), Some("SOCKS5 \u{b7} HTTP"));
     assert_eq!(
         loop_color,
-        Some(kit(true).c.text_muted),
+        Some(base_kit(true).c.text_muted),
         "a loopback row's caption is muted ink"
     );
 }
@@ -325,14 +325,14 @@ fn group_and_protocol_fold_into_the_nameplate() {
     .expect("the nameplate is built");
     assert_eq!(name.text.as_deref(), Some("Amsterdam edge"));
     assert_eq!(name.text_style.map(|s| s.weight), Some(500.0));
-    assert_eq!(name.text_color, Some(kit(true).c.text_base));
+    assert_eq!(name.text_color, Some(base_kit(true).c.text_base));
     let cap = keyed_under(
         &h.rt,
         &path_of(&h.rt, &format!("row-{amsterdam}")).unwrap(),
         "caption",
     )
     .unwrap();
-    assert_eq!(cap.text_color, Some(kit(true).c.text_muted));
+    assert_eq!(cap.text_color, Some(base_kit(true).c.text_muted));
 }
 
 #[test]
@@ -538,7 +538,7 @@ fn a_failed_row_keeps_its_actions_shown() {
     // The rule at its seam: a row whose phase is not stopped or serving
     // builds its reserve shown, with no pointer and no focus on it.
     fn reserve_view(shown: &bool, _: &mut rune::Cx<bool>) -> El {
-        let kit = kit(true);
+        let kit = base_kit(true);
         col()
             .size(200.0, 40.0)
             .child(columns::reserve("1", kit, false, "Alpha", *shown))
@@ -616,7 +616,7 @@ fn compact_pitch_is_30_and_never_shrinks_a_target_below_24() {
     };
     let check =
         |rt: &Runtime<App>, density: Density| {
-            let style = table_style(density, kit(true));
+            let style = table_style(density, base_kit(true));
             assert_eq!(
                 header(rt),
                 style.header_height,
@@ -645,7 +645,7 @@ fn compact_pitch_is_30_and_never_shrinks_a_target_below_24() {
             }
         };
     assert_eq!(
-        table_style(Density::Comfortable, kit(true)).row_height,
+        table_style(Density::Comfortable, base_kit(true)).row_height,
         36.0
     );
     check(&h.rt, Density::Comfortable);
@@ -654,7 +654,10 @@ fn compact_pitch_is_30_and_never_shrinks_a_target_below_24() {
     for _ in 0..30 {
         h.frame();
     }
-    assert_eq!(table_style(Density::Compact, kit(true)).row_height, 30.0);
+    assert_eq!(
+        table_style(Density::Compact, base_kit(true)).row_height,
+        30.0
+    );
     check(&h.rt, Density::Compact);
     // The compact pitch drops the caption and keeps the name.
     let first = h.rt.state.rows[0].id.clone();

@@ -127,15 +127,14 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
 fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
     let row = SidebarRow::new(destination.name())
         .selected(app.nav == NavSelection::Destination(destination));
-    // `Routing presets` opens the manager; `Settings` waits for its task.
     let row = match destination {
         Destination::Presets => row.on_select(|app: &mut App, tx: &mut Tx| {
             app.nav = NavSelection::Destination(Destination::Presets);
             app.open_presets(tx);
         }),
-        Destination::Settings => {
-            row.on_select(move |app: &mut App, _| app.nav = NavSelection::Destination(destination))
-        }
+        Destination::Settings => row.on_select(|app: &mut App, tx: &mut Tx| {
+            app.open_settings(crate::settings::Section::Appearance, "appearance", tx);
+        }),
     };
     row.build(kit).key(destination.key())
 }

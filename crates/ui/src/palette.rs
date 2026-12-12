@@ -4,13 +4,21 @@
 //! success, warning and danger keep a neutral hue and one text tone, while
 //! the contract gives each signal a fill hue that never moves and a text
 //! tone per ground.
+//!
+//! The seed's accent is the user's: [`kit`] takes an [`Accent`], and every
+//! accent-bearing token the kit derives (the primary fill, the accent ink,
+//! the switch track, the focus ring unless set here) follows it. Health and
+//! error colours never do: they are set here, per mode, after the kit.
 
+use manyproxy_core::Accent;
 use rune::color::hex;
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed, StateColors};
 
-const DARK_SEED: (&str, &str, &str) = ("#0E1014", "#E9EBEF", "#5B8CFF");
-const LIGHT_SEED: (&str, &str, &str) = ("#F4F6F9", "#171A1F", "#2F63CC");
+pub use crate::appearance::{accent_fill, on_primary};
+
+const DARK_SEED: (&str, &str) = ("#0E1014", "#E9EBEF");
+const LIGHT_SEED: (&str, &str) = ("#F4F6F9", "#171A1F");
 
 /// The contract's panel colour: nav, band, engine bar, table heads. The kit
 /// has no token for it, so the shell paints it from here.
@@ -37,8 +45,10 @@ const LIGHT_ADVISORY: &str = "#9A6700";
 
 /// The signal text tones, per mode: `[on paper, on the selection wash]`. A
 /// tone that differs from the fill is that fill at the same hue, lightened
-/// (dark) or darkened (light) until it clears 4.5:1 on its ground: the
-/// contract's light advisory is 4.50:1 on paper and 4.21:1 on the wash.
+/// (dark) or darkened (light) until it clears 4.5:1 on its ground. The
+/// contract's light advisory fill is 4.50:1 on paper and 4.21:1 on the wash,
+/// short of the floor on the wash; its text tone `#956200` measures 4.82:1
+/// on paper and 4.51:1 on the wash.
 const DARK_SERVING_TEXT: (&str, &str) = ("#3FB950", "#3FB950");
 const DARK_ADVISORY_TEXT: (&str, &str) = ("#D29922", "#D29922");
 const DARK_FAILED_TEXT: (&str, &str) = ("#F85149", "#FD564D");
@@ -51,15 +61,17 @@ const LIGHT_FAILED_TEXT: (&str, &str) = ("#CF222E", "#CF222E");
 /// wash and 4.8:1 on paper.
 const LIGHT_MUTED_INK: &str = "#696D73";
 
-/// The focus ring: the contract's, per mode.
+/// The focus ring: the contract's, per mode. It is chrome the user reads
+/// keyboard focus by, so it never follows the accent. In light it is the
+/// contract's primary, the same value.
 const DARK_FOCUS: &str = "#7AA2FF";
-const LIGHT_FOCUS: &str = "#2F63CC";
 
-/// The contract's `primary` and `on primary`: the Blue accent's primary
-/// fill and the label on it, per mode. The kit's Submit variant is the
-/// one primary control, so it paints these.
-const DARK_ON_PRIMARY: &str = "#0B1020";
-const LIGHT_ON_PRIMARY: &str = "#FFFFFF";
+/// The contract's `primary`: the Blue accent's resting fill, per mode, and
+/// the label on it in dark. The accent presets read these as the one accent
+/// whose fill is a token and not a reconstruction (`appearance.rs`).
+pub(crate) const DARK_PRIMARY: &str = "#5B8CFF";
+pub(crate) const LIGHT_PRIMARY: &str = "#2F63CC";
+pub(crate) const DARK_ON_PRIMARY: &str = "#0B1020";
 
 /// Everything the contract's colour table names that the kit's `Palette`
 /// has no slot for. Read by the view; never a literal outside this file.
@@ -109,33 +121,58 @@ pub fn tones(dark: bool) -> Tones {
         failed_text: pair(failed_text),
     }
 }
-/// Builds the kit for a mode and sets the contract's tones on it, so every
-/// kit component that reads `success`, `warning`, `danger` or the focus ring
-/// paints the contract's hue with the on-paper text tone.
-pub fn kit(dark: bool) -> Kit {
-    let (t, seed) = (tones(dark), if dark { DARK_SEED } else { LIGHT_SEED });
-    let mut kit = Kit::from_palette(PaletteSeed {
-        bg: color(seed.0),
-        fg: color(seed.1),
-        accent: color(seed.2),
-    });
+
+/// The kit's seed for a mode and an accent: the paper and ink never move,
+/// the accent is the preset's primary fill.
+fn seed(dark: bool, accent: Accent) -> PaletteSeed {
+    let (paper, ink) = if dark { DARK_SEED } else { LIGHT_SEED };
+    PaletteSeed {
+        bg: color(paper),
+        fg: color(ink),
+        accent: accent_fill(accent, dark),
+    }
+}
+
+/// Builds the kit for a mode and an accent and sets the contract's tones on
+/// it, so every kit component that reads `success`, `warning`, `danger` or
+/// the focus ring paints the contract's hue with the on-paper text tone.
+pub fn kit(dark: bool, accent: Accent) -> Kit {
+    let t = tones(dark);
+    let mut kit = Kit::from_palette(seed(dark, accent));
     kit.c.success = state(t.serving_text[0], t.serving_fill);
     kit.c.warning = state(t.advisory_text[0], t.advisory_ring);
     kit.c.danger = state(t.failed_text[0], t.failed_fill);
-    kit.c.border_focus = color(if dark { DARK_FOCUS } else { LIGHT_FOCUS });
+    kit.c.border_focus = color(if dark { DARK_FOCUS } else { LIGHT_PRIMARY });
     // The primary button: the accent's fill and the label on it.
     kit.c.bg_icon_button_contrast = kit.c.bg_accent;
-    kit.c.submit_fg = color(if dark {
-        DARK_ON_PRIMARY
-    } else {
-        LIGHT_ON_PRIMARY
-    });
+    kit.c.submit_fg = on_primary(dark);
     kit.c.submit_icon = kit.c.submit_fg;
+    // The accent ink tints selected text, switches and links on every ground,
+    // and the kit solves it against the paper alone. Where it is under the
+    // floor on the selection wash, the darkest the contract allows, it takes
+    // the ink in small steps until it clears: the same hue, as far toward the
+    // text colour as that ground needs and no further.
+    let wash = t.wash;
+    kit.c.text_accent = legible_on(kit.c.text_accent, kit.c.text_base, wash, 4.5);
+    kit.c.icon_accent = legible_on(kit.c.icon_accent, kit.c.text_base, wash, 3.0);
     if !dark {
         kit.c.text_muted = color(LIGHT_MUTED_INK);
         kit.c.icon_muted = color(LIGHT_MUTED_INK);
     }
     kit
+}
+
+/// `ink` as it must read on `ground`: itself when it already clears `floor`,
+/// else `ink` mixed toward `toward` by the first of 24 equal steps that
+/// does. A colour already past the floor is returned unchanged.
+fn legible_on(ink: Color, toward: Color, ground: Color, floor: f32) -> Color {
+    if contrast(ink, ground) >= floor {
+        return ink;
+    }
+    (1..=24)
+        .map(|step| ink.mix(toward, step as f32 / 24.0))
+        .find(|mixed| contrast(*mixed, ground) >= floor)
+        .unwrap_or(toward)
 }
 
 fn state(fg: Color, hue: Color) -> StateColors {
@@ -162,13 +199,14 @@ pub fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn color(value: &str) -> Color {
+pub(crate) fn color(value: &str) -> Color {
     hex(value).unwrap_or_else(|| panic!("palette constant {value:?} is not #rrggbb"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manyproxy_core::Accent;
 
     /// One measured tone: `(signal, mode, ground, ratio, passes)`.
     type Row = (&'static str, &'static str, &'static str, f32, bool);
@@ -180,7 +218,7 @@ mod tests {
         for dark in [true, false] {
             let mode = if dark { "dark" } else { "light" };
             let t = tones(dark);
-            let paper = kit(dark).c.page;
+            let paper = kit(dark, Accent::Blue).c.page;
             for (signal, text) in [
                 ("serving", t.serving_text),
                 ("advisory", t.advisory_text),
@@ -218,18 +256,20 @@ mod tests {
     #[test]
     fn the_kit_signal_fg_is_the_on_paper_tone() {
         for dark in [true, false] {
-            let kit = kit(dark);
             let t = tones(dark);
-            assert_eq!(kit.c.success.fg, t.serving_text[0]);
-            assert_eq!(kit.c.warning.fg, t.advisory_text[0]);
-            assert_eq!(kit.c.danger.fg, t.failed_text[0]);
-            assert_eq!(
-                kit.c.success.icon, t.serving_fill,
-                "the fill hue does not move"
-            );
-            assert_eq!(kit.c.danger.icon, t.failed_fill);
-            assert_eq!(kit.c.warning.icon, t.advisory_ring);
-            assert_eq!(kit.dark, dark);
+            for accent in Accent::ALL {
+                let kit = kit(dark, accent);
+                assert_eq!(kit.c.success.fg, t.serving_text[0]);
+                assert_eq!(kit.c.warning.fg, t.advisory_text[0]);
+                assert_eq!(kit.c.danger.fg, t.failed_text[0]);
+                assert_eq!(
+                    kit.c.success.icon, t.serving_fill,
+                    "the fill hue does not move"
+                );
+                assert_eq!(kit.c.danger.icon, t.failed_fill);
+                assert_eq!(kit.c.warning.icon, t.advisory_ring);
+                assert_eq!(kit.dark, dark);
+            }
         }
     }
 
@@ -237,7 +277,7 @@ mod tests {
     fn ink_muted_ink_the_rim_and_the_focus_ring_meet_the_floor() {
         for dark in [true, false] {
             let mode = if dark { "dark" } else { "light" };
-            let kit = kit(dark);
+            let kit = kit(dark, Accent::Blue);
             let t = tones(dark);
             let paper = kit.c.page;
             for (name, ink) in [("ink", kit.c.text_base), ("muted ink", kit.c.text_muted)] {
@@ -260,5 +300,19 @@ mod tests {
                 "{mode} on primary over the accent fill is {ratio:.2}:1"
             );
         }
+    }
+
+    /// The contract's `primary` and `on primary`, to the value: the one
+    /// accent fill that is a token and not a reconstruction is pinned here,
+    /// where the token lives. The light focus ring is the same value.
+    #[test]
+    fn the_primary_tokens_are_the_contracts() {
+        assert_eq!(color(DARK_PRIMARY), color("#5B8CFF"));
+        assert_eq!(color(LIGHT_PRIMARY), color("#2F63CC"));
+        assert_eq!(color(DARK_ON_PRIMARY), color("#0B1020"));
+        assert_eq!(
+            kit(false, Accent::Blue).c.border_focus,
+            color(LIGHT_PRIMARY)
+        );
     }
 }

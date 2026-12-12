@@ -51,11 +51,23 @@ fn type_text(rt: &mut Runtime<App>, text: &str) {
     }
 }
 
+/// A Ctrl chord as a keyboard sends it on Windows and Linux: Ctrl is the
+/// primary modifier, and `cmd` reports it alongside `ctrl`, as `Mods` says.
+fn ctrl(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    }
+}
+
 fn focus_search(rt: &mut Runtime<App>) {
-    rt.key(KeyEvent {
-        key: Key::Command('f'),
-        mods: Mods::default(),
-    });
+    // The verb table matches a chord's modifiers as held, so the chord is
+    // sent with Ctrl down: a bare `Command('f')` is a key no keyboard sends.
+    rt.key(ctrl(Key::Command('f')));
     rt.frame(1.0 / 60.0);
 }
 
@@ -606,10 +618,9 @@ fn update_current_scope_refreshes_the_scoped_source_or_group() {
         app.sync();
     });
     h.rt.update(|app, _| app.set_scope(LibraryScope::Group("work".to_owned())));
-    h.rt.key(KeyEvent {
-        key: Key::Command('r'),
-        mods: Mods::default(),
-    });
+    // Ctrl+R is the verb table's `Refresh the scope`; the chord is sent with
+    // its modifier held, as the table matches chords.
+    h.rt.key(ctrl(Key::Command('r')));
     h.rt.frame(1.0 / 60.0);
     let job = h.jobs.try_recv().expect("Ctrl+R sent a refresh");
     match job {

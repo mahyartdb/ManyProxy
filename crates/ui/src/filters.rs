@@ -442,6 +442,11 @@ impl App {
     /// and protocol stay.
     pub fn set_scope(&mut self, scope: manyproxy_core::LibraryScope) {
         if self.scope == scope {
+            // The scope is already this one, so the selection and the rows
+            // stay; but the nav follows the press. From a footer destination
+            // (Settings, Routing presets) `All configs` is the way back to
+            // the library, and a row that does nothing there strands the page.
+            self.nav = crate::nav::NavSelection::Scope(scope);
             return;
         }
         self.scope = scope.clone();

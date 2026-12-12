@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use crate::{row_key, App, Confirm, Notice};
-use manyproxy_core::requires_lan_confirm;
-use rune::{row, text, El, PointerPress};
+use manyproxy_core::{requires_lan_confirm, ProxyConfig};
+use rune::{row, text, El, PointerPress, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem};
 
 /// What a batch does to the rows it snapshotted.
@@ -305,7 +305,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
             .key(format!("row-menu-{id}-copy-{which}"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
-                app.copy_url(&id, tx, which);
+                app.copy_row_url(&id, tx, which);
             })
     };
     let both = {
@@ -314,7 +314,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
             .key(format!("row-menu-{id}-copy-both"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
-                app.copy_url(&id, tx, 2);
+                app.copy_row_url(&id, tx, 2);
             })
     };
     let preset = {
@@ -362,19 +362,24 @@ impl App {
         self.row_menu = Some((id.to_owned(), point));
     }
 
-    /// Puts one of a row's URLs on the clipboard: `0` the SOCKS URL, `1` the
-    /// HTTP URL, `2` both, one a line.
-    fn copy_url(&mut self, id: &str, tx: &mut rune::Tx, which: usize) {
-        let Some(row) = self.row(id) else {
+    /// Puts one of row `id`'s URLs on the clipboard: `0` the SOCKS URL, `1`
+    /// the HTTP URL, `2` both, one a line. The row's menu and the copy verbs
+    /// share it, so the two never copy different things.
+    pub fn copy_row_url(&mut self, id: &str, tx: &mut Tx, which: usize) {
+        let Some(row) = self.row(id).cloned() else {
             return;
         };
+        self.copy_urls_of(&row, tx, which);
+    }
+
+    /// [`App::copy_row_url`] for a row in hand.
+    pub(crate) fn copy_urls_of(&mut self, row: &ProxyConfig, tx: &mut Tx, which: usize) {
         let (socks, http) = manyproxy_core::proxy_urls(&row.bind_ip, row.port);
-        let copied = match which {
+        tx.copy(match which {
             0 => socks,
             1 => http,
             _ => format!("{socks}\n{http}"),
-        };
-        tx.copy(copied);
+        });
     }
 
     /// One row's Start or Stop: the same path the single Start button takes,

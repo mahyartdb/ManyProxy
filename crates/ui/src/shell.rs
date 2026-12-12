@@ -10,6 +10,7 @@ use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
 use crate::batch;
 use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
+use nav::NavSelection;
 
 /// The slot that holds the status line and Start/Stop, or the batch bar.
 pub const SLOT: f32 = 36.0;
@@ -24,10 +25,10 @@ pub const CONSOLE_MAX: f32 = 480.0;
 /// The split's key, so the view can read its laid-out height back.
 const SPLIT: &str = "console-split";
 
-/// The table's floor: the header plus five rows at the current pitch. Below
-/// it the console takes no more height from the table.
-pub fn table_floor(density: Density) -> f32 {
-    let style = table_style(density, crate::kit(true));
+/// The table's floor: the header plus five rows at the current pitch and
+/// text size. Below it the console takes no more height from the table.
+pub fn table_floor(density: Density, kit: &Kit) -> f32 {
+    let style = table_style(density, kit);
     style.header_height + 5.0 * style.row_height
 }
 
@@ -61,9 +62,10 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
 
 /// The band: the title, the library total, the Columns sheet's entry point,
 /// Import and Add. The contract's `N of M` is the filtered count and belongs
-/// to the filter row; until that lands the band carries the total. Search
-/// and the palette anchor arrive with their tasks.
-fn band(app: &App, kit: &'static Kit) -> Toolbar {
+/// to the filter row; until that lands the band carries the total. The
+/// palette's trigger is the band's last control; Search arrives with its
+/// task.
+fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
     let total = app.rows.len();
     Toolbar::new()
         .title("ManyProxy")
@@ -101,6 +103,7 @@ fn band(app: &App, kit: &'static Kit) -> Toolbar {
                 .build(kit)
                 .key("columns-action"),
         )
+        .trailing(palette)
 }
 
 /// The `SplitView`: nav, band, main column, inspector. The panes are the
@@ -119,7 +122,7 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
             |s: &mut App| &mut s.inspector,
             inspector::inspector(app, kit, overlays),
         )
-        .toolbar(band(app, kit))
+        .toolbar(band(app, kit, crate::commands::palette(app, kit, overlays)))
         .sidebar_toggle(SidebarToggle::new().in_header())
         .flat_main(true)
         .frame_inset(0.0)
@@ -146,6 +149,16 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
 /// or a library still loading, and a plate that mounted for one frame would
 /// be a flash, and an exit animation the table would pay for in commits.
 pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    // Settings stands where the table stands while the nav's `Settings` is
+    // selected: a page, not a dialog, and reachable on an empty library too.
+    if app.nav == NavSelection::Destination(nav::Destination::Settings) {
+        return col()
+            .key("main")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(crate::settings::page(app, kit, overlays));
+    }
     if app.rows.is_empty() && app.now.is_some() {
         return col()
             .key("main")
@@ -200,7 +213,7 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     };
     let split = SplitPane::vertical(ratio, table_el, console_el)
         .key(SPLIT)
-        .min_sizes(table_floor(app.density), console_min)
+        .min_sizes(table_floor(app.density, kit), console_min)
         .label("Resize table and console")
         // A drag follows the pointer: the height lands, it does not spring.
         .on_change_tx(|app: &mut App, ratio, tx| {

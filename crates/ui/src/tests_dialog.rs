@@ -672,7 +672,7 @@ fn dialog_footers_audit_every_plain_dialog() {
     // And the builder the footers share is the one every plain dialog uses.
     let mut layer = Vec::new();
     layer.push(plain_dialog_footer(
-        crate::kit(true),
+        crate::base_kit(true),
         "audit",
         "audit-cancel",
         "audit-commit",

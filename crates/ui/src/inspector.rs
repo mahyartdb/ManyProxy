@@ -18,7 +18,7 @@ use rune_kit::{
 };
 
 use crate::palette;
-use crate::{batch::BatchVerb, App, Confirm, ConsoleScope, ConsoleTab, Notice};
+use crate::{batch::BatchVerb, App, Confirm, ConsoleScope, ConsoleTab};
 
 /// The last probe table's rows.
 const PROBE_ROWS: usize = 10;
@@ -498,7 +498,7 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                 );
         }
     }
-    let test_url = app.test_url.clone();
+    let test_url = crate::settings::effective_test_url(&app.settings.test_url).to_owned();
     body = body
         .child(
             row()
@@ -526,11 +526,9 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                     Button::new("Change")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press(|app: &mut App| {
-                            app.notice = Some(Notice::Info(
-                                "The test URL is set in Settings; Settings arrives with its task."
-                                    .to_owned(),
-                            ));
+                        .help("Change the test URL in Settings")
+                        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+                            app.open_settings(crate::settings::Section::Network, "test-url", tx)
                         })
                         .build(kit)
                         .key("inspector-test-url"),

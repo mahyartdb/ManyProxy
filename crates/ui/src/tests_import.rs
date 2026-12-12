@@ -696,7 +696,11 @@ fn a_failed_refresh_keeps_the_last_good_members() {
             .into_iter()
             .find(|e| e.key.as_deref() == Some("freshness-dot"))
             .expect("a dot");
-    assert_eq!(dot.fill, crate::kit(true).c.danger.icon, "the dot is red");
+    assert_eq!(
+        dot.fill,
+        crate::base_kit(true).c.danger.icon,
+        "the dot is red"
+    );
 }
 
 /// New: nothing fetches unless the user asked, except a subscription whose

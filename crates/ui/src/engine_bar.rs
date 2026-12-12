@@ -270,17 +270,14 @@ const QUESTION: rune::Icon = rune::Icon {
     body: r#"<path d="M6.2 6.1a1.9 1.9 0 1 1 2.6 1.8c-.6.3-.8.7-.8 1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.6" r="0.9" fill="currentColor"/>"#,
 };
 
-/// `?`: the shortcuts list. The palette's task builds the list itself; until
-/// then the key names the shortcut that opens it.
+/// `?`: the shortcuts list, which is Settings' Shortcuts section.
 fn help(kit: &'static Kit) -> El {
     IconButton::new(&QUESTION)
         .variant(IconButtonVariant::GhostMuted)
         .label("Keyboard shortcuts")
         .help("Keyboard shortcuts")
-        .on_press(|app: &mut App| {
-            app.notice = Some(crate::Notice::Info(
-                "The shortcuts list arrives with the Settings task.".to_owned(),
-            ));
+        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+            app.open_settings_section(crate::settings::Section::Shortcuts, tx);
         })
         .build(kit)
         .key("engine-help")

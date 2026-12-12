@@ -1087,3 +1087,6 @@ mod import_tests;
 
 #[path = "tests_preset.rs"]
 mod preset_tests;
+
+#[path = "tests_settings.rs"]
+mod settings_tests;

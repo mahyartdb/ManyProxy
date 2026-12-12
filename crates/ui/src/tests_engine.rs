@@ -1407,7 +1407,7 @@ fn the_console_content_keeps_its_height_mid_flight() {
 /// New: the table keeps five rows whatever the dock's height.
 #[test]
 fn the_console_never_leaves_fewer_than_five_rows() {
-    let style = rune_kit::TableStyle::from_kit(kit(true));
+    let style = rune_kit::TableStyle::from_kit(base_kit(true));
     let floor = style.header_height + 5.0 * style.row_height;
     for size in [(1100.0, 640.0), (1100.0, 720.0), (1400.0, 900.0)] {
         for height in [160.0, 240.0, 480.0] {

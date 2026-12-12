@@ -123,9 +123,13 @@ impl App {
             return;
         }
         let inside = press.x >= 0.0 && press.x <= press.w && press.y >= 0.0 && press.y <= press.h;
-        // The table's own pitch and header height, so this agrees with where
-        // the kit drew the rows whatever the density.
-        let style = table_style(self.density, crate::kit(true));
+        // The table's own pitch and header height at the user's text size,
+        // so this agrees with where the kit drew the rows whatever the
+        // density and the text size.
+        let style = table_style(
+            self.density,
+            crate::scaled_kit(true, self.settings.text_size),
+        );
         let rows_end = style.header_height + self.visible.len() as f32 * style.row_height;
         if inside && (press.y < style.header_height || press.y > rows_end) {
             self.table.clear_selection();

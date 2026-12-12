@@ -56,7 +56,70 @@ pub const SCENES: &[Scene] = &[
     ("presets", scene_presets),
     ("preset-rules", scene_preset_rules),
     ("preset-attach", scene_preset_attach),
+    ("settings", scene_settings),
+    ("settings-behaviour", scene_settings_behaviour),
+    ("settings-shortcuts", scene_settings_shortcuts),
+    ("palette", scene_palette),
 ];
+
+/// Settings on Appearance, over the table scene's library: the nav's
+/// `Settings` selected, every section open. The appearance is `System`, so
+/// the render's `--theme` picks the mode as Windows would, and the segment
+/// reads `System`; the accent is Teal, so the swatches and the chosen one's
+/// ring are seen against the paper.
+///
+/// The text cards' fields are seeded from the stored values, as a window
+/// whose load reply has landed shows them: the scene stands in for that
+/// reply, or the fields would read empty.
+fn scene_settings(app: &mut App) {
+    scene_table(app);
+    app.now = Some(now_unix());
+    app.engine = crate::Engine::Ready;
+    app.settings.appearance = crate::appearance::Appearance::System;
+    app.settings.accent = manyproxy_core::Accent::Teal;
+    let stored = app.settings.clone();
+    app.settings_page.take_stored(&stored);
+    app.show_settings(crate::settings::Section::Appearance, "appearance");
+}
+
+/// Settings on Behaviour, with the tray icon off: the Close button card is
+/// indented under Show tray icon, disabled, and says why. Appearance is
+/// folded shut, and the page opens with Behaviour's header at the top of
+/// its scroll, as opening on a section does (the `Runtime` tests prove
+/// that path by a press and by a link).
+fn scene_settings_behaviour(app: &mut App) {
+    scene_settings(app);
+    app.settings.show_tray_icon = false;
+    app.fold_settings_section(crate::settings::Section::Appearance);
+    app.show_settings(crate::settings::Section::Behaviour, "tray-icon");
+}
+
+/// Settings on Shortcuts: every verb beside its key. The sections above it
+/// are folded shut, as a user who wants Shortcuts at the top of the page
+/// leaves them, so the still shows the list and not the page's head.
+fn scene_settings_shortcuts(app: &mut App) {
+    scene_settings(app);
+    for section in crate::settings::Section::ALL {
+        if section != crate::settings::Section::Shortcuts {
+            app.fold_settings_section(section);
+        }
+    }
+    app.show_settings_section(crate::settings::Section::Shortcuts);
+}
+
+/// The command palette open over the table, with one row selected so the
+/// selection's verbs come first and say what they do instead of what they
+/// need. (One row: the kit's `TableState` has a writer for a single
+/// selection and none for a set.)
+fn scene_palette(app: &mut App) {
+    scene_table(app);
+    app.now = Some(now_unix());
+    app.engine = crate::Engine::Ready;
+    app.settings.appearance = crate::appearance::Appearance::System;
+    let id = app.rows[0].id.clone();
+    select_one(app, &id);
+    app.open_palette();
+}
 
 /// First run: a library that has never held a config, and the engine beside
 /// the app. The plate carries the lesson and the paste field.
@@ -650,9 +713,8 @@ fn scene_table_compact(app: &mut App) {
 }
 
 /// The same table with a row's menu open where the row was right-clicked.
-/// A scene cannot seed a selection: the kit's set is written only by its own
-/// input path, so the menu here opened on an unselected row, which it takes
-/// into the set.
+/// The kit's `TableState` has no writer for a set of rows, and the menu
+/// here opened on an unselected row, which it takes into the set.
 fn scene_table_context_menu(app: &mut App) {
     scene_table(app);
     app.open_row_menu("4", rune::PointerPress { x: 620.0, y: 260.0 });
