@@ -21,6 +21,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - Routing presets can still be imported, edited and attached, but their rules are not applied yet: every config uses its own connection. The preset manager and the attach dialog say so. Making presets apply is planned.
 - VLESS configs that use `encryption` connect much less often than before. Import and start still work; expect most connection attempts through such a config to fail.
 - A config of the custom-config kind, which held a hand-written sing-box or Xray config, is accepted by ManyProxy but fails the engine's config check: mihomo does not read that format. The config stays in the library and can be deleted or exported.
+- The library now builds against the same version of the Windows API bindings as the engine's dependencies, so a dependency update can no longer leave the two out of step.
 
 ### Fixed
 
