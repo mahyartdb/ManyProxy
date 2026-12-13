@@ -10,8 +10,8 @@
 //! the switch track, the focus ring unless set here) follows it. Health and
 //! error colours never do: they are set here, per mode, after the kit.
 
-use manyproxy_core::Accent;
-use rune::color::hex;
+use manyproxy_core::{Accent, RowPhase};
+use rune::color::{hex, srgb_encode};
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed, StateColors};
 
@@ -190,6 +190,79 @@ pub fn serving_fill(kit: &Kit) -> Color {
 
 pub fn failed_fill(kit: &Kit) -> Color {
     kit.c.danger.icon
+}
+
+/// The tray icon's side, in pixels: the tray's small-icon size at 100%.
+pub const TRAY_ICON_SIZE: u32 = 16;
+
+/// The tray icon, as the row's mark drawn large on a transparent ground, so
+/// the product has one state language. The square stands in the middle two
+/// thirds of the icon, clear of the tray's own highlight: serving is the
+/// filled square, stopped the hollow one (a ring of the same 1.25-per-10
+/// stroke), failed the diamond, and starting the square with its left half
+/// filled. Straight RGBA rows, as `rune::TrayIcon` takes them.
+pub fn tray_icon(dark: bool, phase: RowPhase) -> Vec<u8> {
+    let t = tones(dark);
+    let side = TRAY_ICON_SIZE;
+    let margin = side as f32 / 4.0;
+    let square = side as f32 - 2.0 * margin;
+    let stroke = square * (1.25 / 10.0);
+    let (fill, shape) = match phase {
+        RowPhase::Stopped => (t.stopped_stroke, Shape::Hollow),
+        RowPhase::Running => (t.serving_fill, Shape::Full),
+        RowPhase::Starting => (t.serving_fill, Shape::Half),
+        RowPhase::Failed => (t.failed_fill, Shape::Diamond),
+    };
+    let channel = |c: f32| (srgb_encode(c.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    let mut rgba = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        for x in 0..side {
+            // The pixel's centre, measured from the square's centre.
+            let (px, py) = (
+                x as f32 + 0.5 - side as f32 / 2.0,
+                y as f32 + 0.5 - side as f32 / 2.0,
+            );
+            let (px, py) = if shape == Shape::Diamond {
+                // The square turned 45 degrees: measure in its own axes.
+                (
+                    (px + py) * std::f32::consts::FRAC_1_SQRT_2,
+                    (py - px) * std::f32::consts::FRAC_1_SQRT_2,
+                )
+            } else {
+                (px, py)
+            };
+            let half = square / 2.0;
+            let inside_square = px.abs() <= half && py.abs() <= half;
+            let lit = match shape {
+                Shape::Hollow | Shape::Half => {
+                    inside_square
+                        && (px.abs() >= half - stroke
+                            || py.abs() >= half - stroke
+                            || (shape == Shape::Half && px <= 0.0))
+                }
+                Shape::Full | Shape::Diamond => inside_square,
+            };
+            if !lit {
+                continue;
+            }
+            let at = ((y * side + x) * 4) as usize;
+            rgba[at..at + 4].copy_from_slice(&[
+                channel(fill.r),
+                channel(fill.g),
+                channel(fill.b),
+                255,
+            ]);
+        }
+    }
+    rgba
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Hollow,
+    Half,
+    Full,
+    Diamond,
 }
 
 /// WCAG 2.x contrast ratio of `a` against `b`. `Color` is linear, so its

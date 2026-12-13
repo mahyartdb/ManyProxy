@@ -30,18 +30,41 @@ stops a running test from anywhere.
   the sparkline, the latest latency, and the failure reason of the last bad
   probe. `Clear test results` in the engine bar's `⋯` menu wipes the evidence
   after a confirm.
-- **Restore on launch.** An app-wide switch in Settings. When on, the configs
-  that were running when ManyProxy last exited come back on launch. LAN
-  binds still ask first. It looks at what was running, not at any per-config
-  switch.
+- **Restore on launch.** An app-wide switch in Settings. When on, the
+  configs that were running when ManyProxy last exited come back on launch.
+  A config needs its own `Start with ManyProxy` switch on too. LAN binds
+  still ask first.
 - **Start with ManyProxy.** A per-config switch in the row's menu and the
   batch bar. It is on after you Start a config and off after you Stop it, so
   it records which configs you mean to keep running.
+
+## Closing, the tray and quitting
+
+With **Show tray icon** on, closing the window hides it and keeps every
+config serving. ManyProxy stays in the notification area: double-click the
+icon, or right-click it and choose `Show`, to bring the window back. The
+icon's tooltip reads the same as the engine bar, `3 serving`, and its menu
+offers `Show`, `Start all`, `Stop all` and `Quit`.
+
+With the tray icon off, closing the window quits. **Close button** in
+Settings chooses between the two while the icon is on.
+
+Quitting stops every config. If any are serving when you quit, whether from
+the tray's `Quit` or by closing the window with the tray off, ManyProxy
+asks first and names each one. The answer is on `Cancel`, so pressing
+`Enter` keeps everything serving.
+
+Opening ManyProxy again while it is running brings the window back instead
+of starting a second copy.
+
+## Share links
+
+A `manyproxy://add/…` link opens ManyProxy from a browser, a chat or the
+Run box. It shows the import preview first, and nothing is added until you
+choose `Import`.
 
 ## When something refuses
 
 Every action stays enabled and explains itself instead of disabling: starting
 with an empty library says so, an already-running row says so, a failed start
-carries the engine's error and keeps the old endpoint serving. The tray icon
-keeps the pool alive when the window closes (that choice is in Settings too),
-and right-clicking it offers `Start all`, `Stop all`, `Show`, and `Quit`.
+carries the engine's error and keeps the old endpoint serving.

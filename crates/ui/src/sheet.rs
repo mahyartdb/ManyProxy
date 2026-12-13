@@ -15,6 +15,7 @@ use rune_kit::{
 
 use crate::dialog::{dialog_field, field_control, labelled_input, labelled_textarea};
 use crate::forms::preset::{row_detail, rule_set_detail, rule_summary, NOT_APPLIED_NOTE};
+use crate::lifetime;
 use crate::{batch::BatchVerb, App, Confirm};
 
 /// Builds `dialog` into the overlay `layer`: the one shared piece of overlay
@@ -44,7 +45,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
         Confirm::Batch { lan, .. } => lan_confirm_description(lan),
         Confirm::LanCommit { name, bind } => lan_confirm_text(name, bind),
         Confirm::Delete { .. } | Confirm::ClearHealth | Confirm::StopAll { .. } => return,
-        Confirm::RemovePreset { .. } => return,
+        Confirm::RemovePreset { .. } | Confirm::Quit { .. } => return,
     };
     dialog(
         Dialog::new("lan-confirm", LAN_CONFIRM_TITLE)
@@ -79,6 +80,7 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                                 | Some(Confirm::ClearHealth)
                                 | Some(Confirm::StopAll { .. })
                                 | Some(Confirm::RemovePreset { .. })
+                                | Some(Confirm::Quit { .. })
                                 | None => {}
                             })
                             .build(kit)
@@ -1060,6 +1062,41 @@ fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec
     );
 }
 
+/// The quit confirm: what a quit stops, every serving config by name, with
+/// Cancel on the safe answer. One dialog for the close button's quit and
+/// the tray's Quit. Nothing stops until the answer.
+fn quit_confirm(names: &[String], kit: &Kit, layer: &mut Vec<El>) {
+    let description = lifetime::quit_words(names);
+    dialog(
+        Dialog::new("quit-confirm", "Quit ManyProxy?")
+            .open(true)
+            .description(description)
+            .fit()
+            .on_close(|app: &mut App| app.confirm = None)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(safe(
+                        kit,
+                        "Cancel",
+                        "quit-confirm-cancel",
+                        |app: &mut App| app.confirm = None,
+                    ))
+                    .child(
+                        Button::new("Stop all and quit")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(|app: &mut App| app.confirm_quit())
+                            .build(kit)
+                            .key("quit-confirm-quit"),
+                    ),
+            ),
+        kit,
+        layer,
+    );
+}
+
 /// Builds whichever dialogs `app` has open into the kit's overlay `layer`, and
 /// the toast region above them: a toast traps nothing, so it stays visible and
 /// inert under a dialog and its actions work when the dialog closes.
@@ -1091,6 +1128,7 @@ pub fn overlays(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),
         Some(Confirm::ClearHealth) => clear_health_confirm(kit, layer),
         Some(Confirm::StopAll { ids, names }) => stop_all_confirm(ids, names, kit, layer),
+        Some(Confirm::Quit { names }) => quit_confirm(names, kit, layer),
         Some(Confirm::RemovePreset { name, attached, .. }) => {
             remove_preset_confirm(name, *attached, kit, layer)
         }

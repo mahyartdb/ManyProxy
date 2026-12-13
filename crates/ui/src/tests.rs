@@ -1090,3 +1090,6 @@ mod preset_tests;
 
 #[path = "tests_settings.rs"]
 mod settings_tests;
+
+#[path = "tests_lifetime.rs"]
+mod lifetime_tests;

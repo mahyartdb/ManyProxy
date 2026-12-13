@@ -60,6 +60,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-behaviour", scene_settings_behaviour),
     ("settings-shortcuts", scene_settings_shortcuts),
     ("palette", scene_palette),
+    ("quit-confirm", scene_quit_confirm),
 ];
 
 /// Settings on Appearance, over the table scene's library: the nav's
@@ -105,6 +106,21 @@ fn scene_settings_shortcuts(app: &mut App) {
         }
     }
     app.show_settings_section(crate::settings::Section::Shortcuts);
+}
+
+/// The quit confirm over the table, three serving and named: the dialog
+/// the close button opens with the tray off, and the tray's Quit with
+/// anything serving. Its focus is on Cancel. The appearance is `System`,
+/// so the render's `--theme` picks the mode as Windows would.
+fn scene_quit_confirm(app: &mut App) {
+    scene_table(app);
+    app.engine = crate::Engine::Ready;
+    app.settings.appearance = crate::appearance::Appearance::System;
+    // The three serving rows of the table scene: Amsterdam edge, London
+    // gateway and Singapore relay.
+    app.confirm = Some(Confirm::Quit {
+        names: crate::lifetime::serving_names(app),
+    });
 }
 
 /// The command palette open over the table, with one row selected so the

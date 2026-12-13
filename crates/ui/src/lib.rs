@@ -15,14 +15,17 @@ mod filters;
 mod first_run;
 mod forms;
 mod inspector;
+mod lifetime;
 mod mark;
 mod nav;
+mod notify;
 mod palette;
 mod scenes;
 mod selection;
 mod settings;
 mod sheet;
 mod shell;
+mod tray;
 mod update;
 mod verbs;
 #[cfg(test)]
@@ -65,6 +68,8 @@ pub use forms::{
     ToastKind, ToastRun, ToastSpec, Toasts, ERROR_HARD_CAP_SECS, ERROR_SECS, MAX_ACTIONS,
     SUCCESS_SECS, UNDO_SECS,
 };
+pub use lifetime::{partition_restore, Close, CloseAnswer};
+pub use notify::Event as NoticeEvent;
 pub use palette::contrast;
 
 #[cfg(not(test))]
@@ -246,6 +251,9 @@ enum Job {
         id: String,
         port: u16,
     },
+    /// Stop every endpoint and write what serves as nothing: the one job a
+    /// quit is, so nothing serves after the reply lands.
+    Quit,
 }
 
 /// One library read: every fact a repaint needs, in one reply.
@@ -266,9 +274,22 @@ struct RowsReply {
     rule_sets: Vec<RuleSetRow>,
     /// The stored settings, as the store holds them.
     settings: Settings,
+    /// What the first list's launch restore did, and `None` on every later
+    /// reply: the configs it started, the ones it could not, and the LAN
+    /// ones waiting for their confirm.
+    restored: Option<Box<LaunchRestore>>,
     /// The worker's clock when it read the library, in Unix seconds.
     now: i64,
     error: Option<String>,
+}
+
+/// What one launch restore did.
+#[derive(Debug)]
+struct LaunchRestore {
+    started: Vec<String>,
+    failed: Vec<String>,
+    /// The configs bound beyond the machine, which ask before they start.
+    gated: Vec<ProxyConfig>,
 }
 
 /// A worker's reply; applied on the UI thread by [`apply`].
@@ -284,12 +305,18 @@ enum Msg {
         running: bool,
         /// A free port on the row's bind, for `Use <port> instead`.
         next_port: Option<u16>,
+        /// The row as the store holds it after the switch was turned on,
+        /// for the inspector's `Auto-start` line. `None` when the engine
+        /// refused the start or the store refused the write.
+        switched: Option<ProxyConfig>,
     },
     Stopped {
         id: String,
         generation: u64,
         running: bool,
         error: Option<String>,
+        /// The row as the store holds it after the switch was turned off.
+        switched: Option<ProxyConfig>,
     },
     Batch {
         verb: BatchVerb,
@@ -411,6 +438,12 @@ enum Msg {
     /// for. A refusal names the setting that was not saved.
     SettingsSaved {
         result: Result<Box<Settings>, (Setting, String)>,
+    },
+    /// The quit's job is done: every endpoint the worker could stop is
+    /// stopped. `serving` holds any the engine refused to stop, which stay
+    /// recorded in the snapshot and shown serving until the app ends.
+    Quitting {
+        serving: Vec<String>,
     },
 }
 
@@ -547,6 +580,11 @@ pub enum Confirm {
         name: String,
         attached: usize,
     },
+    /// Quitting while configs serve: the dialog names every one, and Cancel
+    /// stops nothing. The same confirm for the close button and the tray.
+    Quit {
+        names: Vec<String>,
+    },
 }
 
 /// The engine and the library, reachable only from the worker thread.
@@ -579,6 +617,8 @@ struct Worker {
     /// hands its body back as a job. `None` in a test that drives `exec`
     /// itself: there the test sends [`Job::ApplyRefresh`] by hand.
     jobs: Option<Sender<Job>>,
+    /// Whether the first list's launch restore ran, so it runs once.
+    restored: bool,
     #[cfg(not(test))]
     reaped: bool,
 }
@@ -596,6 +636,7 @@ impl Worker {
             baselines: std::collections::BTreeMap::new(),
             started_at: manyproxy_core::now_unix(),
             jobs: None,
+            restored: false,
             #[cfg(not(test))]
             reaped: false,
         }
@@ -692,22 +733,50 @@ impl Worker {
                     }
                     _ => None,
                 };
+                // A row that serves is switched on for launch: the flag
+                // records what the user means to keep serving.
+                let switched = result
+                    .as_ref()
+                    .is_ok()
+                    .then(|| self.set_switch(&config.id, true))
+                    .flatten();
                 Msg::Started {
                     running: self.engine.is_running(&config.id),
                     id: config.id,
                     generation,
                     result,
                     next_port,
+                    switched,
                 }
             }
             Job::Stop { id, generation } => {
                 let (_, error) = self.engine.stop_one_result(&id);
+                // Stopping a row switches it off for launch, as starting
+                // switched it on: the flag records what the user means to
+                // keep serving, so a restore never brings back a stopped row.
+                let switched = self.set_switch(&id, false);
                 Msg::Stopped {
                     running: self.engine.is_running(&id),
                     id,
                     generation,
                     error: error.map(|error| error.to_string()),
+                    switched,
                 }
+            }
+            Job::Quit => {
+                // One job, so nothing can start between the stop and the
+                // snapshot. A stop the engine refused leaves endpoints
+                // serving, and the snapshot then says so rather than
+                // nothing: the app ends with what still serves recorded,
+                // as a killed process leaves it.
+                let stopped = self.engine.stop_all_result().is_none();
+                let serving = if stopped {
+                    Vec::new()
+                } else {
+                    self.engine.active_ids()
+                };
+                let _ = self.snapshot_running(&serving);
+                Msg::Quitting { serving }
             }
             Job::SaveLayout { layout } => {
                 let saved = self.store_mut().and_then(|store| {
@@ -832,6 +901,29 @@ impl Worker {
     fn store_typed(&mut self) -> Result<&mut Store, StoreError> {
         match self.store_mut() {
             Ok(store) => Ok(store),
+            Err(error) => Err(StoreError::Schema(error)),
+        }
+    }
+
+    /// Switches one config on or off for launch, and hands back the row as
+    /// the store holds it afterwards. The flag is the overlay's
+    /// (`auto-start`): starting a row turns it on and stopping turns it
+    /// off, so it records which configs the user means to keep serving. A
+    /// store that refuses the write keeps the engine's answer: the row
+    /// serves or stops as asked, and only the flag is stale.
+    fn set_switch(&mut self, id: &str, on: bool) -> Option<ProxyConfig> {
+        match self.store_mut() {
+            Ok(store) => store.set_enabled(id, on).ok(),
+            Err(_) => None,
+        }
+    }
+
+    /// Writes what the engine serves now, as the next launch's restore
+    /// reads it. A store that refuses keeps the last snapshot: a killed
+    /// process keeps it too, and restore's own tolerance covers both.
+    fn snapshot_running(&mut self, ids: &[String]) -> Result<(), StoreError> {
+        match self.store_mut() {
+            Ok(store) => store.save_running_snapshot(ids),
             Err(error) => Err(StoreError::Schema(error)),
         }
     }
@@ -1455,6 +1547,39 @@ impl Worker {
         }
     }
 
+    /// Brings back what was serving at the last exit, once, on the first
+    /// list. A config comes back only with the app-wide `Restore on launch`
+    /// setting on and its own switch on; one bound beyond the machine waits
+    /// for its confirm and starts nothing yet. A row the engine refuses is
+    /// named, never counted as started, and never switched.
+    fn restore(&mut self, rows: &[ProxyConfig], settings: &Settings) -> LaunchRestore {
+        let mut restored = LaunchRestore {
+            started: Vec::new(),
+            failed: Vec::new(),
+            gated: Vec::new(),
+        };
+        if !settings.restore_running {
+            return restored;
+        }
+        let snapshot = match self.store_mut() {
+            Ok(store) => store.load_running_snapshot(),
+            Err(_) => return restored,
+        };
+        let (now, gated) = partition_restore(rows, &snapshot);
+        restored.gated = gated;
+        for row in now {
+            let started = self.engine.start_one_confirmed(&row).is_ok();
+            // The switch is already on, or the row would not be here: a
+            // restore never turns one back on (the fix at `2b226cc`).
+            if started {
+                restored.started.push(row.id.clone());
+            } else {
+                restored.failed.push(row.name.clone());
+            }
+        }
+        restored
+    }
+
     fn rows(&mut self) -> Msg {
         let now = manyproxy_core::now_unix();
         let since = now.saturating_sub(90 * 86_400);
@@ -1517,6 +1642,9 @@ impl Worker {
                 if !self.reaped {
                     self.reaped = true;
                     let ports: Vec<u16> = rows.iter().map(|row| row.port).collect();
+                    // The report is dropped, as the old interface dropped
+                    // it: the reap acts on its own and says nothing. Showing
+                    // what it closed is work for a later task.
                     production_startup_reap(&ports);
                 }
                 if !self.hydrated {
@@ -1524,6 +1652,14 @@ impl Worker {
                     self.hydrated = true;
                 }
                 self.ingest_logs(&rows);
+                // Once, on the first list: bring back what was serving at
+                // the last exit, behind both switches.
+                let restored = if self.restored {
+                    None
+                } else {
+                    self.restored = true;
+                    Some(Box::new(self.restore(&rows, &settings)))
+                };
                 let health = rows
                     .iter()
                     .map(|row| (row.id.clone(), self.health.status(&row.id)))
@@ -1562,6 +1698,7 @@ impl Worker {
                     settings,
                     now,
                     error: None,
+                    restored,
                 }))
             }
             Err(error) => Msg::Rows(Box::new(RowsReply {
@@ -1580,6 +1717,7 @@ impl Worker {
                 settings: Settings::default(),
                 now,
                 error: Some(error),
+                restored: None,
             })),
         }
     }
@@ -1823,6 +1961,29 @@ pub struct App {
     /// table's, and taken by the table's: a press on a toast never clears the
     /// selection.
     press_on_toast: bool,
+    /// The tray's thread, when `run` made one: a headless run and the tests
+    /// have none, and the tray is a real window's to prove.
+    tray_tx: Option<Sender<tray::ToTray>>,
+    /// What was last sent to the tray, so a frame at rest sends nothing.
+    tray_sent: Option<tray::ToTray>,
+    /// What the taskbar button last said, for the same reason.
+    taskbar_sent: Option<tray::TaskbarState>,
+    /// The window's own handle, for bringing it forward from the frame:
+    /// a handler or a poll holds none, and the kit's `Tx` cannot show a
+    /// hidden window.
+    window: Option<rune::WindowHandle>,
+    /// Set when a handler asked for the window to come forward; the frame's
+    /// poll calls the handle and clears it.
+    show_window: bool,
+    /// The appearance the window last painted in, for the tray's icon,
+    /// which is drawn off the frame and reads no `Cx`.
+    dark: bool,
+    /// Why there is no tray on this platform, once the tray's thread said
+    /// so: closing has nothing to hide to, and the reason is shown.
+    tray_missing: Option<String>,
+    /// The notifications this run decided on, newest last. No run has a
+    /// notification area in this build, so the decision lands here.
+    posted: notify::Posted,
     jobs: Sender<Job>,
 }
 
@@ -1924,6 +2085,14 @@ impl App {
             due_check_at: None,
             toasts: Toasts::default(),
             press_on_toast: false,
+            tray_tx: None,
+            tray_sent: None,
+            taskbar_sent: None,
+            window: None,
+            show_window: false,
+            dark: true,
+            tray_missing: None,
+            posted: notify::Posted::default(),
             jobs,
         }
     }
@@ -3299,6 +3468,7 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let subscriptions = app.poll_subscriptions(now, tx);
     let settings = app.poll_settings(now, tx);
     let toasts = app.poll_toasts(now, tx);
+    app.poll_lifetime(tx);
     panes || columns || engine || subscriptions || settings || toasts
 }
 
@@ -3386,6 +3556,14 @@ fn clamp_to_display(window: &rune::WindowHandle) {
 }
 
 pub fn run() {
+    // Only arguments on the app's own scheme are links, so a flag's URL
+    // value never reaches `on_open_url`; a second launch then hands its
+    // arguments to this process and exits instead of opening a second
+    // library. Both before any window, as the kit asks.
+    rune::url_schemes([lifetime::LINK_SCHEME]);
+    if !rune::single_instance(lifetime::APP_ID) {
+        return;
+    }
     let spec = spec();
     let app = rune::App::new(spec);
     let handle = app.handle();
@@ -3395,24 +3573,60 @@ pub fn run() {
             handle.update_if(move |app, tx| apply(app, tx, msg));
         })
     };
-    // Headless scenes skip `on_ready`; the load must start from it, not `init`,
-    // so a scene keeps the rows it seeded.
-    app.init(move || App::new(jobs))
-        .on_window(clamp_to_display)
-        .on_ready(move |_| {
-            handle.update(|app, _| {
-                app.polling = true;
-                app.load();
-            })
+    // The tray's thread is told when the platform has none. Then closing
+    // has nothing to hide to, and the reason is said where the user looks.
+    let no_tray = handle.clone();
+    let tray = tray::start(handle.clone(), move |reason| {
+        no_tray.update(|app, _| app.tray_missing = Some(reason));
+    });
+    // Each hook that keeps running takes its own clone of the handle.
+    let (for_window, for_ready) = (handle.clone(), handle);
+    // Headless scenes skip `on_ready`; the load must start from it, not
+    // `init`, so a scene keeps the rows it seeded. The tray's thread is
+    // already running: its sender is the app's from the first state on.
+    app.init(move || {
+        let mut app = App::new(jobs);
+        app.tray_tx = Some(tray);
+        app
+    })
+    .on_window(move |window| {
+        clamp_to_display(window);
+        let window = window.clone();
+        for_window.update(|app, _| app.window = Some(window));
+    })
+    .on_close_request(|app, _| match lifetime::on_close(app) {
+        // The window closes and `keep_running` keeps the app and every
+        // endpoint behind it: that is close to tray.
+        CloseAnswer::Hidden => rune::CloseResponse::Close,
+        // The confirm is open on its safe answer; the window stays.
+        CloseAnswer::Asks => rune::CloseResponse::Defer,
+        // Nothing serves. The worker stops what is left and the reply
+        // quits the app; the window stays until then.
+        CloseAnswer::Quit => {
+            app.send(Job::Quit);
+            rune::CloseResponse::Defer
+        }
+    })
+    .on_reopen(lifetime::on_reopen)
+    .on_open_url(lifetime::on_open_url)
+    .keep_running()
+    .on_ready(move |_| {
+        for_ready.update(|app, _| {
+            app.polling = true;
+            app.load();
         })
-        .run();
+    })
+    .run();
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let kit = app.kit_now(cx.system_dark());
+    let dark = cx.system_dark();
+    let kit = app.kit_now(dark);
     let mut overlays: Vec<El> = Vec::new();
     let window = shell::window(app, cx, kit, &mut overlays);
     sheet::overlays(app, kit, &mut overlays);
+    // The tray's one element, mounted only when what it shows changed.
+    overlays.extend(lifetime::tray_sync_element(app, dark));
     root(window, overlays)
 }
 /// The status line for one selected row or none: the row's name and its
@@ -3453,6 +3667,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 settings,
                 now,
                 error,
+                restored,
             } = *reply;
             app.rows = rows;
             app.running = running;
@@ -3490,6 +3705,27 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 app.notice = Some(Notice::Error(format!(
                     "Could not read the library: {error}"
                 )));
+            }
+            // The first list's launch restore: the LAN rows wait for their
+            // confirm, which lands with the rows it names. It is the same
+            // confirm a Start all opens, and Cancel starts none of them.
+            if let Some(restored) = restored {
+                if !restored.gated.is_empty() {
+                    app.confirm = Some(Confirm::Batch {
+                        lan: restored
+                            .gated
+                            .iter()
+                            .map(|row| (row.name.clone(), row.bind_ip.clone()))
+                            .collect(),
+                        ids: restored.gated.iter().map(|row| row.id.clone()).collect(),
+                    });
+                }
+                if !restored.failed.is_empty() {
+                    app.notice = Some(Notice::Error(format!(
+                        "{} did not start on launch",
+                        restored.failed.join(", ")
+                    )));
+                }
             }
             // The kit's set is cleared whole: a removed selected row takes
             // the rest with it, as a reload cannot leave ids that are gone.
@@ -3558,6 +3794,22 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             app.batch = Some(batch);
             app.sync();
+            // A batch's result, while the window is out of sight: the same
+            // words the status line holds, recorded as one notification.
+            // Nothing reaches the notification area in this build.
+            if verb == BatchVerb::Start {
+                let result = app
+                    .batch
+                    .as_ref()
+                    .map(|batch| batch.result())
+                    .unwrap_or_default();
+                notify::consider(
+                    app,
+                    notify::Event::BatchResult,
+                    result,
+                    _tx.window_visible(),
+                );
+            }
             true
         }
         Msg::Started {
@@ -3566,9 +3818,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             result,
             running,
             next_port,
+            switched,
         } => {
             if app.fence.get(&id) != Some(&generation) {
                 return false;
+            }
+            // The row as the store holds it, so the inspector's `Auto-start`
+            // line says what a restore would do and not what it last read.
+            if let Some(row) = switched {
+                if let Some(slot) = app.rows.iter_mut().find(|other| other.id == id) {
+                    *slot = row;
+                }
             }
             let name = app
                 .row(&id)
@@ -3582,7 +3842,14 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             // A start that lands is the mark's colour and nothing louder: no
             // toast on success. A refusal speaks once, and stays to be read.
             if let (Err(error), Some(row)) = (&result, app.row(&id).cloned()) {
-                app.toast(start_failure(&row, error, next_port));
+                let spec = start_failure(&row, error, next_port);
+                notify::consider(
+                    app,
+                    notify::Event::FailedConfig,
+                    spec.message.clone(),
+                    _tx.window_visible(),
+                );
+                app.toast(spec);
             }
             set_running(app, &id, running);
             app.sync();
@@ -3593,9 +3860,15 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             generation,
             running,
             error,
+            switched,
         } => {
             if app.fence.get(&id) != Some(&generation) {
                 return false;
+            }
+            if let Some(row) = switched {
+                if let Some(slot) = app.rows.iter_mut().find(|other| other.id == id) {
+                    *slot = row;
+                }
             }
             let name = app
                 .row(&id)
@@ -4247,6 +4520,18 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     );
                 }
             }
+            true
+        }
+        Msg::Quitting { serving } => {
+            // The quit's job is done. The app ends here; the worker wrote
+            // the snapshot in the same job, holding anything it could not
+            // stop, as a killed process leaves it. What still serves is
+            // shown serving until the window goes, never as stopped.
+            let kept: HashSet<String> = serving.into_iter().collect();
+            app.running.retain(|id| kept.contains(id));
+            app.started_at.retain(|id, _| kept.contains(id));
+            app.sync();
+            _tx.quit();
             true
         }
     }
