@@ -1086,10 +1086,13 @@ fn ticket43_test_url_rules() {
         .iter()
         .find(|card| card.id == "test-url")
         .expect("the Test URL card");
-    let settings::Control::Text(hint) = card.control else {
-        panic!("the Test URL is a text card")
-    };
-    assert_eq!(hint, manyproxy_core::DEFAULT_TEST_URL);
+    assert!(
+        matches!(
+            card.control,
+            settings::Control::Text(settings::Hint::DefaultTestUrl)
+        ),
+        "the Test URL's empty hint is core's default"
+    );
     assert_eq!(effective_test_url(""), manyproxy_core::DEFAULT_TEST_URL);
     assert_eq!(effective_test_url("  "), manyproxy_core::DEFAULT_TEST_URL);
     assert_eq!(effective_test_url(" http://a.b "), "http://a.b");

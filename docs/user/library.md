@@ -10,9 +10,8 @@ The library is ManyProxy's home: every stored config, listed in one table.
   dot and a refresh arrow. `Routing presets` and `Settings` are pinned at the
   bottom. Clicking any entry narrows the library to that scope; `All configs`
   brings everything back.
-- **Action bar.** The view title with its count, then `Import`, `Add`, the
-  command palette (`Ctrl+K`), and a `⋯` overflow carrying Export, About, and
-  `Check for updates`.
+- **Action bar.** The library total, then `Import`, `Add`, `Columns` and the
+  command palette (`Ctrl+K`).
 - **Filter row.** Search (`Ctrl+F`), Status, Protocol, and a Filter popover for
   latency, bind, port range and custom endpoints. The `N of M` readout is
   always visible: `1000 of 1000` with no filter, `10 of 1000` after one. The

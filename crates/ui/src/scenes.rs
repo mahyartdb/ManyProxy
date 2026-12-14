@@ -673,7 +673,12 @@ fn scene_shell_banner(app: &mut App) {
 /// The table scene the contract's row anatomy describes: six rows on the
 /// default layout, three serving, one long name, one LAN row and one chain
 /// whose first hop is the row above it.
+///
+/// The appearance is `System`, so the render's `--theme` picks the mode as
+/// Windows would. Left at its default (`Dark`), `--theme light` still
+/// painted a dark file.
 fn scene_table(app: &mut App) {
+    app.settings.appearance = crate::appearance::Appearance::System;
     let mut rows = vec![
         demo(
             "1".to_owned(),

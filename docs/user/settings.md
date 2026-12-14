@@ -30,9 +30,11 @@ page says so.
   keeps your endpoints serving and puts ManyProxy in the notification area,
   or stops everything and quits. With the tray icon off this choice is greyed
   out and the card says why: closing always quits.
-- **Restore on launch.** Off by default. When on, the configs that were
-  serving when ManyProxy last closed come back at launch. A config bound
-  beyond this machine still asks before it starts.
+- **Restore on launch.** Off by default. The switch only remembers that you
+  want the configs that were serving when ManyProxy last closed to come back
+  at launch. A config bound beyond this machine is not started by it: the
+  engine asks before it starts any config that is not bound to loopback,
+  at launch as at any other start.
 - **Console keeps.** How many engine log lines the console holds, from 500 to
   50,000. Past it, the oldest line goes as a new one arrives. When you change
   it, only the newest lines up to the new number are kept.

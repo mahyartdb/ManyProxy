@@ -731,7 +731,9 @@ mod tests {
     /// The string literals on `line` that a copy-taking call receives:
     /// `.label(`, `.help(`, `.description(`, `.placeholder(`, `.title(`,
     /// `text(`, `Button::new(`, `MenuItem::new(`, `Dialog::new(`,
-    /// `SidebarRow::new(`, `SidebarSection::new(`, `.detail(`.
+    /// `SidebarRow::new(`, `SidebarSection::new(`, `.detail(`, and the
+    /// Settings card controls `Control::Segments(` and `Control::Text(`,
+    /// whose labels and hints reach the user unmodified.
     fn copy_literals(line: &str) -> Vec<String> {
         let mut out = Vec::new();
         for head in [
@@ -749,20 +751,49 @@ mod tests {
             "SidebarSection::new(",
             "labelled_input(",
             "labelled_textarea(",
+            "Control::Segments(",
+            "Control::Text(",
         ] {
             let mut from = 0;
             while let Some(at) = line[from..].find(head) {
                 let at = from + at + head.len();
-                let rest = line[at..].trim_start();
-                if let Some(rest) = rest.strip_prefix('"') {
-                    if let Some(end) = rest.find('"') {
-                        out.push(rest[..end].to_owned());
-                    }
+                if let Some(literal) = quoted_literal(&line[at..]) {
+                    out.push(literal);
                 }
                 from = at;
             }
         }
         out
+    }
+
+    /// The string literal `rest` opens with, if it opens with one.
+    fn quoted_literal(rest: &str) -> Option<String> {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        rest.find('"').map(|end| rest[..end].to_owned())
+    }
+
+    /// The Settings card heads are in the scan: a hint or a label written
+    /// as a literal right after the head is read as copy; a catalogue key
+    /// is not. (A segments list holds `Key`s, so the type refuses a literal
+    /// label before the scan could.)
+    #[test]
+    fn the_scan_reads_the_settings_card_heads() {
+        assert_eq!(
+            copy_literals(r#"        control: Control::Text("Seconds, 1 to 60"),"#),
+            vec!["Seconds, 1 to 60".to_owned()]
+        );
+        assert_eq!(
+            copy_literals(r#"            control: Control::Segments("Comfortable"),"#),
+            vec!["Comfortable".to_owned()]
+        );
+        assert_eq!(
+            copy_literals(
+                r#"        control: Control::Text(Hint::Key(tk!("card.probe-timeout.placeholder"))),"#
+            ),
+            Vec::<String>::new(),
+            "a catalogue key is not copy"
+        );
     }
 
     /// The literal classes a view may hold as data, each with its reason.

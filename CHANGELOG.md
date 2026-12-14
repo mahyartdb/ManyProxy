@@ -6,7 +6,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ### Changed
 
-- The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. A handful of Settings fields, and some library-formatting helpers in core, still hold their words directly.
+- The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. Some library-formatting helpers in core still hold their words directly.
 
 ### Added
 
@@ -29,6 +29,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ### Fixed
 
+- The README and the user guide no longer describe a `Check for updates` switch, a Settings > Updates section, an About dialog or an action-bar overflow that this build does not have; `Restore on launch` is described as what it does. The README's shortcut table now lists `Ctrl+Shift+B` and `Ctrl+,`.
 - A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
 - The accent presets kept every primary button at one lightness, which left the Teal and Amber labels unreadable in Light and Indigo and Violet below contrast in Dark. Each accent now sets its fill lightness per appearance so the label stays legible at rest, on hover and when pressed.
 

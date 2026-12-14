@@ -226,16 +226,25 @@ impl Card {
 
 /// What a card's control is.
 pub enum Control {
-    /// Two or three named choices, the chosen one's index.
-    Segments(&'static [&'static str]),
+    /// Two or three named choices, the chosen one's index. The labels are
+    /// catalogue keys, resolved when the control is built.
+    Segments(&'static [Key]),
     /// The seven accent swatches.
     Swatches,
     /// A switch.
     Switch,
     /// A stepped slider over the text sizes, its value in percent.
     Stepped,
-    /// One line of text, with the placeholder shown when empty.
-    Text(&'static str),
+    /// One line of text, with a hint shown while the field is empty.
+    Text(Hint),
+}
+
+/// What a text card shows while its field is empty.
+pub enum Hint {
+    /// A catalogue key.
+    Key(Key),
+    /// Core's default test URL: data the user compares against, not copy.
+    DefaultTestUrl,
 }
 
 /// The sections, grouped by what the user is doing.
@@ -287,7 +296,11 @@ pub const CARDS: &[Card] = &[
         section: Section::Appearance,
         name: tk!("card.appearance.name"),
         why: tk!("card.appearance.why"),
-        control: Control::Segments(&["System", "Light", "Dark"]),
+        control: Control::Segments(&[
+            tk!("card.appearance.option.system"),
+            tk!("card.appearance.option.light"),
+            tk!("card.appearance.option.dark"),
+        ]),
     },
     Card {
         id: "accent",
@@ -308,7 +321,10 @@ pub const CARDS: &[Card] = &[
         section: Section::Appearance,
         name: tk!("card.density.name"),
         why: tk!("card.density.why"),
-        control: Control::Segments(&["Comfortable", "Compact"]),
+        control: Control::Segments(&[
+            tk!("card.density.option.comfortable"),
+            tk!("card.density.option.compact"),
+        ]),
     },
     // Behaviour.
     Card {
@@ -323,7 +339,10 @@ pub const CARDS: &[Card] = &[
         section: Section::Behaviour,
         name: tk!("card.close-button.name"),
         why: tk!("card.close-button.why"),
-        control: Control::Segments(&["Close to tray", "Quit the app"]),
+        control: Control::Segments(&[
+            tk!("card.close-button.option.tray"),
+            tk!("card.close-button.option.quit"),
+        ]),
     },
     Card {
         id: "restore",
@@ -337,7 +356,7 @@ pub const CARDS: &[Card] = &[
         section: Section::Behaviour,
         name: tk!("card.console-ring.name"),
         why: tk!("card.console-ring.why"),
-        control: Control::Text("Lines, 500 to 50,000"),
+        control: Control::Text(Hint::Key(tk!("card.console-ring.placeholder"))),
     },
     // Network.
     Card {
@@ -345,14 +364,14 @@ pub const CARDS: &[Card] = &[
         section: Section::Network,
         name: tk!("card.test-url.name"),
         why: tk!("card.test-url.why"),
-        control: Control::Text(manyproxy_core::DEFAULT_TEST_URL),
+        control: Control::Text(Hint::DefaultTestUrl),
     },
     Card {
         id: "probe-timeout",
         section: Section::Network,
         name: tk!("card.probe-timeout.name"),
         why: tk!("card.probe-timeout.why"),
-        control: Control::Text("Seconds, 1 to 60"),
+        control: Control::Text(Hint::Key(tk!("card.probe-timeout.placeholder"))),
     },
 ];
 
@@ -868,7 +887,9 @@ fn card_value(app: &App, card: &Card) -> Value {
 fn control_el(app: &App, kit: &'static Kit, card: &Card, value: Value, disabled: bool) -> El {
     let id = card.id;
     match (&card.control, value) {
-        (Control::Segments(labels), Value::Index(selected)) => {
+        (Control::Segments(keys), Value::Index(selected)) => {
+            let labels: Vec<&str> = keys.iter().map(|key| crate::i18n::text(*key)).collect();
+            let labels = labels.as_slice();
             let setting_for = move |index: usize| -> Option<Setting> {
                 match id {
                     "appearance" => Appearance::ALL.get(index).copied().map(Setting::Appearance),
@@ -933,7 +954,13 @@ fn control_el(app: &App, kit: &'static Kit, card: &Card, value: Value, disabled:
                         .color(kit.c.text_base),
                 )
         }
-        (Control::Text(placeholder), Value::Text) => text_card(app, kit, card, placeholder),
+        (Control::Text(hint), Value::Text) => {
+            let hint = match hint {
+                Hint::Key(key) => crate::i18n::text(*key),
+                Hint::DefaultTestUrl => manyproxy_core::DEFAULT_TEST_URL,
+            };
+            text_card(app, kit, card, hint)
+        }
         _ => rune::el().a11y_hidden(),
     }
 }
