@@ -9,6 +9,9 @@ use manyproxy_core::StoreError;
 use rune::{col, row, text, El, TextEdit};
 use rune_kit::{Button, ButtonVariant, Field, Kit, TextArea, TextInput};
 
+use crate::t;
+use crate::tk;
+
 /// The accessible name for a field: its label without the required mark, so a
 /// star is drawn and never spoken.
 pub fn accessible_label(label: &str) -> String {
@@ -98,27 +101,30 @@ pub fn dialog_field(
 
 /// What a dialog's commit does, in the user's words. A footer never says `OK`.
 pub fn footer_commit_label(dialog: &str) -> String {
-    match dialog {
-        "add" => "Add config".to_owned(),
-        "edit" => "Save changes".to_owned(),
-        "endpoint" => "Save endpoint".to_owned(),
-        "import" => "Import".to_owned(),
-        "export" => "Export".to_owned(),
-        "subscriptions" => "Add subscription".to_owned(),
-        "preset-edit" | "subscription-edit" | "group-edit" | "settings" => "Save".to_owned(),
+    let words = match dialog {
+        "add" => tk!("dialog.commit.add"),
+        "edit" => tk!("dialog.commit.edit"),
+        "endpoint" => tk!("dialog.commit.endpoint"),
+        "import" => tk!("dialog.commit.import"),
+        "export" => tk!("dialog.commit.export"),
+        "subscriptions" => tk!("dialog.commit.subscriptions"),
+        "preset-edit" | "subscription-edit" | "group-edit" | "settings" => {
+            tk!("dialog.commit.save")
+        }
         // The manager's blank draft adds the preset it describes.
-        "preset-add" => "Add preset".to_owned(),
-        "bulk-move" => "Move".to_owned(),
-        "group-rename" => "Rename".to_owned(),
-        "logs" => "Apply filter".to_owned(),
-        "share" => "Copy link".to_owned(),
+        "preset-add" => tk!("dialog.commit.preset-add"),
+        "bulk-move" => tk!("dialog.commit.move"),
+        "group-rename" => tk!("dialog.commit.rename"),
+        "logs" => tk!("dialog.commit.logs"),
+        "share" => tk!("dialog.commit.share"),
         // The Advanced sheet's one button folds it shut; its edits are already
         // in the draft, so it is done, not saved.
-        "config-advanced" => "Done".to_owned(),
+        "config-advanced" => tk!("dialog.commit.done"),
         // A dialog that only shows something closes with one button, and that
         // button says so.
-        _ => "Close".to_owned(),
-    }
+        _ => tk!("dialog.commit.close"),
+    };
+    crate::i18n::text(words).to_owned()
 }
 
 /// The dialog's footer: one row, Cancel then the commit, the commit named by
@@ -140,7 +146,7 @@ pub fn dialog_footer(
         .gap(8.0)
         .justify_end()
         .child(
-            Button::new("Cancel")
+            Button::new(t!("dialog.cancel"))
                 .variant(ButtonVariant::Ghost)
                 .on_press(cancel)
                 .build(kit)
@@ -196,12 +202,12 @@ pub fn plain_dialog_footer(
 /// it is showing, never the value itself.
 pub fn secret_state_caption(value: &str, revealed: bool) -> String {
     if value.trim().is_empty() {
-        return "Not set yet".to_owned();
+        return t!("dialog.secret.unset").to_owned();
     }
     if revealed {
-        "Shown in plain text".to_owned()
+        t!("dialog.secret.shown").to_owned()
     } else {
-        "Stored \u{b7} shown as dots until you reveal it".to_owned()
+        t!("dialog.secret.stored").to_owned()
     }
 }
 

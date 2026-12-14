@@ -20,6 +20,9 @@ use rune::{col, row, text, El, TextEdit, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
 
 use crate::dialog::{dialog_field, field_control, labelled_input};
+use crate::t;
+use crate::tf;
+use crate::tk;
 
 /// The interval choices, shortest first: `0` is always, the rest are hours
 /// and the week. Core's default is the daily.
@@ -203,14 +206,12 @@ impl SubForm {
             .child(dialog_field(
                 kit,
                 "sub-field-url",
-                "Subscription URL",
+                t!("form.sub.url.label"),
                 true,
-                error("url").as_deref().or(Some(
-                    "The address your provider gave you. It usually carries a token, which ManyProxy seals at rest.",
-                )),
+                error("url").as_deref().or(Some(t!("form.sub.url.help"))),
                 field_control(
                     "sub-url",
-                    labelled_input("Subscription URL", &self.url)
+                    labelled_input(t!("form.sub.url.label"), &self.url)
                         .placeholder("https://\u{2026}")
                         .invalid(error("url").is_some())
                         .on_edit(|app: &mut crate::App| &mut app.sub_form.url)
@@ -234,12 +235,12 @@ impl SubForm {
             .child(dialog_field(
                 kit,
                 "sub-field-label",
-                "Label",
+                t!("form.sub.label.label"),
                 false,
-                Some("Leave it blank to name the subscription after its host."),
+                Some(t!("form.sub.label.help")),
                 field_control(
                     "sub-label",
-                    labelled_input("Label", &self.label)
+                    labelled_input(t!("form.sub.label.label"), &self.label)
                         .placeholder(label_from_url(&url))
                         .on_edit(|app: &mut crate::App| &mut app.sub_form.label)
                         .on_change(|app: &mut crate::App, _| app.sub_form.touch())
@@ -249,12 +250,12 @@ impl SubForm {
             .child(dialog_field(
                 kit,
                 "sub-field-group",
-                "Group",
+                t!("form.config.group.label"),
                 false,
                 None,
                 field_control(
                     "sub-group",
-                    labelled_input("Group", &self.group)
+                    labelled_input(t!("form.config.group.label"), &self.group)
                         .placeholder(DEFAULT_GROUP)
                         .on_edit(|app: &mut crate::App| &mut app.sub_form.group)
                         .on_change(|app: &mut crate::App, _| app.sub_form.touch())
@@ -263,10 +264,8 @@ impl SubForm {
             ))
             .child(
                 Switch::new(self.auto_refresh)
-                    .label("Auto-refresh")
-                    .description(
-                        "Refreshes this subscription on its own. Refresh always works by hand.",
-                    )
+                    .label(t!("form.sub.auto.label"))
+                    .description(t!("form.sub.auto.help"))
                     .on_toggle(|app: &mut crate::App| {
                         app.sub_form.auto_refresh = !app.sub_form.auto_refresh;
                         app.sub_form.touch();
@@ -280,7 +279,7 @@ impl SubForm {
                     .w_full()
                     .gap(8.0)
                     .child(
-                        text("Refresh every")
+                        text(t!("form.sub.interval.caption"))
                             .key("sub-interval-caption")
                             .font(rune::TextStyle {
                                 line_height: 16.0,
@@ -296,7 +295,7 @@ impl SubForm {
                                 .collect::<Vec<_>>(),
                             interval_index(self.interval_secs),
                         )
-                        .label("Refresh interval")
+                        .label(t!("form.sub.interval.label"))
                         .fit()
                         .on_pick(|app: &mut crate::App, index: usize, _| {
                             if let Some(secs) = INTERVAL_PRESETS.get(index) {
@@ -356,7 +355,7 @@ fn blocked_words(reason: &str) -> String {
 /// how many configs it holds, and Refresh, Edit and Remove.
 fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
     let mut list = col().key("sub-list").w_full().gap(8.0).child(
-        text("Your subscriptions")
+        text(t!("form.sub.list.title"))
             .key("sub-list-title")
             .font(kit.ty.small_medium)
             .color(kit.c.text_muted),
@@ -369,12 +368,12 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
             .filter(|row| row.subscription_id.as_deref() == Some(sub.id.as_str()))
             .count();
         let freshness = match (app.now, sub.last_refresh_at) {
-            (Some(now), last) => format!(
-                "refreshed {}",
-                manyproxy_core::format_last_refresh(last, now)
+            (Some(now), last) => tf!(
+                "form.sub.freshness.when",
+                when = manyproxy_core::format_last_refresh(last, now)
             ),
-            (None, Some(_)) => "refreshed".to_owned(),
-            (None, None) => "never refreshed".to_owned(),
+            (None, Some(_)) => t!("form.sub.freshness.yes").to_owned(),
+            (None, None) => t!("form.sub.freshness.never").to_owned(),
         };
         let failed = sub.last_error.is_some();
         let tone = if failed {
@@ -383,15 +382,17 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
             kit.c.text_muted
         };
         let detail = if failed {
-            format!(
-                "{} \u{b7} {freshness} \u{b7} the last refresh failed",
-                crate::forms::import::counted(count, "config", "configs")
+            tf!(
+                "form.sub.detail.failed",
+                counted = crate::forms::import::counted(count, "config", "configs"),
+                freshness = freshness
             )
         } else {
-            format!(
-                "{} \u{b7} {freshness} \u{b7} every {}",
-                crate::forms::import::counted(count, "config", "configs"),
-                interval_label(sub.interval_secs)
+            tf!(
+                "form.sub.detail.every",
+                counted = crate::forms::import::counted(count, "config", "configs"),
+                freshness = freshness,
+                interval = interval_label(sub.interval_secs)
             )
         };
         list = list.child(
@@ -421,7 +422,7 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
                                 .grow(1.0),
                         )
                         .child(
-                            Button::new("Refresh")
+                            Button::new(t!("nav.source.refresh"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press({
@@ -432,7 +433,7 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
                                 .key(format!("sub-refresh-{}", sub.id)),
                         )
                         .child(
-                            Button::new("Edit")
+                            Button::new(t!("dialog.edit"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .expanded(editing == Some(sub.id.as_str()))
@@ -444,7 +445,7 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
                                 .key(format!("sub-edit-{}", sub.id)),
                         )
                         .child(
-                            Button::new("Remove")
+                            Button::new(t!("dialog.remove"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press({
@@ -463,10 +464,14 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
                         .truncate(),
                 )
                 .child(
-                    text(format!(
-                        "{} \u{b7} auto-refresh {}",
-                        redact_link(sub.url.expose()),
-                        if sub.auto_refresh { "on" } else { "off" }
+                    text(tf!(
+                        "form.sub.url-line",
+                        url = redact_link(sub.url.expose()),
+                        auto = crate::i18n::text(if sub.auto_refresh {
+                            tk!("console.on")
+                        } else {
+                            tk!("console.off")
+                        })
                     ))
                     .key("sub-row-url")
                     .font(kit.ty.small)
@@ -525,7 +530,7 @@ pub fn refresh_words(results: &[RefreshResult]) -> RefreshWords {
         ));
     }
     if updated > 0 {
-        what.push(format!("{updated} updated"));
+        what.push(tf!("form.sub.summary.updated", updated = updated));
     }
     if removed > 0 {
         what.push(crate::forms::import::counted(
@@ -538,13 +543,13 @@ pub fn refresh_words(results: &[RefreshResult]) -> RefreshWords {
     // refresh that kept nine of ten is not the same as one that kept ten.
     let skipped: usize = outcomes().map(|outcome| outcome.failed).sum();
     if skipped > 0 {
-        what.push(format!(
-            "{} did not parse",
-            crate::forms::import::counted(skipped, "member", "members")
+        what.push(tf!(
+            "form.sub.summary.skipped",
+            counted = crate::forms::import::counted(skipped, "member", "members")
         ));
     }
     let what = if what.is_empty() {
-        "nothing new".to_owned()
+        t!("form.sub.summary.nothing").to_owned()
     } else {
         what.join(" \u{b7} ")
     };
@@ -554,20 +559,22 @@ pub fn refresh_words(results: &[RefreshResult]) -> RefreshWords {
         crate::forms::import::counted(results.len(), "subscription", "subscriptions")
     };
     let words = if failed.is_empty() {
-        format!("{subject} refreshed: {what}.")
+        tf!("form.sub.refreshed", subject = subject, what = what)
     } else if failed.len() == results.len() {
-        format!(
-            "\"{}\" did not refresh: {}. The configs it last brought are kept.",
-            failed[0].label,
-            failed[0]
+        tf!(
+            "form.sub.refresh-failed",
+            label = failed[0].label,
+            error = failed[0]
                 .error
                 .as_deref()
-                .unwrap_or("the server did not answer")
+                .unwrap_or_else(|| t!("form.sub.server-silent"))
         )
     } else {
-        format!(
-            "{subject} refreshed: {what}. {} did not refresh and kept the configs they last brought.",
-            crate::forms::import::counted(failed.len(), "subscription", "subscriptions")
+        tf!(
+            "form.sub.refresh-partial",
+            subject = subject,
+            what = what,
+            counted = crate::forms::import::counted(failed.len(), "subscription", "subscriptions")
         )
     };
     RefreshWords {

@@ -877,7 +877,7 @@ fn no_update_check_exists_and_nothing_fetches_a_feed() {
     assert!(
         settings::CARDS
             .iter()
-            .all(|card| !card.name.to_lowercase().contains("update")),
+            .all(|card| !card.name().to_lowercase().contains("update")),
         "no card is named for an update check"
     );
 }

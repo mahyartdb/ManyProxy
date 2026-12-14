@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 
+use crate::t;
 use rune::machine::Effects;
 use rune_kit::{
     toast_stack::{ToastEffect, ToastEvent, ToastPage, ToastStack, ToastStackState, ToastTimer},
@@ -154,7 +155,7 @@ impl ToastSpec {
     pub fn undo(mut self, batch: u64, rows: Vec<manyproxy_core::ProxyConfig>) -> ToastSpec {
         self.undo = Some((batch, rows));
         self.secs = Some(UNDO_SECS);
-        self.action("toast-undo", "Undo", ToastRun::Undo { batch })
+        self.action("toast-undo", t!("toast.undo"), ToastRun::Undo { batch })
     }
 
     /// The seconds this toast's clock starts with, or `None` to stay until it

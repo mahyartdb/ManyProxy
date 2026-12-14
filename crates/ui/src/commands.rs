@@ -14,7 +14,7 @@ use rune::{El, Tx};
 use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, Kit};
 
 use crate::verbs::VERBS;
-use crate::App;
+use crate::{t, App};
 
 /// The palette's key: its trigger, scrim and content hang off it.
 pub const PALETTE: &str = "palette";
@@ -35,7 +35,7 @@ pub fn options(app: &App) -> Vec<ComboboxOption> {
         .iter()
         .map(|verb| ComboboxOption {
             id: verb.id.to_owned(),
-            label: verb.name.to_owned(),
+            label: verb.name().to_owned(),
             detail: verb.detail(app),
             disabled: false,
         })
@@ -45,10 +45,13 @@ pub fn options(app: &App) -> Vec<ComboboxOption> {
 /// The palette: the band's button as its trigger, and while open the list
 /// of every verb, the selection's first.
 pub fn palette(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
-    let trigger = Button::new("Palette")
+    let trigger = Button::new(t!("palette.trigger"))
         .variant(ButtonVariant::Ghost)
         .expanded(app.palette.is_open())
-        .help(format!("Run a command ({})", palette_chord()))
+        .help(t!("palette.help"))
+        // The key is the kit's to draw and to announce, never a word in the
+        // help: it comes from the verb table, as every chord does.
+        .shortcut(verb_chord("palette"))
         .on_press(|app: &mut App| app.toggle_palette())
         .build(kit)
         .key("band-palette");
@@ -56,9 +59,9 @@ pub fn palette(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     Combobox::new(PALETTE, &app.palette, &options, |app: &mut App| {
         &mut app.palette
     })
-    .label("Command palette")
-    .search_placeholder("Run a command")
-    .empty_message("No command matches.")
+    .label(t!("palette.label"))
+    .search_placeholder(t!("palette.placeholder"))
+    .empty_message(t!("palette.empty"))
     .trigger(trigger)
     .width(480.0)
     .max_height(420.0)
@@ -69,11 +72,10 @@ pub fn palette(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     .build(kit, layer)
 }
 
-/// The palette's chord as the band's tooltip shows it.
-fn palette_chord() -> String {
+/// The chord a verb's row in the table binds, as `Chord` spells it.
+fn verb_chord(id: &str) -> &'static str {
     VERBS
         .iter()
-        .find(|verb| verb.id == "palette")
-        .map(|verb| verb.label())
-        .unwrap_or_default()
+        .find(|verb| verb.id == id)
+        .map_or("", |verb| verb.chord)
 }

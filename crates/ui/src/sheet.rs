@@ -14,8 +14,12 @@ use rune_kit::{
 };
 
 use crate::dialog::{dialog_field, field_control, labelled_input, labelled_textarea};
-use crate::forms::preset::{row_detail, rule_set_detail, rule_summary, NOT_APPLIED_NOTE};
+use crate::forms::preset::not_applied_note;
+use crate::forms::preset::{row_detail, rule_set_detail, rule_summary};
 use crate::lifetime;
+use crate::t;
+use crate::tf;
+use crate::tpf;
 use crate::{batch::BatchVerb, App, Confirm};
 
 /// Builds `dialog` into the overlay `layer`: the one shared piece of overlay
@@ -60,12 +64,12 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                     .justify_end()
                     .child(safe(
                         kit,
-                        "Cancel",
+                        t!("dialog.cancel"),
                         "lan-confirm-cancel",
                         |app: &mut App| app.confirm = None,
                     ))
                     .child(
-                        Button::new("Start")
+                        Button::new(t!("batch.verb.start"))
                             .variant(ButtonVariant::Contrast)
                             .on_press(|app: &mut App| match app.confirm.take() {
                                 Some(Confirm::One { config }) => app.start(config),
@@ -95,11 +99,10 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
 /// The bulk delete confirm: the count and every row's name, with Cancel on
 /// the safe answer. Deleting a running row stops it first.
 fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<El>) {
-    let description = format!(
-        "Delete {} config{}? {} This cannot be undone.",
+    let description = tpf!(
+        "dialog.delete.description",
         names.len(),
-        if names.len() == 1 { "" } else { "s" },
-        names
+        names = names
             .iter()
             .map(|name| format!("\"{name}\""))
             .collect::<Vec<_>>()
@@ -107,7 +110,7 @@ fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<E
     );
     let ids = ids.to_vec();
     dialog(
-        Dialog::new("delete-confirm", "Delete configs")
+        Dialog::new("delete-confirm", t!("dialog.delete.title"))
             .open(true)
             .description(description)
             .fit()
@@ -119,12 +122,12 @@ fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<E
                     .justify_end()
                     .child(safe(
                         kit,
-                        "Cancel",
+                        t!("dialog.cancel"),
                         "delete-confirm-cancel",
                         |app: &mut App| app.confirm = None,
                     ))
                     .child(
-                        Button::new("Delete")
+                        Button::new(t!("batch.delete"))
                             .variant(ButtonVariant::Danger)
                             .on_press(move |app: &mut App| {
                                 app.confirm = None;
@@ -143,11 +146,9 @@ fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<E
 /// sparkline and history with it. Cancel is the safe answer.
 fn clear_health_confirm(kit: &Kit, layer: &mut Vec<El>) {
     dialog(
-        Dialog::new("clear-health-confirm", "Clear test results")
+        Dialog::new("clear-health-confirm", t!("dialog.clear-health.title"))
             .open(true)
-            .description(
-                "Delete every stored probe result? The inspector's sparkline and history clear with it. This cannot be undone.",
-            )
+            .description(t!("dialog.clear-health.description"))
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
             .child(
@@ -157,12 +158,12 @@ fn clear_health_confirm(kit: &Kit, layer: &mut Vec<El>) {
                     .justify_end()
                     .child(safe(
                         kit,
-                        "Cancel",
+                        t!("dialog.cancel"),
                         "clear-health-cancel",
                         |app: &mut App| app.confirm = None,
                     ))
                     .child(
-                        Button::new("Clear")
+                        Button::new(t!("dialog.clear-health.button"))
                             .variant(ButtonVariant::Danger)
                             .on_press(|app: &mut App| {
                                 app.confirm = None;
@@ -206,7 +207,7 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("Fit")
+                    Button::new(t!("dialog.columns.fit"))
                         .control_size(ControlSize::Small)
                         .on_press(move |app: &mut App| app.fit_column(column))
                         .build(kit)
@@ -216,7 +217,7 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                     IconButton::new(kit.glyph.chevron_up)
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .label(format!("Move {label} up"))
+                        .label(tf!("dialog.columns.move-up", label = label))
                         .disabled(index == 0)
                         .on_press(move |app: &mut App| app.move_column(column, true))
                         .build(kit)
@@ -226,7 +227,7 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                     IconButton::new(kit.glyph.chevron_down)
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .label(format!("Move {label} down"))
+                        .label(tf!("dialog.columns.move-down", label = label))
                         .disabled(index + 1 == order.len())
                         .on_press(move |app: &mut App| app.move_column(column, false))
                         .build(kit)
@@ -243,9 +244,9 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
             .key(key)
     };
     dialog(
-        Dialog::new("columns", "Columns")
+        Dialog::new("columns", t!("dialog.columns.title"))
             .open(true)
-            .description("Choose which columns the table shows, and in what order.")
+            .description(t!("dialog.columns.description"))
             .width(540.0)
             .fit()
             // The header close and Escape are the sheet's exits; it carries no
@@ -266,21 +267,25 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                             .gap(8.0)
                             .justify_end()
                             .child(reset(
-                                "Reset widths",
+                                t!("dialog.columns.reset-widths"),
                                 "columns-reset-widths",
                                 ColumnLayout::reset_widths,
                             ))
                             .child(reset(
-                                "Reset order",
+                                t!("dialog.columns.reset-order"),
                                 "columns-reset-order",
                                 ColumnLayout::reset_order,
                             ))
                             .child(reset(
-                                "Reset visibility",
+                                t!("dialog.columns.reset-visibility"),
                                 "columns-reset-visibility",
                                 ColumnLayout::reset_visibility,
                             ))
-                            .child(reset("Reset all", "columns-reset-all", ColumnLayout::reset)),
+                            .child(reset(
+                                t!("dialog.columns.reset-all"),
+                                "columns-reset-all",
+                                ColumnLayout::reset,
+                            )),
                     ),
             ),
         kit,
@@ -294,7 +299,7 @@ fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec
     let description = manyproxy_core::stop_all_confirm_description(names);
     let ids = ids.to_vec();
     dialog(
-        Dialog::new("stop-all-confirm", "Stop all endpoints")
+        Dialog::new("stop-all-confirm", t!("dialog.stop-all.title"))
             .open(true)
             .description(description)
             .fit()
@@ -304,11 +309,14 @@ fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec
                     .w_full()
                     .gap(8.0)
                     .justify_end()
-                    .child(safe(kit, "Cancel", "stop-all-cancel", |app: &mut App| {
-                        app.confirm = None
-                    }))
+                    .child(safe(
+                        kit,
+                        t!("dialog.cancel"),
+                        "stop-all-cancel",
+                        |app: &mut App| app.confirm = None,
+                    ))
                     .child(
-                        Button::new("Stop all")
+                        Button::new(t!("dialog.stop-all.button"))
                             .variant(ButtonVariant::Danger)
                             .on_press(move |app: &mut App| {
                                 app.confirm = None;
@@ -328,14 +336,14 @@ fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec
 /// the trap and Escape.
 fn config_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     let title = match app.form.baseline {
-        Some(_) => "Edit config",
-        None => "Add config",
+        Some(_) => t!("dialog.config.edit"),
+        None => t!("dialog.config.add"),
     };
     let description = match app.editor {
         Some(crate::EditorKind::Endpoint) => {
-            "The address this config is served on. Validation is live."
+            t!("dialog.config.description.endpoint")
         }
-        _ => "What to connect with, and the address it is served on.",
+        _ => t!("dialog.config.description.config"),
     };
     // The kit's own panel height and a body that fills it: the sections scroll
     // inside and the footer and any failure stay pinned under the scroll.
@@ -377,7 +385,7 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
         );
     if !preview.names.is_empty() {
         body = body.child(
-            text(format!("Files: {}", preview.names.join(", ")))
+            text(tf!("dialog.import.files", files = preview.names.join(", ")))
                 .key("import-files")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
@@ -386,13 +394,14 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
     }
     if let Some(first) = &preview.first_failure {
         body = body.child(
-            text(format!(
-                "{}. First: {first}.",
-                crate::forms::import::counted(
+            text(tf!(
+                "dialog.import.failures",
+                counted = crate::forms::import::counted(
                     preview.failures,
                     "item did not parse and is skipped",
                     "items did not parse and are skipped"
-                )
+                ),
+                first = first
             ))
             .key("import-preview-failures")
             .role("status")
@@ -413,11 +422,9 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
         |app: &mut App| app.commit_import_preview(),
     ));
     dialog(
-        Dialog::new("import-dialog", "Import configs")
+        Dialog::new("import-dialog", t!("dialog.import.title"))
             .open(true)
-            .description(
-                "Check what was found before it joins the library. Each config is added stopped.",
-            )
+            .description(t!("dialog.import.description"))
             .width(460.0)
             .fit()
             .on_close(|app: &mut App| app.close_import_preview())
@@ -458,13 +465,13 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         Dialog::new(
             "subscriptions-dialog",
             if editing {
-                "Edit subscription"
+                t!("dialog.sub.edit")
             } else {
-                "Add subscription"
+                t!("dialog.sub.add")
             },
         )
         .open(true)
-        .description("A source of configs that refreshes from a URL.")
+        .description(t!("dialog.sub.description"))
         .width(crate::forms::config::DIALOG_WIDTH)
         .on_close(|app: &mut App| app.close_subscriptions())
         .child(body),
@@ -517,9 +524,9 @@ fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .child(body)
         .child(footer);
     dialog(
-        Dialog::new("presets-dialog", "Routing presets")
+        Dialog::new("presets-dialog", t!("nav.presets"))
             .open(true)
-            .description("Sets of routing rules a config can use.")
+            .description(t!("dialog.presets.description"))
             .width(crate::forms::config::DIALOG_WIDTH)
             .on_close(|app: &mut App| app.close_presets())
             .child(body),
@@ -537,7 +544,7 @@ fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// view by a draft nobody asked for.
 fn preset_draft(app: &App, kit: &'static Kit) -> El {
     let mut body = col().key("preset-content").w_full().gap(12.0).child(
-        text(NOT_APPLIED_NOTE)
+        text(not_applied_note())
             .key("preset-not-applied-note")
             .role("status")
             .font(kit.ty.ui)
@@ -569,13 +576,13 @@ fn preset_composer(app: &App, kit: &'static Kit) -> El {
         .child(dialog_field(
             kit,
             "preset-field-name",
-            "Name",
+            t!("form.preset.name.label"),
             true,
             field_error("name"),
             field_control(
                 "preset-name",
-                labelled_input("Name", &form.name)
-                    .placeholder("Office routing")
+                labelled_input(t!("form.preset.name.label"), &form.name)
+                    .placeholder(t!("form.preset.name.placeholder"))
                     .invalid(field_error("name").is_some())
                     .on_edit(|app: &mut App| &mut app.preset_form.name)
                     .on_change(|app: &mut App, _| app.preset_form.touch())
@@ -585,14 +592,12 @@ fn preset_composer(app: &App, kit: &'static Kit) -> El {
         .child(dialog_field(
             kit,
             "preset-field-intake",
-            "Start from a link or JSON",
+            t!("form.preset.intake.label"),
             false,
-            field_error("intake").or(Some(
-                "Paste a throne://route link or a preset's JSON. Its rules are added to this preset.",
-            )),
+            field_error("intake").or(Some(t!("form.preset.intake.hint"))),
             field_control(
                 "preset-intake",
-                labelled_textarea("Start from a link or JSON", &form.intake)
+                labelled_textarea(t!("form.preset.intake.label"), &form.intake)
                     .placeholder("throne://route/\u{2026}")
                     .rows(2)
                     .auto_grow(2, 6)
@@ -602,7 +607,7 @@ fn preset_composer(app: &App, kit: &'static Kit) -> El {
             ),
         ))
         .child(
-            Button::new("Add its rules")
+            Button::new(t!("form.preset.intake.add-rules"))
                 .control_size(ControlSize::Small)
                 .on_press(|app: &mut App| app.take_preset_intake())
                 .build(kit)
@@ -642,7 +647,7 @@ fn preset_rules(app: &App, kit: &'static Kit) -> El {
                 .color(kit.c.text_muted),
             )
             .child(
-                Button::new("Add rule")
+                Button::new(t!("form.preset.add-rule"))
                     .control_size(ControlSize::Small)
                     .on_press(|app: &mut App| app.open_rule_editor(None))
                     .build(kit)
@@ -682,7 +687,7 @@ fn preset_rules(app: &App, kit: &'static Kit) -> El {
                         .help(rule_summary(index, rule)),
                 )
                 .child(
-                    Button::new("Edit")
+                    Button::new(t!("dialog.edit"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .expanded(app.rule_editor && app.rule_draft.index == Some(index))
@@ -691,7 +696,7 @@ fn preset_rules(app: &App, kit: &'static Kit) -> El {
                         .key(format!("preset-rule-edit-{index}")),
                 )
                 .child(
-                    Button::new("Delete")
+                    Button::new(t!("dialog.delete"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |app: &mut App| app.remove_rule(index))
@@ -716,7 +721,7 @@ fn preset_rule_sets(app: &App, kit: &'static Kit) -> El {
     );
     if refs.is_empty() {
         return list.child(
-            text("No rule set is used by these rules.")
+            text(t!("form.preset.rule-sets.empty"))
                 .key("preset-rule-sets-empty")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
@@ -731,14 +736,14 @@ fn preset_rule_sets(app: &App, kit: &'static Kit) -> El {
             .iter()
             .find(|row| row.name == name)
             .map(|row| {
-                format!(
-                    "Staged \u{b7} {}",
-                    rule_set_detail(row, users.get(&name).map_or(&[][..], Vec::as_slice))
+                tf!(
+                    "form.preset.rule-set.staged",
+                    detail = rule_set_detail(row, users.get(&name).map_or(&[][..], Vec::as_slice))
                 )
             });
-        let line = staged.clone().unwrap_or_else(|| {
-            "Not staged yet \u{b7} the preset cannot be attached until it is".to_owned()
-        });
+        let line = staged
+            .clone()
+            .unwrap_or_else(|| t!("form.preset.rule-set.not-staged").to_owned());
         let drop = name.clone();
         list = list.child(
             col()
@@ -762,10 +767,10 @@ fn preset_rule_sets(app: &App, kit: &'static Kit) -> El {
                                 .truncate(),
                         )
                         .child(
-                            Button::new("Remove")
+                            Button::new(t!("dialog.remove"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .help("Take this rule set out of every rule that names it")
+                                .help(t!("form.preset.rule-set.remove-help"))
                                 .on_press(move |app: &mut App| app.drop_rule_set(&drop))
                                 .build(kit)
                                 .key(format!("preset-rule-set-remove-{name}")),
@@ -815,7 +820,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                text("Your routing presets")
+                text(t!("form.preset.list.title"))
                     .key("preset-list-title")
                     .font(kit.ty.small_medium)
                     .color(kit.c.text_muted)
@@ -824,7 +829,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                     .min_w(0.0),
             )
             .child(
-                Button::new("New preset")
+                Button::new(t!("form.preset.new"))
                     .control_size(ControlSize::Small)
                     .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
                     .build(kit)
@@ -833,7 +838,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
     );
     if app.presets.is_empty() {
         return list.child(
-            text("No routing presets yet. New preset adds one: paste a throne://route link or a preset's JSON, or write its rules.")
+            text(t!("form.preset.list.empty"))
                 .key("preset-list-empty")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
@@ -871,7 +876,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                                 .truncate(),
                         )
                         .child(
-                            Button::new("Edit")
+                            Button::new(t!("dialog.edit"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .expanded(editing == Some(preset.id.as_str()))
@@ -879,9 +884,9 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                                 // button says why instead of refusing a press.
                                 .disabled(preset.locked)
                                 .help(if preset.locked {
-                                    "Locked. Its rules cannot be edited."
+                                    t!("form.preset.locked-help")
                                 } else {
-                                    "Edit this preset's name and rules"
+                                    t!("form.preset.edit-help")
                                 })
                                 .on_press_tx(move |app: &mut App, tx: &mut Tx| {
                                     app.edit_preset(&edit, tx)
@@ -890,7 +895,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                                 .key(format!("preset-edit-{}", preset.id)),
                         )
                         .child(
-                            Button::new("Remove")
+                            Button::new(t!("dialog.remove"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |app: &mut App| app.remove_preset(&remove))
@@ -931,12 +936,12 @@ fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         Dialog::new(
             "rule-editor-dialog",
             match app.rule_draft.index {
-                Some(_) => "Edit rule",
-                None => "Add rule",
+                Some(_) => t!("dialog.rule.edit"),
+                None => t!("dialog.rule.add"),
             },
         )
         .open(true)
-        .description("One rule: what it does, and what it matches.")
+        .description(t!("dialog.rule.description"))
         .width(crate::forms::config::DIALOG_WIDTH)
         .on_close(|app: &mut App| app.close_rule_editor())
         .child(body),
@@ -955,7 +960,7 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         return;
     };
     let mut list = col().key("preset-attach-list").w_full().gap(12.0).child(
-        text(NOT_APPLIED_NOTE)
+        text(not_applied_note())
             .key("preset-not-applied-note")
             .role("status")
             .font(kit.ty.ui)
@@ -964,7 +969,7 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     );
     if app.presets.is_empty() {
         list = list.child(
-            text("No routing presets yet. Open Routing presets in the nav to add one.")
+            text(t!("form.preset.attach.empty"))
                 .key("preset-attach-empty")
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted)
@@ -992,14 +997,14 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
                         .truncate(),
                 )
                 .child(if attached {
-                    Button::new("Detach")
+                    Button::new(t!("form.preset.detach"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |app: &mut App| app.attach_preset(None))
                         .build(kit)
                         .key("preset-detach")
                 } else {
-                    Button::new("Attach")
+                    Button::new(t!("form.preset.attach"))
                         .control_size(ControlSize::Small)
                         .on_press(move |app: &mut App| app.attach_preset(Some(id.clone())))
                         .build(kit)
@@ -1011,10 +1016,10 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     dialog(
         Dialog::new(
             "preset-attach-dialog",
-            format!("Routing preset for \"{}\"", config.name),
+            tf!("dialog.preset-attach.title", name = config.name),
         )
         .open(true)
-        .description("Its rules are kept with this config.")
+        .description(t!("dialog.preset-attach.description"))
         .width(480.0)
         .on_close(|app: &mut App| app.close_attach())
         .child(
@@ -1033,7 +1038,7 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// it, with Cancel on the safe answer. Nothing is removed until the answer.
 fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec<El>) {
     dialog(
-        Dialog::new("remove-preset-confirm", "Remove routing preset")
+        Dialog::new("remove-preset-confirm", t!("dialog.preset-remove.title"))
             .open(true)
             .description(crate::forms::preset::remove_words(name, attached))
             .fit()
@@ -1045,12 +1050,12 @@ fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec
                     .justify_end()
                     .child(safe(
                         kit,
-                        "Cancel",
+                        t!("dialog.cancel"),
                         "remove-preset-cancel",
                         |app: &mut App| app.confirm = None,
                     ))
                     .child(
-                        Button::new("Remove")
+                        Button::new(t!("dialog.remove"))
                             .variant(ButtonVariant::Danger)
                             .on_press(|app: &mut App| app.confirm_remove_preset())
                             .build(kit)
@@ -1068,7 +1073,7 @@ fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec
 fn quit_confirm(names: &[String], kit: &Kit, layer: &mut Vec<El>) {
     let description = lifetime::quit_words(names);
     dialog(
-        Dialog::new("quit-confirm", "Quit ManyProxy?")
+        Dialog::new("quit-confirm", t!("dialog.quit.title"))
             .open(true)
             .description(description)
             .fit()
@@ -1080,12 +1085,12 @@ fn quit_confirm(names: &[String], kit: &Kit, layer: &mut Vec<El>) {
                     .justify_end()
                     .child(safe(
                         kit,
-                        "Cancel",
+                        t!("dialog.cancel"),
                         "quit-confirm-cancel",
                         |app: &mut App| app.confirm = None,
                     ))
                     .child(
-                        Button::new("Stop all and quit")
+                        Button::new(t!("dialog.quit.button"))
                             .variant(ButtonVariant::Danger)
                             .on_press(|app: &mut App| app.confirm_quit())
                             .build(kit)

@@ -16,7 +16,7 @@ use rune::{col, el, row, text, El, ScrollSpec, Tx};
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
 
-use crate::{palette, App, ConsoleScope, ConsoleTab};
+use crate::{palette, t, tf, tk, tpf, App, ConsoleScope, ConsoleTab};
 
 /// The strip's height: the kit's horizontal tabs are 28pt.
 const STRIP: f32 = 28.0;
@@ -65,16 +65,24 @@ pub fn conn_copy_key(core: &str, id: &str) -> usize {
 }
 
 /// The three tabs in the strip's order, with the id each carries.
-const TABS: [(ConsoleTab, &str, &str); 3] = [
-    (ConsoleTab::Logs, "logs", "Logs"),
-    (ConsoleTab::Connections, "connections", "Connections"),
-    (ConsoleTab::Traffic, "traffic", "Traffic"),
+const TABS: [(ConsoleTab, &str, rune_i18n::Key); 3] = [
+    (ConsoleTab::Logs, "logs", tk!("console.tab.logs")),
+    (
+        ConsoleTab::Connections,
+        "connections",
+        tk!("console.tab.connections"),
+    ),
+    (ConsoleTab::Traffic, "traffic", tk!("console.tab.traffic")),
 ];
 
 /// The two scope chips, in the strip's order.
-const SCOPES: [(ConsoleScope, &str, &str); 2] = [
-    (ConsoleScope::All, "all", "All"),
-    (ConsoleScope::Selected, "selected", "Selected"),
+const SCOPES: [(ConsoleScope, &str, rune_i18n::Key); 2] = [
+    (ConsoleScope::All, "all", tk!("console.scope.all")),
+    (
+        ConsoleScope::Selected,
+        "selected",
+        tk!("console.scope.selected"),
+    ),
 ];
 
 /// The level filter's choices, in the menu's order. `None` is every level.
@@ -88,11 +96,11 @@ const LEVELS: [Option<LogLevel>; 5] = [
 
 fn level_word(level: Option<LogLevel>) -> &'static str {
     match level {
-        None => "All levels",
-        Some(LogLevel::Debug) => "Debug",
-        Some(LogLevel::Info) => "Info",
-        Some(LogLevel::Warn) => "Warn",
-        Some(LogLevel::Error) => "Error",
+        None => t!("console.level.all"),
+        Some(LogLevel::Debug) => t!("console.level.debug"),
+        Some(LogLevel::Info) => t!("console.level.info"),
+        Some(LogLevel::Warn) => t!("console.level.warn"),
+        Some(LogLevel::Error) => t!("console.level.error"),
     }
 }
 
@@ -228,7 +236,7 @@ impl App {
             .map_or("logs", |(_, id, _)| *id);
         let tabs = TabStrip::new("console-tabs", TabOrientation::Horizontal)
             .tabs(TABS.iter().copied().map(|(_, id, title)| {
-                TabItem::<App>::new(id, title)
+                TabItem::<App>::new(id, crate::i18n::text(title))
                     // Missing kit feature: a tab with no leading slot. With
                     // neither avatar nor icon the kit draws a bordered 16pt
                     // box, so each tab takes an empty avatar in its place.
@@ -236,7 +244,7 @@ impl App {
                     .closable(false)
             }))
             .active(Some(active))
-            .label("Console views")
+            .label(t!("console.views"))
             .on_select(|app: &mut App, id: &str, _| app.set_console_tab(id))
             .build(kit)
             // The strip grows into the room the row leaves it: with no width
@@ -261,36 +269,36 @@ impl App {
             .child(self.level_menu(kit, layer, logs))
             .child(
                 Button::new(if self.console_paused() {
-                    "Resume"
+                    t!("console.resume")
                 } else {
-                    "Pause"
+                    t!("console.pause")
                 })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .expanded(self.console_paused())
                 .disabled(!logs && !self.console_paused())
                 .help(if self.console_paused() {
-                    "Show the lines the engine wrote since the pause"
+                    t!("console.resume-help")
                 } else {
-                    "Freeze the log lines; Connections and Traffic keep updating"
+                    t!("console.pause-help")
                 })
                 .on_press(|app: &mut App| app.toggle_console_pause())
                 .build(kit)
                 .key("console-pause"),
             )
             .child(
-                Button::new("Clear")
+                Button::new(t!("filter.clear"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(!logs)
-                    .help("Empty the log lines this session kept")
+                    .help(t!("console.clear-help"))
                     .on_press(|app: &mut App| app.clear_console_logs())
                     .build(kit)
                     .key("console-clear"),
             );
         if self.console_paused() {
             strip = strip.child(
-                text("Logs paused")
+                text(t!("console.paused-badge"))
                     .key("console-paused-badge")
                     .role("status")
                     .font(kit.ty.small)
@@ -298,22 +306,18 @@ impl App {
                     .shrink(),
             );
         }
-        strip.child(
-            row()
-                .key("console-scope")
-                .gap(2.0)
-                .center_y()
-                .children(SCOPES.iter().copied().map(|(scope, key, title)| {
-                    Button::new(title)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .expanded(self.console_scope == scope)
-                        .help("All shows every line and flow; Selected limits the console to the selected rows")
-                        .on_press(move |app: &mut App| app.set_console_scope(scope))
-                        .build(kit)
-                        .key(format!("console-scope-{key}"))
-                })),
-        )
+        strip.child(row().key("console-scope").gap(2.0).center_y().children(
+            SCOPES.iter().copied().map(|(scope, key, title)| {
+                Button::new(crate::i18n::text(title))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .expanded(self.console_scope == scope)
+                    .help(t!("console.scope-help"))
+                    .on_press(move |app: &mut App| app.set_console_scope(scope))
+                    .build(kit)
+                    .key(format!("console-scope-{key}"))
+            }),
+        ))
     }
 
     /// The level filter: one menu over the four levels plus All. Disabled off
@@ -326,13 +330,13 @@ impl App {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .expanded(self.console_level_menu)
-                    .help("Show only the lines at one level")
+                    .help(t!("console.level-help"))
                     .disabled(!enabled)
                     .on_press(|app: &mut App| app.console_level_menu = !app.console_level_menu)
                     .build(kit)
                     .key("console-level"),
             )
-            .label("Log level")
+            .label(t!("console.level.label"))
             .open(self.console_level_menu && enabled)
             .on_close(|app: &mut App| app.console_level_menu = false);
         for level in LEVELS {
@@ -358,7 +362,7 @@ impl App {
             .h_full()
             .padding(12.0)
             .child(
-                text("Select a config to scope this console.")
+                text(t!("console.scope-empty"))
                     .key("console-empty-selected")
                     .font(kit.ty.ui)
                     .color(kit.c.text_muted),
@@ -444,7 +448,7 @@ impl App {
                 .h_full()
                 .padding(12.0)
                 .child(
-                    text("No active connections.")
+                    text(t!("console.empty-connections"))
                         .key("console-empty-connections")
                         .font(kit.ty.ui)
                         .color(kit.c.text_muted),
@@ -476,7 +480,7 @@ impl App {
                     Button::new(dest)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .help("Copy destination")
+                        .help(t!("console.copy-destination"))
                         .on_press_tx(move |app: &mut App, tx: &mut Tx| {
                             app.console_copied = Some(key);
                             tx.copy(dest_value.clone());
@@ -488,7 +492,7 @@ impl App {
             // so a tree dump never finds an empty one on another row.
             if copied {
                 line = line.child(
-                    text("Copied")
+                    text(t!("console.copied"))
                         .key("console-conn-copied-dest")
                         .font(kit.ty.small)
                         .color(kit.c.text_muted)
@@ -511,7 +515,7 @@ impl App {
                         .font(figures(kit))
                         .color(kit.c.text_base)
                         .shrink()
-                        .help("Copy endpoint"),
+                        .help(t!("console.copy-endpoint")),
                 )
                 .child(
                     text(bytes(conn.rx_bytes, conn.tx_bytes))
@@ -559,25 +563,25 @@ impl App {
                     .gap(12.0)
                     .center_y()
                     .child(
-                        text(format!("Session RX: {}", format_bytes(rx)))
+                        text(tf!("console.session-rx", bytes = format_bytes(rx)))
                             .key("console-traffic-rx")
                             .role("status")
-                            .label(format!("Session RX: {}", format_bytes(rx)))
+                            .label(tf!("console.session-rx", bytes = format_bytes(rx)))
                             .font(figures(kit))
                             .color(kit.c.text_base),
                     )
                     .child(
-                        text(format!("Session TX: {}", format_bytes(tx)))
+                        text(tf!("console.session-tx", bytes = format_bytes(tx)))
                             .key("console-traffic-tx")
                             .role("status")
-                            .label(format!("Session TX: {}", format_bytes(tx)))
+                            .label(tf!("console.session-tx", bytes = format_bytes(tx)))
                             .font(figures(kit))
                             .color(kit.c.text_base),
                     )
                     .child(
-                        text(format!(
-                            "Visible rows: {}",
-                            exits.iter().filter(|exit| exit.total() > 0).count()
+                        text(tf!(
+                            "console.visible-rows",
+                            rows = exits.iter().filter(|exit| exit.total() > 0).count()
                         ))
                         .key("console-traffic-rows")
                         .role("status")
@@ -587,7 +591,7 @@ impl App {
             );
         if exits.is_empty() {
             body = body.child(
-                text("No traffic recorded.")
+                text(t!("console.empty-traffic"))
                     .key("console-empty-traffic")
                     .font(kit.ty.ui)
                     .color(kit.c.text_muted),
@@ -602,7 +606,7 @@ impl App {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(format!("{} \u{b7} {}", exit.name, exit.bind))
+                        text(tf!("console.exit", name = exit.name, bind = exit.bind))
                             .key("exit")
                             .grow(1.0)
                             .min_w(0.0)
@@ -649,14 +653,14 @@ impl App {
             .pt(8.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_muted)
             .child(
-                text("Runtime")
+                text(t!("console.runtime.title"))
                     .key("console-runtime-title")
                     .font(kit.ty.small_medium)
                     .color(kit.c.text_base),
             )
             .child(stats)
             .child(
-                text("Sidecar processes show CPU and memory once the engine reports them.")
+                text(t!("console.runtime.shards"))
                     .key("console-runtime-shards")
                     .font(kit.ty.small)
                     .color(kit.c.text_muted),
@@ -682,15 +686,14 @@ impl App {
                     )
                 });
         let subs_auto = self.subscriptions.iter().all(|sub| sub.auto_refresh);
-        let subs_line = format!(
-            "{} subscription{}, auto-refresh {}",
+        let subs_line = tpf!(
+            "console.subs-line",
             self.subscriptions.len(),
-            if self.subscriptions.len() == 1 {
-                ""
+            auto = crate::i18n::text(if subs_auto {
+                tk!("console.on")
             } else {
-                "s"
-            },
-            if subs_auto { "on" } else { "off" }
+                tk!("console.off")
+            })
         );
         let selected_line = match self.single_selected() {
             Some(row) => {
@@ -700,12 +703,12 @@ impl App {
                     .map(|health| health.summary())
                     .unwrap_or_default();
                 if health.trim().is_empty() {
-                    format!("{} (no probes this session)", row.name)
+                    tf!("console.selected.no-probes", name = row.name)
                 } else {
-                    format!("{} ({health})", row.name)
+                    tf!("console.selected", name = row.name, health = health)
                 }
             }
-            None => "none selected".to_owned(),
+            None => t!("console.selected.none").to_owned(),
         };
         // The engine names its shards `mihomo` and `xray-<n>`; one line a
         // shard, its CPU and memory once the worker's sample carries them.
@@ -713,40 +716,47 @@ impl App {
             .engine_processes
             .iter()
             .map(|(shard, sample)| match sample {
-                Some((cpu, ram)) => format!("{shard} {cpu:.0}% {ram} MB"),
-                None => format!("{shard} no process"),
+                Some((cpu, ram)) => tf!(
+                    "console.shard",
+                    shard = shard,
+                    cpu = format!("{cpu:.0}"),
+                    ram = ram
+                ),
+                None => tf!("console.shard.none", shard = shard),
             })
             .collect();
         let mut lines = Vec::with_capacity(9);
         // Absent until a reply has carried the worker's clock: a view reads
         // no clock of its own, so there is no honest figure before one.
         if let Some(uptime) = self.uptime_secs() {
-            lines.push(format!("Uptime: {}", format_uptime(uptime)));
+            lines.push(tf!("console.uptime", uptime = format_uptime(uptime)));
         }
         lines.extend([
-            format!(
-                "Endpoints: {} running / {} stored",
-                self.running.len(),
-                self.rows.len()
+            tf!(
+                "console.endpoints",
+                running = self.running.len(),
+                stored = self.rows.len()
             ),
             format!(
-                "Running: {}",
+                "{}: {}",
+                t!("console.running.label"),
                 if binds.is_empty() {
                     "\u{2014}".to_owned()
                 } else {
                     binds.join(", ")
                 }
             ),
-            format!("Connections: {} live", self.console_conns.len()),
+            tf!("console.connections", live = self.console_conns.len()),
             // The live flows' bytes, not the stored totals the exits above
             // show: the old dialog's delta, and the only figure that is a
             // session's.
-            format!("Live flows: {}", bytes(delta_rx, delta_tx)),
-            format!("Subscriptions: {subs_line}"),
-            format!("Database: {}", self.database_size()),
-            format!("Selected: {selected_line}"),
+            tf!("console.live-flows", flows = bytes(delta_rx, delta_tx)),
+            tf!("console.subscriptions", subs = subs_line),
+            tf!("console.database", size = self.database_size()),
+            tf!("console.selected-line", selected = selected_line),
             format!(
-                "Processes: {}",
+                "{}: {}",
+                t!("console.processes.label"),
                 if shards.is_empty() {
                     "\u{2014}".to_owned()
                 } else {

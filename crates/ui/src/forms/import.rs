@@ -19,6 +19,10 @@ use manyproxy_core::{
     BatchResult, ImportErrorKind, ImportFailure,
 };
 
+use crate::t;
+use crate::tf;
+use crate::tpf;
+
 /// What the user handed over. Each source is kept apart until the commit, so
 /// a `.conf` file keeps its stem and a typed link keeps its own index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,11 +102,11 @@ impl Preview {
     /// The count line over the preview's fields: `3 configs in 2 files`.
     pub fn summary(&self) -> String {
         let from = match (self.intake.text.trim().is_empty(), self.names.len()) {
-            (false, 0) => "in the paste".to_owned(),
-            (true, 1) => format!("in {}", self.names[0]),
-            (true, n) => format!("in {n} files"),
-            (false, 1) => format!("in the paste and {}", self.names[0]),
-            (false, n) => format!("in the paste and {n} files"),
+            (false, 0) => t!("import.from.paste").to_owned(),
+            (true, 1) => tf!("import.from.file", file = self.names[0]),
+            (true, n) => tpf!("import.from.files", n),
+            (false, 1) => tf!("import.from.paste-file", file = self.names[0]),
+            (false, n) => tpf!("import.from.paste-files", n),
         };
         format!("{} {from}", counted(self.configs, "config", "configs"))
     }
@@ -135,7 +139,7 @@ pub fn read_files(files: &[PathBuf]) -> (Vec<ReadFile>, Vec<String>) {
             manyproxy_core::ImportFileRead::Text(content) => read.push((name, content)),
             manyproxy_core::ImportFileRead::Unreadable => unreadable.push(name),
             manyproxy_core::ImportFileRead::Refused(reason) => {
-                unreadable.push(format!("{name} ({reason})"));
+                unreadable.push(tf!("import.file-refused", name = name, reason = reason));
             }
         }
     }
@@ -191,16 +195,16 @@ pub fn decide(intake: &Intake) -> Verdict {
             return match manyproxy_core::parse_addsub_link(text) {
                 Ok(request) => Verdict::Subscription { url: request.url },
                 Err(error) => Verdict::Refused {
-                    words: format!(
-                        "The subscription was not added: {}. Check the link and paste it again.",
-                        refusal_reason_for(error.kind)
+                    words: tf!(
+                        "import.sub.refused",
+                        reason = refusal_reason_for(error.kind)
                     ),
                 },
             };
         }
         if is_library_export(text) {
             return Verdict::Refused {
-                words: "Nothing was imported: that is a library backup, not share links. Restore it from Settings to bring its configs and subscriptions back.".to_owned(),
+                words: t!("import.backup").to_owned(),
             };
         }
         return match manyproxy_core::import_text(text) {
@@ -249,18 +253,12 @@ pub fn refusal_words(batch: &BatchResult, unreadable: &[String], lines: &[&str])
             words.push('.');
         }
         None if !unreadable.is_empty() => {
-            words.push_str(&format!(
-                ": {} could not be read as text. Pick a config file, a share link or a subscription file.",
-                unreadable.join(", ")
-            ));
+            words.push_str(&tf!("import.unreadable", names = unreadable.join(", ")));
         }
-        None => words.push_str(": nothing in it was a share link. Paste one link per line."),
+        None => words.push_str(t!("import.nothing-links")),
     }
     if batch.failures.len() > 1 {
-        words.push_str(&format!(
-            " {} more did not parse either.",
-            batch.failures.len() - 1
-        ));
+        words.push_str(&tf!("import.more-failed", more = batch.failures.len() - 1));
     }
     words
 }
@@ -270,12 +268,17 @@ pub fn refusal_words(batch: &BatchResult, unreadable: &[String], lines: &[&str])
 pub fn refusal_reason(failure: &ImportFailure, lines: &[&str]) -> String {
     let reason = refusal_reason_for(failure.code);
     match link_kind(failure, lines) {
-        Some(kind) if kind.is_vpn => format!(
-            "`{}` is a VPN protocol. ManyProxy serves proxies, not VPN tunnels, so it has no config to make from it",
-            kind.scheme
+        Some(kind) if kind.is_vpn => tf!("import.refused.vpn", scheme = kind.scheme),
+        Some(kind) => tf!(
+            "import.refused.reason",
+            scheme = kind.scheme,
+            reason = reason
         ),
-        Some(kind) => format!("`{}` {reason}", kind.scheme),
-        None => format!("Line {} {reason}", failure.index + 1),
+        None => tf!(
+            "import.refused.line",
+            index = failure.index + 1,
+            reason = reason
+        ),
     }
 }
 
@@ -328,19 +331,15 @@ fn redacted_head(link: &str) -> String {
 /// not on core's sentence, so a wording change in core cannot degrade it.
 fn refusal_reason_for(code: ImportErrorKind) -> String {
     match code {
-        ImportErrorKind::UnknownScheme => {
-            "is not a link kind ManyProxy can import. Paste a vless, vmess, trojan, ss or hysteria2 link, one per line".to_owned()
-        }
-        ImportErrorKind::BadPort => "has a port that is not a number from 1 to 65535".to_owned(),
-        ImportErrorKind::BadHost => "has no server address ManyProxy can read".to_owned(),
-        ImportErrorKind::MissingCredential => {
-            "is missing the key or password its protocol needs".to_owned()
-        }
-        ImportErrorKind::BadBase64 => "is not valid base64".to_owned(),
-        ImportErrorKind::NonUtf8 => "is not text in UTF-8".to_owned(),
-        ImportErrorKind::InvalidJson => "is not JSON ManyProxy can read".to_owned(),
-        ImportErrorKind::SsPlugin => "names a Shadowsocks plugin ManyProxy cannot run".to_owned(),
-        ImportErrorKind::Empty => "is empty".to_owned(),
+        ImportErrorKind::UnknownScheme => t!("import.reason.unknown-scheme").to_owned(),
+        ImportErrorKind::BadPort => t!("import.reason.bad-port").to_owned(),
+        ImportErrorKind::BadHost => t!("import.reason.bad-host").to_owned(),
+        ImportErrorKind::MissingCredential => t!("import.reason.missing-credential").to_owned(),
+        ImportErrorKind::BadBase64 => t!("import.reason.bad-base64").to_owned(),
+        ImportErrorKind::NonUtf8 => t!("import.reason.non-utf8").to_owned(),
+        ImportErrorKind::InvalidJson => t!("import.reason.invalid-json").to_owned(),
+        ImportErrorKind::SsPlugin => t!("import.reason.ss-plugin").to_owned(),
+        ImportErrorKind::Empty => t!("import.reason.empty").to_owned(),
     }
 }
 

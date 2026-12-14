@@ -12,21 +12,23 @@
 
 use rune::{Chord, KeyEvent, KeyPlatform};
 
-use crate::App;
+use crate::{tf, tk, App};
 
 /// One verb.
 pub struct Verb {
     /// The verb's id among verbs: its palette option and its key segment.
     pub id: &'static str,
-    /// What the palette and the Shortcuts section say.
-    pub name: &'static str,
+    /// What the palette and the Shortcuts section say. A catalogue key,
+    /// resolved when it is read: the table is a const, built before any
+    /// locale is known.
+    pub name: rune_i18n::Key,
     /// The chord as `Chord` parses it: `mod` is Ctrl on Windows and Linux
     /// and ⌘ on macOS. Empty binds no key, and the verb is reached from the
     /// palette alone.
     pub chord: &'static str,
     /// What the verb needs, said in the palette under its name while it is
-    /// not met. Empty needs nothing.
-    pub needs: &'static str,
+    /// not met. Empty needs nothing. A catalogue key, as `name` is.
+    pub needs: rune_i18n::Key,
     /// The verb acts on the selection: the palette lists it first, and it
     /// says what it needs while nothing is selected.
     pub selection: bool,
@@ -42,89 +44,89 @@ pub struct Verb {
 pub const VERBS: &[Verb] = &[
     Verb {
         id: "start",
-        name: "Start",
+        name: tk!("verb.start.name"),
         chord: "f5",
-        needs: "Select a config to start it.",
+        needs: tk!("verb.start.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "stop",
-        name: "Stop",
+        name: tk!("verb.stop.name"),
         chord: "shift+f5",
-        needs: "Select a config to stop it.",
+        needs: tk!("verb.stop.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "test",
-        name: "Test",
+        name: tk!("verb.test.name"),
         chord: "mod+t",
-        needs: "Select a config to test it.",
+        needs: tk!("verb.test.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "copy-socks",
-        name: "Copy SOCKS URL",
+        name: tk!("verb.copy-socks.name"),
         chord: "mod+u",
-        needs: "Select a config to copy its address.",
+        needs: tk!("verb.copy-socks.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "copy-http",
-        name: "Copy HTTP URL",
+        name: tk!("verb.copy-http.name"),
         chord: "",
-        needs: "Select a config to copy its address.",
+        needs: tk!("verb.copy-http.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "copy-both",
-        name: "Copy both",
+        name: tk!("verb.copy-both.name"),
         chord: "",
-        needs: "Select a config to copy its addresses.",
+        needs: tk!("verb.copy-both.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "routing-preset",
-        name: "Routing preset",
+        name: tk!("verb.routing-preset.name"),
         chord: "",
-        needs: "Select a config to give it a routing preset.",
+        needs: tk!("verb.routing-preset.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "edit-endpoint",
-        name: "Edit endpoint",
+        name: tk!("verb.edit-endpoint.name"),
         chord: "mod+e",
-        needs: "Select a config to edit its endpoint.",
+        needs: tk!("verb.edit-endpoint.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "edit-config",
-        name: "Edit config",
+        name: tk!("verb.edit-config.name"),
         chord: "mod+shift+e",
-        needs: "Select a config to edit it.",
+        needs: tk!("verb.edit-config.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "delete",
-        name: "Delete",
+        name: tk!("verb.delete.name"),
         chord: "delete",
-        needs: "Select a config to delete it.",
+        needs: tk!("verb.delete.needs"),
         selection: true,
         palette: true,
     },
     Verb {
         id: "select-all",
-        name: "Select every config",
+        name: tk!("verb.select-all.name"),
         chord: "mod+a",
-        needs: "",
+        needs: tk!("verb.select-all.needs"),
         selection: false,
         // The kit's table takes the chord and offers no writer for a set of
         // many, so the palette cannot run it; the engine bar's all verbs are
@@ -133,175 +135,185 @@ pub const VERBS: &[Verb] = &[
     },
     Verb {
         id: "clear-selection",
-        name: "Clear the selection",
+        name: tk!("verb.clear-selection.name"),
         chord: "escape",
-        needs: "",
+        needs: tk!("verb.clear-selection.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "add",
-        name: "Add a config",
+        name: tk!("verb.add.name"),
         chord: "mod+n",
-        needs: "",
+        needs: tk!("verb.add.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "import",
-        name: "Import configs",
+        name: tk!("verb.import.name"),
         chord: "mod+o",
-        needs: "",
+        needs: tk!("verb.import.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "search",
-        name: "Search the library",
+        name: tk!("verb.search.name"),
         chord: "mod+f",
-        needs: "",
+        needs: tk!("verb.search.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "refresh",
-        name: "Refresh the scope",
+        name: tk!("verb.refresh.name"),
         chord: "mod+r",
-        needs: "",
+        needs: tk!("verb.refresh.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "stop-testing",
-        name: "Stop testing",
+        name: tk!("verb.stop-testing.name"),
         chord: "mod+.",
-        needs: "",
+        needs: tk!("verb.stop-testing.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "inspector",
-        name: "Show the inspector",
+        name: tk!("verb.inspector.name"),
         chord: "mod+i",
-        needs: "",
+        needs: tk!("verb.inspector.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "console",
-        name: "Show the console",
+        name: tk!("verb.console.name"),
         chord: "mod+`",
-        needs: "",
+        needs: tk!("verb.console.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "console-logs",
-        name: "Console: Logs",
+        name: tk!("verb.console-logs.name"),
         chord: "mod+1",
-        needs: "",
+        needs: tk!("verb.console-logs.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "console-connections",
-        name: "Console: Connections",
+        name: tk!("verb.console-connections.name"),
         chord: "mod+2",
-        needs: "",
+        needs: tk!("verb.console-connections.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "console-traffic",
-        name: "Console: Traffic",
+        name: tk!("verb.console-traffic.name"),
         chord: "mod+3",
-        needs: "",
+        needs: tk!("verb.console-traffic.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "nav",
-        name: "Show the nav",
+        name: tk!("verb.nav.name"),
         chord: "mod+shift+b",
-        needs: "",
+        needs: tk!("verb.nav.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "columns",
-        name: "Columns",
+        name: tk!("verb.columns.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.columns.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "presets",
-        name: "Routing presets",
+        name: tk!("verb.presets.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.presets.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "subscriptions",
-        name: "Subscriptions",
+        name: tk!("verb.subscriptions.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.subscriptions.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "settings",
-        name: "Settings",
+        name: tk!("verb.settings.name"),
         chord: "mod+comma",
-        needs: "",
+        needs: tk!("verb.settings.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "shortcuts",
-        name: "Keyboard shortcuts",
+        name: tk!("verb.shortcuts.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.shortcuts.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "larger-text",
-        name: "Larger text",
+        name: tk!("verb.larger-text.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.larger-text.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "comfortable",
-        name: "Comfortable rows",
+        name: tk!("verb.comfortable.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.comfortable.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "compact",
-        name: "Compact rows",
+        name: tk!("verb.compact.name"),
         chord: "",
-        needs: "",
+        needs: tk!("verb.compact.needs"),
         selection: false,
         palette: true,
     },
     Verb {
         id: "palette",
-        name: "Command palette",
+        name: tk!("verb.palette.name"),
         chord: "mod+k",
-        needs: "",
+        needs: tk!("verb.palette.needs"),
         selection: false,
         palette: false,
     },
 ];
 
 impl Verb {
+    /// The verb's name, in the current locale.
+    pub fn name(&self) -> &'static str {
+        crate::i18n::text(self.name)
+    }
+
+    /// What it needs, in the current locale. Empty needs nothing.
+    pub fn needs(&self) -> &'static str {
+        crate::i18n::text(self.needs)
+    }
+
     /// The chord, parsed. Every chord in the table parses, or the row binds
     /// nothing while the Shortcuts section shows it; the completeness test
     /// refuses that.
@@ -336,9 +348,11 @@ impl Verb {
     /// disabled; it says so here, and chosen with nothing selected the
     /// status line names the next step.
     pub fn detail(&self, app: &App) -> String {
-        let needs = (self.selection && app.table.selected_len() == 0).then_some(self.needs);
+        let needs = (self.selection && app.table.selected_len() == 0).then_some(self.needs());
         match (needs, self.parsed()) {
-            (Some(words), Some(chord)) => format!("{} \u{b7} {}", words, chord.label()),
+            (Some(words), Some(chord)) => {
+                tf!("verb.detail.needs-key", needs = words, key = chord.label())
+            }
             (Some(words), None) => words.to_owned(),
             (None, Some(chord)) => chord.label(),
             (None, None) => String::new(),
@@ -366,7 +380,7 @@ pub enum Ran {
 /// the same thing however it was reached.
 pub fn run(app: &mut App, verb: &Verb, tx: &mut rune::Tx) -> Ran {
     if verb.selection && app.table.selected_len() == 0 {
-        return Ran::NeedsSelection(verb.needs);
+        return Ran::NeedsSelection(verb.needs());
     }
     match verb.id {
         "start" => app.start_selection(),

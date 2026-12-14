@@ -14,13 +14,22 @@
 
 use manyproxy_core::preset::{rule_attribute_tabs, set_rule_action, validate_preset_rules};
 use manyproxy_core::{RoutePreset, RuleSetRow};
-use rune::{TextEdit, Tx};
+use rune::TextEdit;
+use rune::Tx;
+use rune_i18n::Key;
 use rune_kit::ComboboxState;
+
+use crate::t;
+use crate::tf;
+use crate::tk;
+use crate::tpf;
 
 /// The note every preset surface carries: what the engine does with a
 /// preset's rules today, which is nothing. It goes when the engine applies
 /// them.
-pub const NOT_APPLIED_NOTE: &str = "Routing presets are kept and shown, but their rules are not applied yet: every config uses its own connection until a later release applies them.";
+pub fn not_applied_note() -> &'static str {
+    t!("preset.not-applied-note")
+}
 
 /// The rule sets a preset references live under this heading.
 pub const RULE_SETS_TITLE: &str = "Rule sets";
@@ -29,26 +38,89 @@ pub const RULE_SETS_TITLE: &str = "Rule sets";
 /// shape its value takes. The tabs themselves are core's
 /// (`rule_attribute_tabs`); this only says how a key is typed.
 pub const ATTRIBUTES: &[Attribute] = &[
-    Attribute::list("domain", "Domain", "example.com"),
-    Attribute::list("domain_suffix", "Domain suffix", "example.com"),
-    Attribute::list("domain_keyword", "Domain keyword", "example"),
-    Attribute::list("domain_regex", "Domain regex", "^ads\\."),
-    Attribute::list("ip_cidr", "IP CIDR", "10.0.0.0/8"),
-    Attribute::flag("ip_is_private", "IP is private"),
-    Attribute::list("port", "Port", "443"),
-    Attribute::list("port_range", "Port range", "1000:2000"),
-    Attribute::text("network", "Network", "tcp"),
-    Attribute::text("protocol", "Protocol", "http"),
-    Attribute::text("ip_version", "IP version", "4"),
-    Attribute::list("process_name", "Process name", "firefox.exe"),
-    Attribute::list("process_path", "Process path", "C:\\Apps\\app.exe"),
-    Attribute::text("process_path_regex", "Process path regex", "mstsc\\.exe$"),
-    Attribute::flag("invert", "Invert the match"),
-    Attribute::list("source_ip_cidr", "Source IP CIDR", "10.0.0.0/8"),
-    Attribute::flag("source_ip_is_private", "Source IP is private"),
-    Attribute::text("source_port", "Source port", "8080"),
-    Attribute::text("source_port_range", "Source port range", "1000:2000"),
-    Attribute::list("rule_set", "Rule set", "ads"),
+    Attribute::list("domain", tk!("attr.domain.label"), tk!("attr.domain.hint")),
+    Attribute::list(
+        "domain_suffix",
+        tk!("attr.domain_suffix.label"),
+        tk!("attr.domain_suffix.hint"),
+    ),
+    Attribute::list(
+        "domain_keyword",
+        tk!("attr.domain_keyword.label"),
+        tk!("attr.domain_keyword.hint"),
+    ),
+    Attribute::list(
+        "domain_regex",
+        tk!("attr.domain_regex.label"),
+        tk!("attr.domain_regex.hint"),
+    ),
+    Attribute::list(
+        "ip_cidr",
+        tk!("attr.ip_cidr.label"),
+        tk!("attr.ip_cidr.hint"),
+    ),
+    Attribute::flag("ip_is_private", tk!("attr.ip_is_private.label")),
+    Attribute::list("port", tk!("attr.port.label"), tk!("attr.port.hint")),
+    Attribute::list(
+        "port_range",
+        tk!("attr.port_range.label"),
+        tk!("attr.port_range.hint"),
+    ),
+    Attribute::text(
+        "network",
+        tk!("attr.network.label"),
+        tk!("attr.network.hint"),
+    ),
+    Attribute::text(
+        "protocol",
+        tk!("attr.protocol.label"),
+        tk!("attr.protocol.hint"),
+    ),
+    Attribute::text(
+        "ip_version",
+        tk!("attr.ip_version.label"),
+        tk!("attr.ip_version.hint"),
+    ),
+    Attribute::list(
+        "process_name",
+        tk!("attr.process_name.label"),
+        tk!("attr.process_name.hint"),
+    ),
+    Attribute::list(
+        "process_path",
+        tk!("attr.process_path.label"),
+        tk!("attr.process_path.hint"),
+    ),
+    Attribute::text(
+        "process_path_regex",
+        tk!("attr.process_path_regex.label"),
+        tk!("attr.process_path_regex.hint"),
+    ),
+    Attribute::flag("invert", tk!("attr.invert.label")),
+    Attribute::list(
+        "source_ip_cidr",
+        tk!("attr.source_ip_cidr.label"),
+        tk!("attr.source_ip_cidr.hint"),
+    ),
+    Attribute::flag(
+        "source_ip_is_private",
+        tk!("attr.source_ip_is_private.label"),
+    ),
+    Attribute::text(
+        "source_port",
+        tk!("attr.source_port.label"),
+        tk!("attr.source_port.hint"),
+    ),
+    Attribute::text(
+        "source_port_range",
+        tk!("attr.source_port_range.label"),
+        tk!("attr.source_port_range.hint"),
+    ),
+    Attribute::list(
+        "rule_set",
+        tk!("attr.rule_set.label"),
+        tk!("attr.rule_set.hint"),
+    ),
 ];
 
 /// How one attribute's value is typed. Core's validator judges what the text
@@ -66,18 +138,20 @@ pub enum Kind {
 
 /// One attribute the editor offers: its rule key and how its value is typed.
 /// The tab it sits on is core's (`rule_attribute_tabs`), asked for at run
-/// time and never written here.
+/// time and never written here. `label` and `hint` are catalogue keys,
+/// resolved when they are read: the table is a `const`, built before any
+/// locale is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attribute {
     pub key: &'static str,
-    pub label: &'static str,
+    pub label: Key,
     pub kind: Kind,
     /// What an empty field shows.
-    pub hint: &'static str,
+    pub hint: Key,
 }
 
 impl Attribute {
-    const fn new(key: &'static str, label: &'static str, kind: Kind, hint: &'static str) -> Self {
+    const fn new(key: &'static str, label: Key, kind: Kind, hint: Key) -> Self {
         Attribute {
             key,
             label,
@@ -86,16 +160,26 @@ impl Attribute {
         }
     }
 
-    const fn list(key: &'static str, label: &'static str, hint: &'static str) -> Attribute {
+    const fn list(key: &'static str, label: Key, hint: Key) -> Attribute {
         Attribute::new(key, label, Kind::List, hint)
     }
 
-    const fn text(key: &'static str, label: &'static str, hint: &'static str) -> Attribute {
+    const fn text(key: &'static str, label: Key, hint: Key) -> Attribute {
         Attribute::new(key, label, Kind::Text, hint)
     }
 
-    const fn flag(key: &'static str, label: &'static str) -> Attribute {
-        Attribute::new(key, label, Kind::Flag, "")
+    const fn flag(key: &'static str, label: Key) -> Attribute {
+        Attribute::new(key, label, Kind::Flag, tk!("attr.hint.none"))
+    }
+
+    /// The attribute's name, in the current locale.
+    pub fn label(&self) -> &'static str {
+        crate::i18n::text(self.label)
+    }
+
+    /// What an empty field shows, in the current locale.
+    pub fn hint(&self) -> &'static str {
+        crate::i18n::text(self.hint)
     }
 
     /// The tab core files this attribute's key under.
@@ -470,7 +554,7 @@ impl RuleDraft {
         match self.to_rule() {
             Ok(rule) => Ok(rule),
             Err(error) => {
-                let words = format!("The rule was not saved: {error}.");
+                let words = tf!("preset.rule.save-failed", error = error);
                 self.error = Some(words.clone());
                 Err(words)
             }
@@ -534,9 +618,8 @@ pub fn rule_error_words(message: &str) -> String {
 /// attach a preset without any.
 pub fn rules_words(count: usize) -> String {
     match count {
-        0 => "no rules".to_owned(),
-        1 => "1 rule".to_owned(),
-        n => format!("{n} rules"),
+        0 => t!("preset.rules.none").to_owned(),
+        _ => tpf!("preset.rules", count),
     }
 }
 
@@ -545,17 +628,16 @@ pub fn rules_words(count: usize) -> String {
 pub fn row_detail(preset: &RoutePreset, attached: usize) -> String {
     let rules = match preset.rules() {
         Ok(rules) => rules_words(rules.len()),
-        Err(_) => "rules that cannot be read".to_owned(),
+        Err(_) => t!("preset.rules.unreadable").to_owned(),
     };
     let attached = match attached {
-        0 => "not attached".to_owned(),
-        1 => "attached to 1 config".to_owned(),
-        n => format!("attached to {n} configs"),
+        0 => t!("preset.attached.none").to_owned(),
+        _ => tpf!("preset.attached", attached),
     };
     if preset.locked {
-        format!("{rules} \u{b7} {attached} \u{b7} locked")
+        tf!("preset.detail.locked", rules = rules, attached = attached)
     } else {
-        format!("{rules} \u{b7} {attached}")
+        tf!("preset.detail", rules = rules, attached = attached)
     }
 }
 
@@ -574,7 +656,7 @@ pub fn rule_summary(index: usize, rule: &serde_json::Value) -> String {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map_or_else(
-            || format!("Rule {} \u{b7} {action}", index + 1),
+            || tf!("preset.rule.head", index = index + 1, action = action),
             str::to_owned,
         );
     let matchers: Vec<String> = rule
@@ -609,7 +691,7 @@ pub fn rule_set_detail(row: &RuleSetRow, used_by: &[String]) -> String {
         manyproxy_core::format_bytes(row.bytes),
     ];
     if !used_by.is_empty() {
-        parts.push(format!("used by {}", used_by.join(", ")));
+        parts.push(tf!("preset.rule-set.used-by", names = used_by.join(", ")));
     }
     parts.join(" \u{b7} ")
 }
@@ -617,13 +699,8 @@ pub fn rule_set_detail(row: &RuleSetRow, used_by: &[String]) -> String {
 /// The confirm before a preset is removed: its name, and what is attached.
 pub fn remove_words(name: &str, attached: usize) -> String {
     match attached {
-        0 => format!("Remove routing preset \"{name}\"? Its rules go with it."),
-        1 => format!(
-            "Remove routing preset \"{name}\"? 1 config still uses it and will stop using it. Its rules go with it."
-        ),
-        n => format!(
-            "Remove routing preset \"{name}\"? {n} configs still use it and will stop using it. Its rules go with it."
-        ),
+        0 => tf!("preset.remove.none", name = name),
+        _ => tpf!("preset.remove", attached, name = name),
     }
 }
 

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::{row_key, App, Confirm, Notice};
+use crate::{row_key, t, tf, App, Confirm, Notice};
 use manyproxy_core::{requires_lan_confirm, ProxyConfig};
 use rune::{row, text, El, PointerPress, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem};
@@ -23,20 +23,31 @@ pub enum BatchVerb {
 }
 
 impl BatchVerb {
-    fn word(self) -> &'static str {
+    /// The verb's word on a button or a menu row.
+    pub(crate) fn word(self) -> &'static str {
         match self {
-            BatchVerb::Start => "Start",
-            BatchVerb::Stop => "Stop",
-            BatchVerb::Test => "Test",
+            BatchVerb::Start => t!("batch.verb.start"),
+            BatchVerb::Stop => t!("batch.verb.stop"),
+            BatchVerb::Test => t!("batch.verb.test"),
+        }
+    }
+
+    /// The verb's id in element keys: English and stable, whatever locale
+    /// is showing, so a locale change never re-keys an element.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            BatchVerb::Start => "start",
+            BatchVerb::Stop => "stop",
+            BatchVerb::Test => "test",
         }
     }
 
     /// The past tense the status line reports a finished batch in.
     fn reported(self) -> &'static str {
         match self {
-            BatchVerb::Start => "Started",
-            BatchVerb::Stop => "Stopped",
-            BatchVerb::Test => "Tested",
+            BatchVerb::Start => t!("batch.reported.start"),
+            BatchVerb::Stop => t!("batch.reported.stop"),
+            BatchVerb::Test => t!("batch.reported.test"),
         }
     }
 }
@@ -66,15 +77,19 @@ impl BatchRun {
     /// row. The plain success form is the old status line's exact words.
     pub fn result(&self) -> String {
         if self.failed.is_empty() {
-            return format!("{} {}", self.verb.reported(), self.applied.len());
+            return tf!(
+                "batch.result",
+                verb = self.verb.reported(),
+                count = self.applied.len()
+            );
         }
-        format!(
-            "{} {} of {}. {} failed: {}",
-            self.verb.reported(),
-            self.applied.len(),
-            self.ids.len(),
-            self.failed.len(),
-            self.failed.join(", ")
+        tf!(
+            "batch.result.failed",
+            verb = self.verb.reported(),
+            applied = self.applied.len(),
+            total = self.ids.len(),
+            failed = self.failed.len(),
+            names = self.failed.join(", ")
         )
     }
 }
@@ -184,9 +199,11 @@ impl App {
     fn batch_status(&self) -> String {
         let selected = self.table.selected_len();
         match &self.batch {
-            Some(batch) if batch.is_finished() => {
-                format!("{selected} selected · {}", batch.result())
-            }
+            Some(batch) if batch.is_finished() => tf!(
+                "batch.status.with-result",
+                selected = selected,
+                result = batch.result()
+            ),
             _ => {
                 let serving = self
                     .selected_ids()
@@ -194,9 +211,13 @@ impl App {
                     .filter(|id| self.running.contains(*id))
                     .count();
                 if serving == 0 {
-                    format!("{selected} selected")
+                    tf!("batch.status", selected = selected)
                 } else {
-                    format!("{selected} selected · {serving} serving")
+                    tf!(
+                        "batch.status.serving",
+                        selected = selected,
+                        serving = serving
+                    )
                 }
             }
         }
@@ -216,15 +237,15 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
     };
     let more = Menu::new("batch-more")
         .trigger(
-            Button::new("More")
+            Button::new(t!("batch.more"))
                 .variant(ButtonVariant::Ghost)
                 .expanded(app.more)
                 .on_press(|app: &mut App| app.more = !app.more)
                 .build(kit),
         )
-        .label("Batch actions")
+        .label(t!("batch.more.label"))
         .item(
-            MenuItem::new("Start")
+            MenuItem::new(t!("batch.verb.start"))
                 .key("batch-more-start")
                 .on_select(|app: &mut App| {
                     app.more = false;
@@ -232,7 +253,7 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Stop")
+            MenuItem::new(t!("batch.verb.stop"))
                 .key("batch-more-stop")
                 .on_select(|app: &mut App| {
                     app.more = false;
@@ -259,26 +280,26 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .min_w(0.0),
         )
         .child(
-            Button::new("Start")
+            Button::new(t!("batch.verb.start"))
                 .on_press(|app: &mut App| app.batch(BatchVerb::Start))
                 .build(kit)
                 .key("batch-start"),
         )
         .child(
-            Button::new("Stop")
+            Button::new(t!("batch.verb.stop"))
                 .on_press(|app: &mut App| app.batch(BatchVerb::Stop))
                 .build(kit)
                 .key("batch-stop"),
         )
         .child(
-            Button::new("Test")
+            Button::new(t!("batch.verb.test"))
                 .variant(ButtonVariant::Ghost)
                 .on_press(|app: &mut App| app.batch(BatchVerb::Test))
                 .build(kit)
                 .key("batch-test"),
         )
         .child(
-            Button::new("Delete")
+            Button::new(t!("batch.delete"))
                 .variant(ButtonVariant::Danger)
                 .on_press(|app: &mut App| app.confirm_delete())
                 .build(kit)
@@ -301,7 +322,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
     };
     let copy = |scheme: &'static str, which: usize| {
         let id = id.to_owned();
-        MenuItem::new(format!("Copy {scheme} URL"))
+        MenuItem::new(tf!("batch.row.copy-url", scheme = scheme))
             .key(format!("row-menu-{id}-copy-{which}"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
@@ -310,7 +331,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
     };
     let both = {
         let id = id.to_owned();
-        MenuItem::new("Copy both")
+        MenuItem::new(t!("batch.row.copy-both"))
             .key(format!("row-menu-{id}-copy-both"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
@@ -319,7 +340,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
     };
     let preset = {
         let id = id.to_owned();
-        MenuItem::new("Routing preset\u{2026}")
+        MenuItem::new(t!("batch.row.routing-preset"))
             .key(format!("row-menu-{id}-preset"))
             .on_select(move |app: &mut App| {
                 app.row_menu = None;
@@ -329,14 +350,14 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
     let item = |verb: BatchVerb| {
         let id = id.to_owned();
         MenuItem::new(verb.word())
-            .key(format!("row-menu-{id}-{}", verb.word().to_lowercase()))
+            .key(format!("row-menu-{id}-{}", verb.id()))
             .on_select(move |app: &mut App| {
                 app.row_menu = None;
                 app.row_action(id.clone(), verb);
             })
     };
     Menu::new(format!("row-menu-{id}"))
-        .label("Row actions")
+        .label(t!("batch.row.actions"))
         .item(item(verb))
         .item(copy("SOCKS", 0))
         .item(copy("HTTP", 1))

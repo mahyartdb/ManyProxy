@@ -15,30 +15,38 @@ use rune::{col, row, text, Color, El, TextEdit, Tx};
 use rune_kit::{Button, ButtonVariant, Card, ControlSize, Kit, TextArea};
 
 use crate::palette;
-use crate::{App, Engine};
+use crate::{t, tf, App, Engine};
 
 /// The plate's width, at most: the contract's 460pt.
 pub const PLATE_WIDTH: f32 = 460.0;
 
 /// The lesson's title.
-pub const TITLE: &str = "Point your apps at a local port";
+pub fn title() -> &'static str {
+    t!("first-run.title")
+}
 
 /// The one place the product states the product.
-pub const PROMISE: &str = "Each config you keep becomes one address on this machine, 127.0.0.1:<port>, speaking SOCKS5 and HTTP. Start it, copy the address, paste it into the app. Nothing on your system changes: no system proxy, no TUN, no DNS, no admin.";
+pub fn promise() -> &'static str {
+    t!("first-run.promise")
+}
 
 /// What a share link is, for the user who has one and no name for it.
-pub const HINT: &str = "A share link is the line your provider gave you, starting with vless://, vmess://, trojan://, ss:// or hysteria2://.";
+pub fn hint() -> &'static str {
+    t!("first-run.hint")
+}
 
 /// The emptied plate's one line: no lesson, the next step.
-pub const EMPTIED: &str = "No configs";
+pub fn emptied() -> &'static str {
+    t!("first-run.emptied")
+}
 
 /// The engine line under the plate, and whether it is good news. Ready is
 /// signal-go; a missing engine is signal-stop and names the file.
 pub fn engine_line(engine: &Engine) -> (String, bool) {
     match engine {
-        Engine::Ready => ("Engine ready \u{b7} mihomo".to_owned(), true),
-        Engine::Loading => ("Looking for the engine\u{2026}".to_owned(), true),
-        Engine::Missing { binary, .. } => (format!("{binary} not found beside the app"), false),
+        Engine::Ready => (t!("first-run.engine.ready").to_owned(), true),
+        Engine::Loading => (t!("first-run.engine.loading").to_owned(), true),
+        Engine::Missing { binary, .. } => (tf!("first-run.engine.missing", binary = binary), false),
     }
 }
 
@@ -77,9 +85,9 @@ impl Report {
         }
         let mut words = crate::forms::import::imported_words(self.imported);
         if self.duplicates > 0 {
-            words.push_str(&format!(
-                " \u{b7} {} already in the library",
-                crate::forms::import::counted(self.duplicates, "was", "were")
+            words.push_str(&tf!(
+                "first-run.report.duplicates",
+                counted = crate::forms::import::counted(self.duplicates, "was", "were")
             ));
         }
         (words, true)
@@ -111,7 +119,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
         palette::tones(dark).failed_text[0]
     };
     let field = TextArea::new(&app.plate.edit)
-        .label("Paste a share link")
+        .label(t!("first-run.paste.label"))
         .placeholder("vless://\u{2026}")
         .auto_grow(2, 8)
         .max_height(160.0)
@@ -124,13 +132,13 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
     if lesson {
         body = body
             .child(
-                text(TITLE)
+                text(title())
                     .key("first-run-title")
                     .font(kit.ty.ui_medium)
                     .color(kit.c.text_base),
             )
             .child(
-                text(PROMISE)
+                text(promise())
                     .key("first-run-promise")
                     .font(kit.ty.ui)
                     .color(kit.c.text_muted)
@@ -138,7 +146,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
             );
     } else {
         body = body.child(
-            text(EMPTIED)
+            text(emptied())
                 .key("first-run-title")
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
@@ -153,7 +161,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .items_start()
                 .child(field.grow(1.0).min_w(0.0).key("first-run-paste"))
                 .child(
-                    Button::new("Paste")
+                    Button::new(t!("first-run.paste"))
                         .on_press_tx(|app: &mut App, tx: &mut Tx| app.plate_submit(tx))
                         .build(kit)
                         .key("first-run-import"),
@@ -179,7 +187,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    Button::new("Add one by hand")
+                    Button::new(t!("first-run.add"))
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(|app: &mut App, tx: &mut Tx| {
                             app.open_editor_for_new(crate::forms::EditorKind::Config, tx)
@@ -188,7 +196,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                         .key("empty-add"),
                 )
                 .child(
-                    Button::new("Import a file or subscription")
+                    Button::new(t!("first-run.import"))
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
                         .build(kit)
@@ -196,7 +204,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 ),
         )
         .children(lesson.then(|| {
-            text(HINT)
+            text(hint())
                 .key("first-run-hint")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
@@ -231,7 +239,7 @@ fn engine(app: &App, kit: &'static Kit, words: &str, tone: Color) -> El {
         Engine::Ready | Engine::Loading => None,
     };
     let line = match &folder {
-        Some(folder) => format!("{words} \u{b7} ManyProxy looked in {folder}"),
+        Some(folder) => tf!("first-run.engine.searched", words = words, folder = folder),
         None => words.to_owned(),
     };
     row()
@@ -252,10 +260,10 @@ fn engine(app: &App, kit: &'static Kit, words: &str, tone: Color) -> El {
                 .min_w(0.0),
         )
         .children(folder.map(|folder| {
-            Button::new("Open app folder")
+            Button::new(t!("engine.open-folder"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .help("Open the folder ManyProxy looked in, to put the engine there")
+                .help(t!("engine.open-folder.help"))
                 .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_path(std::path::Path::new(&folder));
                 })

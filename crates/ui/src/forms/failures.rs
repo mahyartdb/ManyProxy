@@ -11,6 +11,9 @@
 use manyproxy_core::{EngineError, ProxyConfig};
 
 use super::toasts::{ToastRun, ToastSpec};
+use crate::t;
+use crate::tf;
+use crate::tpf;
 
 /// The engine's own words behind the button: what it actually wrote, verbatim
 /// and redacted, never the product's framing around it. Most refusals are
@@ -38,42 +41,29 @@ pub fn delete_words(removed: &[String], failed: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         if names.len() > SHOWN {
-            format!("{shown} +{} more", names.len() - SHOWN)
+            tf!(
+                "failures.listed.more",
+                shown = shown,
+                more = names.len() - SHOWN
+            )
         } else {
             shown
         }
     }
-    fn configs(count: usize) -> &'static str {
-        if count == 1 {
-            "config"
-        } else {
-            "configs"
-        }
-    }
     if failed.is_empty() {
         if removed.is_empty() {
-            return "Deleted 0 configs".to_owned();
+            return tpf!("failures.deleted.none", 0);
         }
-        return format!(
-            "Deleted {} {}: {}",
-            removed.len(),
-            configs(removed.len()),
-            listed(removed)
-        );
+        return tpf!("failures.deleted", removed.len(), names = listed(removed));
     }
     if removed.is_empty() {
-        return format!(
-            "Delete failed for {} {}: {}",
-            failed.len(),
-            configs(failed.len()),
-            listed(failed)
-        );
+        return tpf!("failures.failed", failed.len(), names = listed(failed));
     }
-    format!(
-        "Deleted {} \u{b7} {} failed: {}",
-        removed.len(),
-        failed.len(),
-        listed(failed)
+    tf!(
+        "failures.deleted.failed",
+        removed = removed.len(),
+        count = failed.len(),
+        names = listed(failed)
     )
 }
 
@@ -84,10 +74,7 @@ pub fn restore_words(names: &[String], restored: usize) -> String {
     if restored == 1 && matches!(names, [_]) {
         return manyproxy_core::undo_restored_message(names, restored);
     }
-    format!(
-        "Restored {restored} {} in their groups",
-        if restored == 1 { "config" } else { "configs" }
-    )
+    tpf!("failures.restored", restored)
 }
 
 /// The toast for one row the engine refused to start. The first sentence says
@@ -101,7 +88,7 @@ pub fn start_failure(row: &ProxyConfig, error: &EngineError, next: Option<u16>) 
     let edit_endpoint = |spec: ToastSpec| {
         spec.action(
             "toast-edit-endpoint",
-            "Edit endpoint",
+            t!("verb.edit-endpoint.name"),
             ToastRun::Open {
                 surface: "endpoint",
             },
@@ -110,54 +97,64 @@ pub fn start_failure(row: &ProxyConfig, error: &EngineError, next: Option<u16>) 
     let edit_config = |spec: ToastSpec| {
         spec.action(
             "toast-edit-config",
-            "Edit config",
+            t!("verb.edit-config.name"),
             ToastRun::Open { surface: "config" },
         )
     };
     let use_port = |spec: ToastSpec, port: u16| {
         spec.action(
             "toast-use-port",
-            format!("Use {port} instead"),
+            tf!("failures.use-port", port = port),
             ToastRun::UsePort {
                 id: row.id.clone(),
                 port,
             },
         )
     };
-    let spec = match error {
-        EngineError::RowPortUnavailable { bind, port, .. } => {
-            let refused = ToastSpec::error(format!(
-                "{name} did not start: port {port} on {bind} is already in use. Another program is listening there."
-            ));
-            // The way out leads, as §Copy orders it: the suggestion, then
-            // the editor. With no free port there is nothing to suggest.
-            match next {
-                Some(next) => edit_endpoint(use_port(refused, next)),
-                None => edit_endpoint(refused),
+    let spec =
+        match error {
+            EngineError::RowPortUnavailable { bind, port, .. } => {
+                let refused = ToastSpec::error(tf!(
+                    "failures.port-unavailable",
+                    name = name,
+                    port = port,
+                    bind = bind
+                ));
+                // The way out leads, as §Copy orders it: the suggestion, then
+                // the editor. With no free port there is nothing to suggest.
+                match next {
+                    Some(next) => edit_endpoint(use_port(refused, next)),
+                    None => edit_endpoint(refused),
+                }
             }
-        }
-        EngineError::PortConflict { bind, port, first, .. } => {
-            edit_endpoint(ToastSpec::error(format!(
-            "{name} did not start: {bind}:{port} already serves \"{first}\". Two configs cannot share one address."
-        )))
-        }
-        EngineError::MissingBinary { searched, .. } => ToastSpec::error(format!(
-            "{name} did not start: mihomo.exe is missing beside the app. ManyProxy looked in {searched}."
-        )),
-        // A name that does not resolve is not the config's fault and not the
-        // engine's: it is the network's, and the user can act on it.
-        EngineError::DnsFailure { server, .. } => edit_config(ToastSpec::error(format!(
-            "{name} did not start: the server \"{server}\" did not resolve. Check the address, or your DNS."
-        ))),
-        EngineError::UnsupportedProtocol { protocol, .. } => edit_config(ToastSpec::error(format!(
-            "{name} did not start: mihomo cannot run {protocol}."
-        ))),
-        // Everything else the engine said is about the config itself: its
-        // words are the engine's, and they wait behind the button.
-        _ => edit_config(ToastSpec::error(format!(
-            "{name} did not start: mihomo rejected its settings."
-        ))),
-    };
+            EngineError::PortConflict {
+                bind, port, first, ..
+            } => edit_endpoint(ToastSpec::error(tf!(
+                "failures.port-conflict",
+                name = name,
+                bind = bind,
+                port = port,
+                first = first
+            ))),
+            EngineError::MissingBinary { searched, .. } => ToastSpec::error(tf!(
+                "failures.missing-binary",
+                name = name,
+                searched = searched
+            )),
+            // A name that does not resolve is not the config's fault and not the
+            // engine's: it is the network's, and the user can act on it.
+            EngineError::DnsFailure { server, .. } => edit_config(ToastSpec::error(tf!(
+                "failures.dns",
+                name = name,
+                server = server
+            ))),
+            EngineError::UnsupportedProtocol { protocol, .. } => edit_config(ToastSpec::error(
+                tf!("failures.unsupported", name = name, protocol = protocol),
+            )),
+            // Everything else the engine said is about the config itself: its
+            // words are the engine's, and they wait behind the button.
+            _ => edit_config(ToastSpec::error(tf!("failures.rejected", name = name))),
+        };
     spec.detail(words)
 }
 

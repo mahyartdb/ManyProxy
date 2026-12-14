@@ -14,7 +14,7 @@ use rune::{col, el, row, text, El, Tx};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::{App, Job, Notice};
+use crate::{t, tf, tk, tpf, App, Job, Notice};
 
 /// The footer's destinations. `Routing presets` opens the presets manager;
 /// `Settings` opens nothing yet. Each is keyed and selectable, so the row
@@ -26,10 +26,10 @@ pub enum Destination {
 }
 
 impl Destination {
-    fn name(self) -> &'static str {
+    fn name(self) -> rune_i18n::Key {
         match self {
-            Destination::Presets => "Routing presets",
-            Destination::Settings => "Settings",
+            Destination::Presets => tk!("nav.presets"),
+            Destination::Settings => tk!("nav.settings"),
         }
     }
 
@@ -52,14 +52,14 @@ pub enum NavSelection {
 /// with its count, every source with a freshness dot, and the footer's two
 /// destinations. The list's accessible name is "Scopes".
 pub fn sidebar(app: &App, kit: &'static Kit) -> El {
-    let all = SidebarRow::new("All configs")
+    let all = SidebarRow::new(t!("nav.all"))
         .detail(app.rows.len().to_string())
         .selected(app.scope == LibraryScope::All)
         .on_select(|app: &mut App, _| app.set_scope(LibraryScope::All))
         .build(kit)
         .key("nav-all");
 
-    let mut groups = SidebarSection::new("Groups").count(app.groups.len());
+    let mut groups = SidebarSection::new(t!("nav.groups")).count(app.groups.len());
     let mut named: Vec<&(String, usize)> = app
         .groups
         .iter()
@@ -79,7 +79,7 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
     }
     if let Some((_, count)) = app.groups.iter().find(|(name, _)| name == DEFAULT_GROUP) {
         groups = groups.row(
-            SidebarRow::new("Ungrouped")
+            SidebarRow::new(t!("nav.ungrouped"))
                 .detail(count.to_string())
                 .selected(app.scope == LibraryScope::Ungrouped)
                 .on_select(|app: &mut App, _| app.set_scope(LibraryScope::Ungrouped))
@@ -89,13 +89,13 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
     }
 
     let mut sidebar = Sidebar::new()
-        .label("Scopes")
-        .section(SidebarSection::new("Library").row(all));
+        .label(t!("nav.scopes"))
+        .section(SidebarSection::new(t!("nav.library")).row(all));
     if !app.groups.is_empty() {
         sidebar = sidebar.section(groups);
     }
     if !app.subscriptions.is_empty() {
-        let mut sources = SidebarSection::new("Sources").count(app.subscriptions.len());
+        let mut sources = SidebarSection::new(t!("nav.sources")).count(app.subscriptions.len());
         for (index, sub) in app.subscriptions.iter().enumerate() {
             let scope = LibraryScope::Source(sub.id.clone());
             let count = app
@@ -125,7 +125,7 @@ pub fn sidebar(app: &App, kit: &'static Kit) -> El {
 }
 
 fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
-    let row = SidebarRow::new(destination.name())
+    let row = SidebarRow::new(crate::i18n::text(destination.name()))
         .selected(app.nav == NavSelection::Destination(destination));
     let row = match destination {
         Destination::Presets => row.on_select(|app: &mut App, tx: &mut Tx| {
@@ -188,27 +188,27 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
         Some(now) => (
             format_last_refresh(sub.last_refresh_at, now),
             sub.quota_expire
-                .map(|expire| format!(" · {}", format_expire(expire, now)))
+                .map(|expire| tf!("nav.source.expires", expire = format_expire(expire, now)))
                 .unwrap_or_default(),
         ),
-        None => ("not known yet".to_owned(), String::new()),
+        None => (t!("nav.source.freshness.unknown").to_owned(), String::new()),
     };
     let quota = match (sub.quota_used, sub.quota_total) {
-        (Some(used), Some(total)) => format!(
-            "{} / {}",
-            format_bytes(used.max(0) as u64),
-            format_bytes(total.max(0) as u64)
+        (Some(used), Some(total)) => tf!(
+            "nav.source.quota.of",
+            used = format_bytes(used.max(0) as u64),
+            total = format_bytes(total.max(0) as u64)
         ),
         (Some(used), None) => format_bytes(used.max(0) as u64),
-        _ => "No quota".to_owned(),
+        _ => t!("nav.source.quota.none").to_owned(),
     };
     let traffic = if rx == 0 && tx == 0 {
-        "No traffic".to_owned()
+        t!("nav.source.traffic.none").to_owned()
     } else {
-        format!(
-            "\u{2191} {} \u{00b7} \u{2193} {}",
-            format_bytes(tx),
-            format_bytes(rx)
+        tf!(
+            "nav.source.traffic",
+            up = format_bytes(tx),
+            down = format_bytes(rx)
         )
     };
     let label = sub.label.clone();
@@ -221,32 +221,40 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
             .px(8.0)
             .py(6.0)
             .child(
-                text(format!("{label} \u{00b7} {freshness}"))
-                    .key("source-freshness")
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.text_base)
-                    .truncate(),
+                text(tf!(
+                    "nav.source.freshness",
+                    label = label,
+                    freshness = freshness
+                ))
+                .key("source-freshness")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .truncate(),
             )
             .child(
-                text(format!("{} configs \u{00b7} {quota}", rows.len()))
+                text(tpf!("nav.source.counts", rows.len(), quota = quota))
                     .key("source-counts")
                     .font(kit.ty.small)
                     .color(kit.c.text_muted)
                     .truncate(),
             )
             .child(
-                text(format!("{traffic}{expire}"))
-                    .key("source-traffic")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .truncate(),
+                text(tf!(
+                    "nav.source.traffic.expire",
+                    traffic = traffic,
+                    expire = expire
+                ))
+                .key("source-traffic")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate(),
             )
             .child(
                 row()
                     .key("source-actions")
                     .gap(4.0)
                     .child(
-                        Button::new("Refresh")
+                        Button::new(t!("nav.source.refresh"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(rune_kit::ControlSize::Small)
                             .on_press(move |app: &mut App| app.refresh_source(&refresh_id))
@@ -254,7 +262,7 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
                             .key("source-refresh"),
                     )
                     .child(
-                        Button::new("Manage")
+                        Button::new(t!("nav.source.manage"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(rune_kit::ControlSize::Small)
                             .on_press_tx(move |app: &mut App, tx: &mut Tx| {
@@ -301,7 +309,7 @@ impl App {
             .collect();
         if fresh.is_empty() {
             if !self.refreshing.is_empty() {
-                self.notice = Some(Notice::Info("Already refreshing.".to_owned()));
+                self.notice = Some(Notice::Info(t!("nav.source.refreshing").to_owned()));
             }
             return;
         }

@@ -5,9 +5,11 @@
 
 use manyproxy_core::RowPhase;
 use rune::{el, Color, El};
+use rune_i18n::Key;
 use rune_kit::{Cell, Kit, TableStyle};
 
 use crate::palette;
+use crate::tk;
 
 /// The mark's gutter: the contract's 20pt (`DESIGN.md` §The mark), not core's
 /// `RowMetrics::LEAD` (24). The 4pt this returns go to Name and Endpoint.
@@ -23,13 +25,30 @@ const RADIUS: f32 = 2.0;
 /// The stroke a hollow lamp is drawn with.
 const STROKE: f32 = 1.25;
 
+/// The phase's catalogue key: the word the mark announces, and the lamp's
+/// key suffix. The key comes from the phase, never from the word, so a
+/// locale change cannot re-key an element.
+pub fn phase_key(phase: RowPhase) -> Key {
+    match phase {
+        RowPhase::Stopped => tk!("phase.stopped"),
+        RowPhase::Running => tk!("phase.serving"),
+        RowPhase::Starting => tk!("phase.starting"),
+        RowPhase::Failed => tk!("phase.failed"),
+    }
+}
+
 /// The phase word the mark announces.
 pub fn word(phase: RowPhase) -> &'static str {
+    crate::i18n::text(phase_key(phase))
+}
+
+/// The lamp's element key: the phase's English id, stable across locales.
+fn lamp_key(phase: RowPhase) -> &'static str {
     match phase {
-        RowPhase::Stopped => "Stopped",
-        RowPhase::Running => "Serving",
-        RowPhase::Starting => "Starting",
-        RowPhase::Failed => "Failed",
+        RowPhase::Stopped => "stopped",
+        RowPhase::Running => "serving",
+        RowPhase::Starting => "starting",
+        RowPhase::Failed => "failed",
     }
 }
 
@@ -83,7 +102,7 @@ fn fill(color: Color, fraction: f32) -> El {
 /// tree dump can tell the four apart.
 pub fn lamp(phase: RowPhase, kit: &'static Kit) -> El {
     let tones = palette::tones(kit.dark);
-    let key = format!("lamp-{}", word(phase).to_lowercase());
+    let key = format!("lamp-{}", lamp_key(phase));
     let square = || el().size(LAMP, LAMP);
     match phase {
         // Hollow: four bars, nothing inside.

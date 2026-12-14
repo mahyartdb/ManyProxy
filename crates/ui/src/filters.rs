@@ -10,17 +10,34 @@ use std::collections::BTreeSet;
 
 use manyproxy_core::{LatencyBucket, LatencyFacet, PortPredicate, RowPhase, StatusFacet};
 use rune::{col, el, row as row_el, text, El};
+use rune_i18n::Key;
 use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, TextInput};
 
-use crate::{mark, App, Notice};
+use crate::{mark, t, tf, tk, App, Notice};
 
 /// The status facets in the order the row shows them, with the mark's shape
 /// and the word beside it. Core spells the failed phase `Dead`; the row and
-/// the user say Failed.
-const STATUS: [(StatusFacet, &str, RowPhase); 3] = [
-    (StatusFacet::Running, "Running", RowPhase::Running),
-    (StatusFacet::Stopped, "Stopped", RowPhase::Stopped),
-    (StatusFacet::Dead, "Failed", RowPhase::Failed),
+/// the user say Failed. The id is the element key's segment: English and
+/// stable, whatever locale is showing.
+const STATUS: [(StatusFacet, Key, &str, RowPhase); 3] = [
+    (
+        StatusFacet::Running,
+        tk!("filter.status.running"),
+        "running",
+        RowPhase::Running,
+    ),
+    (
+        StatusFacet::Stopped,
+        tk!("filter.status.stopped"),
+        "stopped",
+        RowPhase::Stopped,
+    ),
+    (
+        StatusFacet::Dead,
+        tk!("filter.status.failed"),
+        "failed",
+        RowPhase::Failed,
+    ),
 ];
 
 /// The filter row, in the slot under the band.
@@ -37,16 +54,16 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("filter-status"),
         )
-        .label("Status")
+        .label(t!("filter.status.label"))
         .open(app.status_menu)
         .on_close(|app: &mut App| app.status_menu = false);
     let status_menu = STATUS
         .iter()
-        .fold(status_menu, |menu, (facet, word, phase)| {
+        .fold(status_menu, |menu, (facet, word, id, phase)| {
             let facet = *facet;
             menu.item(
-                MenuItem::new(*word)
-                    .key(format!("status-{}", word.to_lowercase()))
+                MenuItem::new(crate::i18n::text(*word))
+                    .key(format!("status-{id}"))
                     .lead(mark::lamp(*phase, kit))
                     .checked(app.query.statuses.contains(&facet))
                     .on_select(move |app: &mut App| app.toggle_status(facet)),
@@ -62,7 +79,7 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("filter-protocol"),
         )
-        .label("Protocol")
+        .label(t!("filter.protocol.label"))
         .open(app.protocol_menu)
         .on_close(|app: &mut App| app.protocol_menu = false);
     // A closed menu builds no rows: its options are read only while it shows.
@@ -92,10 +109,10 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("filter-menu"),
         )
-        .label("Filter")
+        .label(t!("filter.label"))
         .open(app.filter_menu)
         .on_close(|app: &mut App| app.filter_menu = false)
-        .group_label("Bind");
+        .group_label(t!("filter.group.bind"));
     let filter_menu = if app.filter_menu {
         app.binds().into_iter().fold(filter_menu, |menu, bind| {
             let chosen = app.query.binds.contains(&bind);
@@ -111,7 +128,7 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         filter_menu
     };
     let filter_menu = if app.filter_menu {
-        let filter_menu = filter_menu.group_label("Group");
+        let filter_menu = filter_menu.group_label(t!("filter.group.group"));
         let filter_menu = app
             .groups_in_scope()
             .into_iter()
@@ -125,17 +142,17 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                         .on_select(move |app: &mut App| app.toggle_group_filter(choice.clone())),
                 )
             });
-        let filter_menu = filter_menu.group_label("Latency");
+        let filter_menu = filter_menu.group_label(t!("filter.group.latency"));
         let filter_menu = LatencyBucket::ALL.iter().fold(filter_menu, |menu, bucket| {
             let bucket = *bucket;
             menu.item(
-                MenuItem::new(latency_word(bucket))
+                MenuItem::new(crate::i18n::text(latency_key(bucket)))
                     .key(format!("latency-{}", bucket.token()))
                     .checked(app.query.latency.bucket == bucket)
                     .on_select(move |app: &mut App| app.set_latency(bucket)),
             )
         });
-        let filter_menu = filter_menu.group_label("Port");
+        let filter_menu = filter_menu.group_label(t!("filter.group.port"));
         let filter_menu = app.ports().into_iter().fold(filter_menu, |menu, port| {
             let chosen = app.query.port == Some(PortPredicate { lo: port, hi: port });
             menu.item(
@@ -146,7 +163,7 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
             )
         });
         filter_menu.item(
-            MenuItem::new("Any port")
+            MenuItem::new(t!("filter.port.any"))
                 .key("port-any")
                 .checked(app.query.port.is_none())
                 .on_select(|app: &mut App| app.set_port(0)),
@@ -158,9 +175,9 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
 
     let selected = app.single_selected();
     let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
-        "Stop"
+        t!("batch.verb.stop")
     } else {
-        "Start"
+        t!("batch.verb.start")
     };
     let (status_text, status_color) = match &app.notice {
         Some(Notice::Info(words)) => (words.clone(), kit.c.text_muted),
@@ -176,8 +193,8 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .child(
             TextInput::new(&app.search_edit)
-                .placeholder("Search")
-                .label("Search configs")
+                .placeholder(t!("filter.search.placeholder"))
+                .label(t!("filter.search.label"))
                 .leading_icon(kit.glyph.search)
                 .clear_button()
                 // 140pt keeps the filter row inside the narrowest legal table (360pt, the inspector at 420).
@@ -206,14 +223,18 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .max_w(240.0),
         )
         .child(
-            text(format!("{} of {}", app.visible.len(), app.scope_total()))
-                .key("filter-count")
-                .role("status")
-                .font(kit.ty.mono.features("'tnum' 1"))
-                .color(kit.c.text_muted),
+            text(tf!(
+                "filter.count",
+                shown = app.visible.len(),
+                total = app.scope_total()
+            ))
+            .key("filter-count")
+            .role("status")
+            .font(kit.ty.mono.features("'tnum' 1"))
+            .color(kit.c.text_muted),
         )
         .child(
-            Button::new("Clear")
+            Button::new(t!("filter.clear"))
                 .variant(ButtonVariant::Ghost)
                 .on_press(|app: &mut App| app.clear_filters())
                 .build(kit)
@@ -245,19 +266,19 @@ pub fn no_match(kit: &'static Kit) -> El {
         .center()
         .gap(8.0)
         .child(
-            text("No configs match")
+            text(t!("filter.no-match.title"))
                 .key("no-match-title")
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
         )
         .child(
-            text("Clear the search and facets to see every config in this scope.")
+            text(t!("filter.no-match.detail"))
                 .key("no-match-detail")
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted),
         )
         .child(
-            Button::new("Clear filters")
+            Button::new(t!("filter.no-match.clear"))
                 .variant(ButtonVariant::Contrast)
                 .on_press(|app: &mut App| app.clear_filters())
                 .build(kit)
@@ -267,47 +288,49 @@ pub fn no_match(kit: &'static Kit) -> El {
 
 fn status_label(app: &App) -> String {
     match app.query.statuses.len() {
-        0 => "Status".to_owned(),
+        0 => t!("filter.status.label").to_owned(),
         1 => STATUS
             .iter()
             .find(|(facet, ..)| app.query.statuses.contains(facet))
-            .map(|(_, word, _)| (*word).to_owned())
-            .unwrap_or_else(|| "Status".to_owned()),
-        count => format!("Status ({count})"),
+            .map(|(_, word, ..)| crate::i18n::text(*word).to_owned())
+            .unwrap_or_else(|| t!("filter.status.label").to_owned()),
+        count => tf!("filter.status.count", count = count),
     }
 }
 
 fn protocol_label(app: &App) -> String {
     match app.query.protocols.len() {
-        0 => "Protocol".to_owned(),
-        1 => format!(
-            "Protocol: {}",
-            app.query
+        0 => t!("filter.protocol.label").to_owned(),
+        1 => tf!(
+            "filter.protocol.chosen",
+            protocol = app
+                .query
                 .protocols
                 .iter()
                 .next()
                 .cloned()
                 .unwrap_or_default()
         ),
-        count => format!("Protocol ({count})"),
+        count => tf!("filter.protocol.count", count = count),
     }
 }
 
 fn filter_label(app: &App) -> String {
     let count = app.query.long_tail_count() + usize::from(!app.group_filter.is_empty());
     if count == 0 {
-        "Filter".to_owned()
+        t!("filter.label").to_owned()
     } else {
-        format!("Filter {count}")
+        tf!("filter.count.active", count = count)
     }
 }
 
-fn latency_word(bucket: LatencyBucket) -> &'static str {
+/// A latency bucket's catalogue key.
+fn latency_key(bucket: LatencyBucket) -> Key {
     match bucket {
-        LatencyBucket::Any => "Any",
-        LatencyBucket::Ms100 => "100 ms or less",
-        LatencyBucket::Ms300 => "300 ms or less",
-        LatencyBucket::Ms1000 => "1000 ms or less",
+        LatencyBucket::Any => tk!("filter.latency.any"),
+        LatencyBucket::Ms100 => tk!("filter.latency.100"),
+        LatencyBucket::Ms300 => tk!("filter.latency.300"),
+        LatencyBucket::Ms1000 => tk!("filter.latency.1000"),
     }
 }
 

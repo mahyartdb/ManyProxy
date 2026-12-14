@@ -12,13 +12,14 @@ use manyproxy_core::{
 };
 use rune::time::LocalTime;
 use rune::{col, el, row, text, El, Shape, Tx};
+use rune_i18n::Key;
 use rune_kit::{
     Button, ButtonVariant, Card, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit,
     Menu, MenuItem,
 };
 
 use crate::palette;
-use crate::{batch::BatchVerb, App, Confirm, ConsoleScope, ConsoleTab};
+use crate::{batch::BatchVerb, t, tf, tk, App, Confirm, ConsoleScope, ConsoleTab};
 
 /// The last probe table's rows.
 const PROBE_ROWS: usize = 10;
@@ -79,8 +80,8 @@ pub fn inspector(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
 fn resting(kit: &'static Kit) -> El {
     col().key("inspector-resting-body").w_full().gap(8.0).child(
         Card::new()
-            .title("No config selected", Some(kit.glyph.dash))
-            .description("Select a config to see its endpoint, health and log.")
+            .title(t!("inspector.resting.title"), Some(kit.glyph.dash))
+            .description(t!("inspector.resting.description"))
             .build(kit)
             .key("inspector-resting")
             .border(1.0, kit.c.border_muted)
@@ -142,11 +143,11 @@ fn aggregate(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter(|row| app.health.get(&row.id).is_some_and(RowHealth::is_dead))
         .count();
-    let count = format!(
-        "{} selected \u{b7} {} serving \u{b7} {} dead",
-        rows.len(),
-        serving,
-        dead
+    let count = tf!(
+        "inspector.aggregate.count",
+        selected = rows.len(),
+        serving = serving,
+        dead = dead
     );
     let mut body = col().key("inspector-aggregate").w_full().gap(8.0).child(
         text(count.clone())
@@ -159,7 +160,7 @@ fn aggregate(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     let hidden = app.selection_hidden_count();
     if hidden > 0 {
         body = body.child(
-            Button::new(format!("{hidden} hidden"))
+            Button::new(tf!("inspector.aggregate.hidden", hidden = hidden))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|app: &mut App| app.clear_filters())
@@ -169,46 +170,60 @@ fn aggregate(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     }
     body = body.child(operate_row(app, &rows, kit, layer, false));
     for (key, label, value) in varying_fields(app, &rows) {
-        body = body.child(field(label, value, &key, kit));
+        body = body.child(field(crate::i18n::text(label), value, &key, kit));
     }
     body
 }
 
-/// The fields whose value is not the same across every selected row.
-fn varying_fields(app: &App, rows: &[ProxyConfig]) -> Vec<(String, &'static str, String)> {
+/// The fields whose value is not the same across every selected row. The
+/// label is a catalogue key, resolved by the caller.
+fn varying_fields(app: &App, rows: &[ProxyConfig]) -> Vec<(String, Key, String)> {
     let values =
         |get: &dyn Fn(&ProxyConfig) -> String| -> Vec<String> { rows.iter().map(get).collect() };
     let same = |values: &[String]| values.windows(2).all(|pair| pair[0] == pair[1]);
     let mut out = Vec::new();
-    let mut add = |key: &str, label: &'static str, values: Vec<String>| {
+    let mut add = |key: &str, label: Key, values: Vec<String>| {
         if !same(&values) {
             out.push((key.to_owned(), label, values.join(" \u{b7} ")));
         }
     };
     add(
         "aggregate-protocol",
-        "Protocol",
+        tk!("inspector.field.protocol"),
         values(&|row| row.protocol.clone()),
     );
-    add("aggregate-group", "Group", values(&|row| row.group.clone()));
+    add(
+        "aggregate-group",
+        tk!("inspector.field.group"),
+        values(&|row| row.group.clone()),
+    );
     add(
         "aggregate-upstream",
-        "Upstream",
-        values(&|row| upstream_host_port(row).unwrap_or_else(|| "No upstream".to_owned())),
+        tk!("inspector.field.upstream"),
+        values(&|row| {
+            upstream_host_port(row).unwrap_or_else(|| t!("inspector.field.none").to_owned())
+        }),
     );
     add(
         "aggregate-preset",
-        "Preset",
+        tk!("inspector.field.preset"),
         values(&|row| preset_name(app, row)),
     );
     add(
         "aggregate-auto-start",
-        "Restore on launch",
-        values(&|row| if row.enabled { "On" } else { "Off" }.to_owned()),
+        tk!("inspector.field.auto-start"),
+        values(&|row| {
+            crate::i18n::text(if row.enabled {
+                tk!("inspector.on")
+            } else {
+                tk!("inspector.off")
+            })
+            .to_owned()
+        }),
     );
     add(
         "aggregate-source",
-        "Source",
+        tk!("inspector.field.source"),
         values(&|row| source_label(app, row)),
     );
     out
@@ -233,13 +248,13 @@ fn endpoint_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         .w_full()
         .gap(4.0)
         .child(
-            text("Endpoint")
+            text(t!("inspector.field.endpoint"))
                 .key("endpoint-title")
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_muted),
         )
         .child(endpoint_line(
-            "SOCKS5",
+            t!("inspector.socks"),
             &socks,
             "endpoint-socks",
             "copy-socks",
@@ -247,7 +262,7 @@ fn endpoint_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
             kit,
         ))
         .child(endpoint_line(
-            "HTTP",
+            t!("inspector.http"),
             &http,
             "endpoint-http",
             "copy-http",
@@ -256,19 +271,16 @@ fn endpoint_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         ));
     if lan {
         section = section.child(
-            text(format!(
-                "{} \u{b7} Reachable from other machines",
-                config.bind_ip.trim()
-            ))
-            .key("inspector-lan")
-            .role("status")
-            .font(kit.ty.small)
-            .color(tones.advisory_text[0]),
+            text(tf!("inspector.lan", bind = config.bind_ip.trim()))
+                .key("inspector-lan")
+                .role("status")
+                .font(kit.ty.small)
+                .color(tones.advisory_text[0]),
         );
     }
     if !running {
         section = section.child(
-            text("Not serving \u{b7} Start to use this address.")
+            text(t!("inspector.not-serving.hint"))
                 .key("endpoint-stopped")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
@@ -313,7 +325,7 @@ fn endpoint_line(
             IconButton::new(kit.glyph.copy)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .label(format!("Copy {scheme} URL"))
+                .label(tf!("batch.row.copy-url", scheme = scheme))
                 .on_press_tx(move |_app: &mut App, tx: &mut Tx| tx.copy(copied.clone()))
                 .build(kit)
                 .key(key),
@@ -336,13 +348,13 @@ fn operate_row(
         .and_then(|id| app.health.get(id))
         .is_some_and(RowHealth::is_dead);
     let (start_label, verb) = if !single {
-        ("Start", BatchVerb::Start)
+        (t!("batch.verb.start"), BatchVerb::Start)
     } else if running {
-        ("Stop", BatchVerb::Stop)
+        (t!("batch.verb.stop"), BatchVerb::Stop)
     } else if failed {
-        ("Retry", BatchVerb::Start)
+        (t!("inspector.retry"), BatchVerb::Start)
     } else {
-        ("Start", BatchVerb::Start)
+        (t!("batch.verb.start"), BatchVerb::Start)
     };
     let more = inspector_more(app, rows, kit, layer, single);
     let start_id = id.clone();
@@ -363,7 +375,7 @@ fn operate_row(
                 .key("inspector-start"),
         )
         .child(
-            Button::new("Test")
+            Button::new(t!("batch.verb.test"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |app: &mut App| {
@@ -378,7 +390,7 @@ fn operate_row(
                 .key("inspector-test"),
         )
         .child(
-            Button::new("Edit endpoint")
+            Button::new(t!("verb.edit-endpoint.name"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |app: &mut App, tx| {
@@ -411,36 +423,37 @@ fn inspector_more(
     };
     let start_id = id.clone();
     let test_id = id.clone();
-    let menu =
-        Menu::new("inspector-more")
-            .trigger(
-                Button::new("\u{22ef}")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|app: &mut App| app.inspector_more = !app.inspector_more)
-                    .build(kit)
-                    .key("inspector-more"),
-            )
-            .label("Config actions")
-            .open(app.inspector_more)
-            .on_close(|app: &mut App| app.inspector_more = false)
-            .item(
-                MenuItem::new(if start_verb == BatchVerb::Stop {
-                    "Stop"
-                } else {
-                    "Start"
-                })
-                .key("inspector-more-start")
+    let menu = Menu::new("inspector-more")
+        .trigger(
+            Button::new("\u{22ef}")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.inspector_more = !app.inspector_more)
+                .build(kit)
+                .key("inspector-more"),
+        )
+        .label(t!("inspector.more.label"))
+        .open(app.inspector_more)
+        .on_close(|app: &mut App| app.inspector_more = false)
+        .item(
+            MenuItem::new(crate::i18n::text(if start_verb == BatchVerb::Stop {
+                tk!("batch.verb.stop")
+            } else {
+                tk!("batch.verb.start")
+            }))
+            .key("inspector-more-start")
+            .on_select(move |app: &mut App| {
+                app.inspector_more = false;
+                match (single, &start_id) {
+                    (true, Some(id)) => app.row_action(id.clone(), start_verb),
+                    _ => app.batch(start_verb),
+                }
+            }),
+        )
+        .item(
+            MenuItem::new(t!("batch.verb.test"))
+                .key("inspector-more-test")
                 .on_select(move |app: &mut App| {
-                    app.inspector_more = false;
-                    match (single, &start_id) {
-                        (true, Some(id)) => app.row_action(id.clone(), start_verb),
-                        _ => app.batch(start_verb),
-                    }
-                }),
-            )
-            .item(MenuItem::new("Test").key("inspector-more-test").on_select(
-                move |app: &mut App| {
                     app.inspector_more = false;
                     let ids: Vec<String> = if single {
                         test_id.clone().into_iter().collect()
@@ -448,8 +461,8 @@ fn inspector_more(
                         app.selected_ids()
                     };
                     app.batch_over(BatchVerb::Test, ids);
-                },
-            ));
+                }),
+        );
     menu.build(kit, layer)
 }
 
@@ -486,9 +499,17 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     }
     if let Some(health) = health.filter(|health| health.state == RowState::Dead) {
         if let Some(cause) = &health.cause {
-            let kind = health.cause_kind.map(cause_word).unwrap_or("Egress");
+            let kind = health
+                .cause_kind
+                .map(|cause| crate::i18n::text(cause_key(cause)))
+                .unwrap_or_else(|| t!("inspector.cause.egress"));
             body = body
-                .child(field("Cause", kind.to_owned(), "health-cause", kit))
+                .child(field(
+                    t!("inspector.field.cause"),
+                    kind.to_owned(),
+                    "health-cause",
+                    kit,
+                ))
                 .child(
                     text(cause.clone())
                         .key("health-cause-detail")
@@ -507,7 +528,7 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text("Test URL")
+                    text(t!("inspector.test-url"))
                         .key("label")
                         .font(kit.ty.small)
                         .color(kit.c.text_muted),
@@ -523,10 +544,10 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                         .help(test_url),
                 )
                 .child(
-                    Button::new("Change")
+                    Button::new(t!("inspector.change"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .help("Change the test URL in Settings")
+                        .help(t!("inspector.change-help"))
                         .on_press_tx(|app: &mut App, tx: &mut Tx| {
                             app.open_settings(crate::settings::Section::Network, "test-url", tx)
                         })
@@ -535,24 +556,36 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                 ),
         )
         .child(
-            Button::new("Clear test results")
+            Button::new(t!("dialog.clear-health.title"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|app: &mut App| app.confirm = Some(Confirm::ClearHealth))
                 .build(kit)
                 .key("inspector-clear-health"),
         );
-    section("inspector-health", "Health", app, kit, body)
+    section(
+        "inspector-health",
+        t!("inspector.section.health"),
+        app,
+        kit,
+        body,
+    )
 }
 
 fn verdict(health: Option<&RowHealth>, kit: &Kit) -> (String, rune::Color) {
     let failed = palette::tones(kit.dark).failed_text[0];
     match health.map(|health| &health.state) {
-        None | Some(RowState::Unknown) => ("Not tested".to_owned(), kit.c.text_muted),
+        None | Some(RowState::Unknown) => (
+            t!("inspector.verdict.untested").to_owned(),
+            kit.c.text_muted,
+        ),
         Some(RowState::Live) => {
             let latency = health.and_then(|health| health.latency_ms);
             (
-                latency.map_or_else(|| "Live".to_owned(), |ms| format!("Live \u{b7} {ms} ms")),
+                latency.map_or_else(
+                    || t!("inspector.verdict.live").to_owned(),
+                    |ms| tf!("inspector.verdict.live-ms", ms = ms),
+                ),
                 kit.c.text_base,
             )
         }
@@ -560,17 +593,18 @@ fn verdict(health: Option<&RowHealth>, kit: &Kit) -> (String, rune::Color) {
             let word = health
                 .and_then(|health| health.cause.as_deref())
                 .map(failure_label)
-                .unwrap_or("Failed");
-            (format!("Dead \u{b7} {word}"), failed)
+                .unwrap_or_else(|| t!("phase.failed"));
+            (tf!("inspector.verdict.dead", word = word), failed)
         }
     }
 }
 
-fn cause_word(cause: HealthCause) -> &'static str {
+/// A health cause's catalogue key.
+fn cause_key(cause: HealthCause) -> Key {
     match cause {
-        HealthCause::Dns => "DNS",
-        HealthCause::Local => "Local",
-        HealthCause::Egress => "Egress",
+        HealthCause::Dns => tk!("inspector.cause.dns"),
+        HealthCause::Local => tk!("inspector.cause.local"),
+        HealthCause::Egress => tk!("inspector.cause.egress"),
     }
 }
 
@@ -589,7 +623,7 @@ fn probe_table(history: &[HealthHistoryEntry], kit: &'static Kit) -> El {
     for (index, entry) in history[start..].iter().enumerate() {
         let result = match (&entry.error, entry.latency_ms) {
             (Some(error), _) => failure_label(error).to_owned(),
-            (None, Some(ms)) => format!("{ms} ms"),
+            (None, Some(ms)) => tf!("inspector.ms", ms = ms),
             (None, None) => "\u{2014}".to_owned(),
         };
         table = table.child(
@@ -624,14 +658,14 @@ fn route_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         .w_full()
         .gap(4.0)
         .child(field(
-            "Protocol",
+            t!("inspector.field.protocol"),
             config.protocol.clone(),
             "route-protocol",
             kit,
         ))
         .child(field(
-            "Upstream",
-            upstream_host_port(config).unwrap_or_else(|| "No upstream".to_owned()),
+            t!("inspector.field.upstream"),
+            upstream_host_port(config).unwrap_or_else(|| t!("inspector.field.none").to_owned()),
             "route-upstream",
             kit,
         ));
@@ -642,13 +676,24 @@ fn route_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     }
     body = body
         .child(field(
-            "Auto-start",
-            if config.enabled { "On" } else { "Off" }.to_owned(),
+            t!("inspector.field.auto-start"),
+            crate::i18n::text(if config.enabled {
+                tk!("inspector.on")
+            } else {
+                tk!("inspector.off")
+            })
+            .to_owned(),
             "route-auto-start",
             kit,
         ))
         .child(preset_line(app, config, kit));
-    section("inspector-route", "Route", app, kit, body)
+    section(
+        "inspector-route",
+        t!("inspector.section.route"),
+        app,
+        kit,
+        body,
+    )
 }
 
 /// The route's preset line. `Preset · none` when the config uses none, and
@@ -662,8 +707,8 @@ fn preset_line(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         .as_deref()
         .and_then(|id| app.preset_name(id));
     let words = match attached {
-        Some(name) => format!("Preset \u{b7} {name} \u{b7} rules are kept but not applied"),
-        None => "Preset \u{b7} none".to_owned(),
+        Some(name) => tf!("inspector.preset.attached", name = name),
+        None => t!("inspector.preset.none").to_owned(),
     };
     let id = config.id.clone();
     row()
@@ -683,16 +728,16 @@ fn preset_line(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         )
         .child(
             Button::new(if attached.is_some() {
-                "Change"
+                t!("inspector.change")
             } else {
-                "Attach"
+                t!("form.preset.attach")
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .help(if attached.is_some() {
-                "Choose another routing preset, or detach this one"
+                t!("inspector.preset.change-help")
             } else {
-                "Choose a routing preset for this config"
+                t!("inspector.preset.choose-help")
             })
             .on_press(move |app: &mut App| app.open_attach(&id))
             .build(kit)
@@ -716,16 +761,16 @@ fn hop_row(app: &App, node: Option<&str>, index: usize, kit: &Kit) -> El {
                         .key(key)
                 }
                 None => field(
-                    &format!("Hop {}", index + 1),
-                    format!("Unknown config \u{201c}{id}\u{201d}"),
+                    &tf!("inspector.hop", index = index + 1),
+                    tf!("inspector.hop.unknown", id = id),
                     &key,
                     kit,
                 ),
             }
         }
         None => field(
-            &format!("Hop {}", index + 1),
-            "Inline hop".to_owned(),
+            &tf!("inspector.hop", index = index + 1),
+            t!("inspector.hop.inline").to_owned(),
             &key,
             kit,
         ),
@@ -741,7 +786,7 @@ fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         if let Some(now) = app.now {
             if let Some(since) = app.started_at.get(&config.id).copied() {
                 body = body.child(field(
-                    "Serving since",
+                    t!("inspector.serving-since"),
                     format!("{} \u{b7} {}", clock(since), elapsed(since, now)),
                     "session-since",
                     kit,
@@ -750,11 +795,11 @@ fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         }
         let (rx, tx) = app.traffic.get(&config.id).copied().unwrap_or_default();
         body = body.child(field(
-            "Traffic",
-            format!(
-                "\u{2191} {} \u{b7} \u{2193} {}",
-                format_bytes(tx),
-                format_bytes(rx)
+            t!("inspector.traffic"),
+            tf!(
+                "inspector.traffic.value",
+                up = format_bytes(tx),
+                down = format_bytes(rx)
             ),
             "session-traffic",
             kit,
@@ -765,17 +810,17 @@ fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
             .and_then(|history| history.last())
             .map(|entry| entry.at);
         body = body.child(field(
-            "Last probe",
+            t!("inspector.last-probe"),
             match (last, app.now) {
                 (Some(at), Some(now)) => ago(at, now),
-                _ => "No probe yet".to_owned(),
+                _ => t!("inspector.no-probe-yet").to_owned(),
             },
             "session-last-probe",
             kit,
         ));
     } else {
         body = body.child(
-            text("Not serving")
+            text(t!("phase.serving.not"))
                 .key("session-stopped")
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted),
@@ -783,14 +828,20 @@ fn session_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     }
     if config.enabled {
         body = body.child(
-            text("Restore on launch is on; ManyProxy starts this config when it opens.")
+            text(t!("inspector.restore-note"))
                 .key("session-note")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
         );
     }
-    section("inspector-session", "Session", app, kit, body)
+    section(
+        "inspector-session",
+        t!("inspector.section.session"),
+        app,
+        kit,
+        body,
+    )
 }
 
 /// The last five engine lines for this config, and the one console link. A
@@ -811,14 +862,20 @@ fn log_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> Option<El>
         );
     }
     body = body.child(
-        Button::new("Open console")
+        Button::new(t!("inspector.open-console"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press_tx(|app: &mut App, tx: &mut Tx| app.open_console(tx))
             .build(kit)
             .key("inspector-open-console"),
     );
-    Some(section("inspector-log", "Log", app, kit, body))
+    Some(section(
+        "inspector-log",
+        t!("inspector.section.log"),
+        app,
+        kit,
+        body,
+    ))
 }
 
 /// The source: `Manual`, or the subscription with its last refresh and a
@@ -838,20 +895,20 @@ fn source_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
         body = body
             .child(
                 text(match app.now {
-                    Some(now) => format!(
-                        "Last refresh {}",
-                        format_last_refresh(sub.last_refresh_at, now)
+                    Some(now) => tf!(
+                        "inspector.source.last-refresh",
+                        when = format_last_refresh(sub.last_refresh_at, now)
                     ),
                     // No reply has carried the worker's clock yet, so there
                     // is no relative figure to state.
-                    None => "Last refresh not known yet".to_owned(),
+                    None => t!("inspector.source.last-refresh.unknown").to_owned(),
                 })
                 .key("source-refresh-at")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
             )
             .child(
-                Button::new("Refresh")
+                Button::new(t!("nav.source.refresh"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press({
@@ -862,7 +919,13 @@ fn source_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                     .key("source-refresh"),
             );
     }
-    section("inspector-source", "Source", app, kit, body)
+    section(
+        "inspector-source",
+        t!("inspector.section.source"),
+        app,
+        kit,
+        body,
+    )
 }
 
 /// A collapsible section, open unless the user folded it shut.
@@ -916,7 +979,7 @@ fn preset_name(app: &App, config: &ProxyConfig) -> String {
         .as_deref()
         .and_then(|id| app.preset_names.get(id))
         .cloned()
-        .unwrap_or_else(|| "none".to_owned())
+        .unwrap_or_else(|| t!("inspector.preset.none-word").to_owned())
 }
 
 /// A probe's time of day, on the user's wall clock.
@@ -931,9 +994,9 @@ fn elapsed(since: i64, now: i64) -> String {
     let hours = secs / 3_600;
     let minutes = (secs % 3_600) / 60;
     if hours > 0 {
-        format!("{hours} h {minutes} m")
+        tf!("inspector.elapsed.h-m", hours = hours, minutes = minutes)
     } else {
-        format!("{minutes} m")
+        tf!("inspector.elapsed.m", minutes = minutes)
     }
 }
 
@@ -941,11 +1004,11 @@ fn elapsed(since: i64, now: i64) -> String {
 fn ago(at: i64, now: i64) -> String {
     let secs = now.saturating_sub(at).max(0);
     if secs < 60 {
-        format!("{secs} s ago")
+        tf!("inspector.ago.s", secs = secs)
     } else if secs < 3_600 {
-        format!("{} m ago", secs / 60)
+        tf!("inspector.ago.m", minutes = secs / 60)
     } else {
-        format!("{} h ago", secs / 3_600)
+        tf!("inspector.ago.h", hours = secs / 3_600)
     }
 }
 

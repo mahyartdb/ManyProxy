@@ -14,7 +14,7 @@ use rune_kit::{
 };
 
 use crate::batch::BatchVerb;
-use crate::{console, palette, App, Confirm};
+use crate::{console, palette, t, tf, verbs, App, Confirm};
 
 /// The bar's height. The shell's is the viewport minus this.
 pub const HEIGHT: f32 = 40.0;
@@ -38,43 +38,35 @@ pub enum Engine {
 /// The tray tooltip carries the same string.
 pub fn serving_string(app: &App) -> String {
     let serving = app.rows.iter().filter(|row| app.serving(row)).count();
-    if serving == 1 {
-        "1 serving".to_owned()
-    } else {
-        format!("{serving} serving")
-    }
+    tf!("engine.serving", count = serving)
 }
 
 /// `Start all N` / `Stop all N`: a verb with rows to act on, or nothing. A
 /// verb with no row is omitted, never shown disabled: the kit drops a
 /// disabled button's handler, and a verb that could do nothing misleads.
-fn verb(
-    word: &'static str,
-    verb: BatchVerb,
-    count: usize,
-    kit: &'static Kit,
-    key: &'static str,
-) -> Option<El> {
+fn verb(verb: BatchVerb, count: usize, kit: &'static Kit, key: &'static str) -> Option<El> {
     (count > 0).then(|| {
-        Button::new(format!("{word} all {count}"))
-            .variant(ButtonVariant::Ghost)
-            .on_press(move |app: &mut App| app.all(verb))
-            .build(kit)
-            .key(key)
+        Button::new(tf!(
+            "engine.all",
+            verb = crate::batch::BatchVerb::word(verb),
+            count = count
+        ))
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |app: &mut App| app.all(verb))
+        .build(kit)
+        .key(key)
     })
 }
 
 /// The missing-engine banner in the bar's rect: the first sentence is what
 /// did not happen, the second the cause, then the two buttons.
 fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
-    let words = format!(
-        "ManyProxy cannot start any config: {binary} is not beside the app. ManyProxy looked in {searched} and never downloads an engine on its own."
-    );
+    let words = tf!("engine.missing", binary = binary, searched = searched);
     let open = searched.to_owned();
     row()
         .key("engine-bar")
         .role("toolbar")
-        .label("Engine")
+        .label(t!("engine.label"))
         .w_full()
         .h(HEIGHT)
         .px(12.0)
@@ -98,10 +90,10 @@ fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
         )
         .child(el().key("bar-spacer").grow(1.0).a11y_hidden())
         .child(
-            Button::new("Open app folder")
+            Button::new(t!("engine.open-folder"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
-                .help("Open the folder ManyProxy looked in, to put the engine there")
+                .help(t!("engine.open-folder.help"))
                 .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_path(std::path::Path::new(&open));
                 })
@@ -109,10 +101,10 @@ fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
                 .key("engine-open-folder"),
         )
         .child(
-            Button::new("How to get mihomo")
+            Button::new(t!("engine.how-to"))
                 .variant(ButtonVariant::Contrast)
                 .control_size(rune_kit::ControlSize::Small)
-                .help("Opens the download page in your browser; ManyProxy never downloads an engine itself")
+                .help(t!("engine.how-to.help"))
                 .on_press_tx(|_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_url(MIHOMO_URL);
                 })
@@ -129,7 +121,7 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
             let mut loading = row()
                 .key("engine-bar")
                 .role("toolbar")
-                .label("Engine")
+                .label(t!("engine.label"))
                 .w_full()
                 .h(HEIGHT)
                 .px(12.0)
@@ -137,7 +129,8 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .center_y()
                 .fill(palette::tones(kit.dark).panel)
                 .child(
-                    text("mihomo")
+                    // The binary's name, not copy: core spells it.
+                    text(manyproxy_core::ENGINE_BINARY_BASE)
                         .key("engine-name")
                         .font(kit.ty.ui)
                         .color(kit.c.text_muted),
@@ -190,12 +183,12 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     // at zero: a press filters to Status=Failed. The label is built by hand so
     // it wears the signal-stop text tone, never the kit button's ink.
     let failing_button = (failing > 0).then(|| {
-        let words = format!("{failing} failing");
+        let words = tf!("engine.failing", count = failing);
         let tone = palette::tones(kit.dark).failed_text[0];
         Button::new(words.clone())
             .variant(ButtonVariant::Ghost)
             .label_with(move |font, _| text(words.clone()).font(font).color(tone))
-            .help("Show only the failed configs")
+            .help(t!("engine.failing.help"))
             .on_press(|app: &mut App| app.filter_failed())
             .build(kit)
             .key("failing")
@@ -203,7 +196,7 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     row()
         .key("engine-bar")
         .role("toolbar")
-        .label("Engine")
+        .label(t!("engine.label"))
         .w_full()
         .h(HEIGHT)
         .px(12.0)
@@ -227,7 +220,7 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 )
                 .child(count)
                 .child(
-                    text("serving")
+                    text(t!("engine.serving.word"))
                         .font(kit.ty.ui)
                         .color(kit.c.text_muted)
                         .a11y_hidden(),
@@ -244,8 +237,8 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         )
         // A spacer follows the count, so nothing beside it moves when it grows.
         .child(el().key("bar-spacer").grow(1.0).a11y_hidden())
-        .children(verb("Start", BatchVerb::Start, stopped, kit, "start-all"))
-        .children(verb("Stop", BatchVerb::Stop, serving, kit, "stop-all"))
+        .children(verb(BatchVerb::Start, stopped, kit, "start-all"))
+        .children(verb(BatchVerb::Stop, serving, kit, "stop-all"))
         .child(console_toggle(app, kit))
         .child(test_menu(app, kit, layer))
         .child(question)
@@ -253,13 +246,22 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
 
 /// `Console` with `expanded(open)`.
 fn console_toggle(app: &App, kit: &'static Kit) -> El {
-    Button::new("Console")
+    Button::new(t!("engine.console"))
         .variant(ButtonVariant::Ghost)
         .expanded(app.console_open)
-        .help("Show or hide the console (Ctrl+`)")
+        .help(t!("engine.console.help"))
+        // The key is the kit's to draw and to announce, from the verb table.
+        .shortcut(console_chord())
         .on_press_tx(|app: &mut App, tx| app.toggle_console(tx))
         .build(kit)
         .key("console-toggle")
+}
+
+fn console_chord() -> &'static str {
+    verbs::VERBS
+        .iter()
+        .find(|verb| verb.id == "console")
+        .map_or("", |verb| verb.chord)
 }
 
 /// `?`: the shortcuts list. Missing kit feature: `Glyphs` has no question
@@ -274,8 +276,8 @@ const QUESTION: rune::Icon = rune::Icon {
 fn help(kit: &'static Kit) -> El {
     IconButton::new(&QUESTION)
         .variant(IconButtonVariant::GhostMuted)
-        .label("Keyboard shortcuts")
-        .help("Keyboard shortcuts")
+        .label(t!("engine.help"))
+        .help(t!("engine.help"))
         .on_press_tx(|app: &mut App, tx: &mut Tx| {
             app.open_settings_section(crate::settings::Section::Shortcuts, tx);
         })
@@ -288,19 +290,19 @@ fn help(kit: &'static Kit) -> El {
 fn test_menu(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     Menu::new("engine-test")
         .trigger(
-            Button::new("Test")
+            Button::new(t!("batch.verb.test"))
                 .variant(ButtonVariant::Ghost)
                 .expanded(app.test_menu)
-                .help("Test every running config, stop the test, or clear its results")
+                .help(t!("engine.test.help"))
                 .on_press(|app: &mut App| app.test_menu = !app.test_menu)
                 .build(kit)
                 .key("test"),
         )
-        .label("Test")
+        .label(t!("engine.test.label"))
         .open(app.test_menu)
         .on_close(|app: &mut App| app.test_menu = false)
         .item(
-            MenuItem::new("Test all")
+            MenuItem::new(t!("engine.test.all"))
                 .key("engine-test-all")
                 .on_select(|app: &mut App| {
                     app.test_menu = false;
@@ -308,7 +310,7 @@ fn test_menu(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Stop testing")
+            MenuItem::new(t!("engine.test.stop"))
                 .key("engine-stop-testing")
                 .on_select(|app: &mut App| {
                     app.test_menu = false;
@@ -316,7 +318,7 @@ fn test_menu(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Clear results")
+            MenuItem::new(t!("engine.test.clear"))
                 .key("engine-clear-results")
                 .on_select(|app: &mut App| {
                     app.test_menu = false;

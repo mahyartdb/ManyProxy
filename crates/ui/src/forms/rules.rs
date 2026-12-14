@@ -17,6 +17,8 @@ use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, Kit, SegmentedCo
 
 use super::preset::{action_choices, Kind};
 use crate::dialog::{dialog_field, field_control, labelled_input, labelled_textarea};
+use crate::t;
+use crate::tf;
 
 /// The action picker's key, as the kit's `Combobox` takes it: its popover,
 /// and the stem of its pressable field (`rule-action-value`). A test finds
@@ -49,9 +51,12 @@ pub fn action_of(option: &str) -> String {
 /// every accessor below is total.
 pub fn element(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     let tabs = draft.tabs();
-    let shown = tabs.get(draft.tab).copied().unwrap_or("Action");
+    let shown = tabs
+        .get(draft.tab)
+        .copied()
+        .unwrap_or(t!("rules.tab.action"));
     let strip = SegmentedControl::new(tabs, tabs.iter().position(|tab| *tab == shown))
-        .label("Rule attributes")
+        .label(t!("rules.attributes"))
         .fit()
         .as_tabs()
         .on_pick(|app: &mut crate::App, index: usize, _| {
@@ -61,7 +66,7 @@ pub fn element(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut 
         .build(kit)
         .key(TABS);
     let body = match shown {
-        "Action" => action_tab(draft, kit, layer),
+        tab if tab == t!("rules.tab.action") => action_tab(draft, kit, layer),
         tab => attribute_tab(draft, tab, kit),
     };
     let mut editor = col()
@@ -72,7 +77,7 @@ pub fn element(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut 
         .child(body);
     if let Some(error) = &draft.error {
         editor = editor.child(
-            text(format!("The rule was not saved: {error}."))
+            text(tf!("rules.save-failed", error = error))
                 .key("rule-failure")
                 .role("status")
                 .font(kit.ty.ui)
@@ -92,10 +97,10 @@ fn action_tab(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut V
         &action_options(),
         |app: &mut crate::App| &mut app.rule_draft.action_picker,
     )
-    .label("Action")
+    .label(t!("rules.tab.action"))
     .current(Some(&action_option(&draft.action)))
-    .placeholder("Choose an action")
-    .search_placeholder("Search actions")
+    .placeholder(t!("rules.action.choose"))
+    .search_placeholder(t!("rules.action.search"))
     .width(crate::forms::config::DIALOG_WIDTH - crate::forms::config::DIALOG_BODY_PADDING * 2.0)
     .on_choose(|app: &mut crate::App, id: &str, _| {
         app.rule_draft.action = action_of(id);
@@ -110,25 +115,25 @@ fn action_tab(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut V
         .child(dialog_field(
             kit,
             "rule-field-action",
-            "Action",
+            t!("rules.tab.action"),
             true,
             Some(if unknown {
-                "This rule has an action ManyProxy does not serve. Choose one of these."
+                t!("rules.action.unknown")
             } else {
-                "What happens to a connection this rule matches."
+                t!("rules.action.help")
             }),
             picker,
         ))
         .child(dialog_field(
             kit,
             "rule-field-name",
-            "Name",
+            t!("form.preset.name.label"),
             false,
-            Some("Optional. A name you will recognise in the list."),
+            Some(t!("rules.name.help")),
             field_control(
                 "rule-name",
-                labelled_input("Name", &draft.name)
-                    .placeholder("Office exit")
+                labelled_input(t!("form.preset.name.label"), &draft.name)
+                    .placeholder(t!("rules.name.placeholder"))
                     .on_edit(|app: &mut crate::App| &mut app.rule_draft.name)
                     .on_change(|app: &mut crate::App, _| app.rule_draft.touch())
                     .build(kit),
@@ -158,13 +163,13 @@ fn attribute_field(field: &super::preset::RuleField, kit: &'static Kit) -> El {
     // field's life: the control is bound to it directly.
     let index = field.index;
     let help = match attribute.kind {
-        Kind::List => "One value per line.",
-        Kind::Text => "A single value.",
-        Kind::Flag => "On when the rule should match this way.",
+        Kind::List => t!("rules.help.list"),
+        Kind::Text => t!("rules.help.text"),
+        Kind::Flag => t!("rules.help.flag"),
     };
     match attribute.kind {
         Kind::Flag => Switch::new(field.flag)
-            .label(attribute.label)
+            .label(attribute.label())
             .description(help)
             .on_toggle(move |app: &mut crate::App| {
                 app.rule_draft.fields[index].flag = !app.rule_draft.fields[index].flag;
@@ -175,13 +180,13 @@ fn attribute_field(field: &super::preset::RuleField, kit: &'static Kit) -> El {
         Kind::List => dialog_field(
             kit,
             field_key(key),
-            attribute.label,
+            attribute.label(),
             false,
             Some(help),
             field_control(
                 field_control_key(key),
-                labelled_textarea(attribute.label, &field.value)
-                    .placeholder(attribute.hint)
+                labelled_textarea(attribute.label(), &field.value)
+                    .placeholder(attribute.hint())
                     .rows(2)
                     .auto_grow(2, 6)
                     .on_edit(move |app: &mut crate::App| &mut app.rule_draft.fields[index].value)
@@ -192,13 +197,13 @@ fn attribute_field(field: &super::preset::RuleField, kit: &'static Kit) -> El {
         Kind::Text => dialog_field(
             kit,
             field_key(key),
-            attribute.label,
+            attribute.label(),
             false,
             Some(help),
             field_control(
                 field_control_key(key),
-                labelled_input(attribute.label, &field.value)
-                    .placeholder(attribute.hint)
+                labelled_input(attribute.label(), &field.value)
+                    .placeholder(attribute.hint())
                     .on_edit(move |app: &mut crate::App| &mut app.rule_draft.fields[index].value)
                     .on_change(|app: &mut crate::App, _| app.rule_draft.touch())
                     .build(kit),
@@ -233,14 +238,14 @@ pub fn footer(kit: &'static Kit) -> El {
         .gap(8.0)
         .justify_end()
         .child(
-            Button::new("Cancel")
+            Button::new(t!("dialog.cancel"))
                 .variant(ButtonVariant::Ghost)
                 .on_press(|app: &mut crate::App| app.close_rule_editor())
                 .build(kit)
                 .key("rule-cancel"),
         )
         .child(
-            Button::new("Save rule")
+            Button::new(t!("rules.save"))
                 .variant(ButtonVariant::Submit)
                 .on_press(|app: &mut crate::App| {
                     app.save_rule();

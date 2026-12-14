@@ -28,6 +28,8 @@ use crate::dialog::{
     accessible_label, dialog_field, dialog_footer, field_control, labelled_input,
     labelled_masked_input, labelled_textarea, secret_state_caption, sheet_footer,
 };
+use crate::t;
+use crate::tf;
 
 /// Which surface opened the editor: the endpoint's own, or the whole config.
 /// Both open the one draft; the kind says which field takes the keyboard.
@@ -50,10 +52,10 @@ impl Section {
     /// The section's title, as the body shows it.
     pub fn title(self) -> &'static str {
         match self {
-            Section::Identity => "Identity",
-            Section::Protocol => "Protocol",
-            Section::Endpoint => "Endpoint",
-            Section::Advanced => "Advanced",
+            Section::Identity => t!("section.identity"),
+            Section::Protocol => t!("section.protocol"),
+            Section::Endpoint => t!("section.endpoint"),
+            Section::Advanced => t!("section.advanced"),
         }
     }
 
@@ -373,7 +375,10 @@ impl ConfigForm {
             && !manyproxy_core::is_virtual_protocol(&self.protocol)
             && !matches!(guided, Some(("guided_server", _)))
         {
-            guided = Some(("guided_port", "Server port is required".to_owned()));
+            guided = Some((
+                "guided_port",
+                t!("form.config.errors.port-required").to_owned(),
+            ));
         }
         if let Some((field, message)) = &guided {
             errors.push((*field, message.clone()));
@@ -386,10 +391,7 @@ impl ConfigForm {
         if guided.is_none() && !is_valid_config(&self.protocol, &params) {
             errors.push((
                 "params",
-                format!(
-                    "{} params are not a JSON object with a server, a port and what the protocol needs",
-                    self.protocol
-                ),
+                tf!("form.config.errors.params", protocol = self.protocol),
             ));
         }
         let bind = self.bind.text.trim();
@@ -399,10 +401,7 @@ impl ConfigForm {
             match normalize_bind(bind) {
                 Some(bind) => bind,
                 None => {
-                    errors.push((
-                        "bind_ip",
-                        format!("Bind must be an IP address or localhost, not \"{bind}\""),
-                    ));
+                    errors.push(("bind_ip", tf!("form.config.errors.bind", bind = bind)));
                     String::new()
                 }
             }
@@ -425,9 +424,11 @@ impl ConfigForm {
                 ) {
                     errors.push((
                         "port",
-                        format!(
-                            "{bind}:{port} already serves \"{}\". Two configs cannot share one address.",
-                            row.name
+                        tf!(
+                            "form.config.errors.port-conflict",
+                            bind = bind,
+                            port = port,
+                            first = row.name
                         ),
                     ));
                 }
@@ -508,7 +509,11 @@ impl ConfigForm {
         let free = manyproxy_core::auto_port_candidates()
             .filter(|port| !used.contains(port))
             .count();
-        format!("{free} of {candidates} automatic ports are free on this address")
+        tf!(
+            "form.config.port-budget",
+            free = free,
+            candidates = candidates
+        )
     }
 
     /// The element key of one field's control.
@@ -537,11 +542,12 @@ impl ConfigForm {
     /// The protocol's credential field, by the name core's guided table gives
     /// it. One protocol table, one spelling.
     pub fn identity_field_label(protocol: &str) -> String {
-        accessible_label(&format!(
-            "Credential for {protocol} ({} needed)",
-            guided_identity_fields(protocol)
+        accessible_label(&tf!(
+            "form.config.credential.label-for",
+            protocol = protocol,
+            needs = guided_identity_fields(protocol)
                 .map(|guided| guided.needs)
-                .unwrap_or("no secret")
+                .unwrap_or_else(|| t!("form.config.no-secret"))
         ))
     }
 
@@ -565,13 +571,13 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-name",
-                "Name",
+                t!("form.config.name.label"),
                 true,
                 error("name").as_deref(),
                 field_control(
                     "config-name",
-                    labelled_input("Name", &self.name)
-                        .placeholder("Tokyo edge")
+                    labelled_input(t!("form.config.name.label"), &self.name)
+                        .placeholder(t!("form.config.name.placeholder"))
                         .invalid(invalid("name"))
                         .on_edit(|app: &mut crate::App| &mut app.form.name)
                         .on_change(|app: &mut crate::App, _| app.form.touch("name"))
@@ -581,12 +587,12 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-group",
-                "Group",
+                t!("form.config.group.label"),
                 false,
                 None,
                 field_control(
                     "config-group",
-                    labelled_input("Group", &self.group)
+                    labelled_input(t!("form.config.group.label"), &self.group)
                         .placeholder(DEFAULT_GROUP)
                         .on_edit(|app: &mut crate::App| &mut app.form.group)
                         .on_change(|app: &mut crate::App, _| app.form.touch("group"))
@@ -604,10 +610,10 @@ impl ConfigForm {
             &options,
             |app: &mut crate::App| &mut app.form.picker,
         )
-        .label("Protocol")
+        .label(t!("form.config.protocol.label"))
         .current(Some(&format!("protocol-option-{}", self.protocol)))
-        .placeholder("Protocol")
-        .search_placeholder("Search protocols")
+        .placeholder(t!("form.config.protocol.label"))
+        .search_placeholder(t!("form.config.protocol.search"))
         .disabled(self.protocol_locked)
         // The kit's combobox takes a width, not a fill: the dialog's width
         // less the body's padding on each side, so the picker lines up with
@@ -629,12 +635,12 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-protocol",
-                "Protocol",
+                t!("form.config.protocol.label"),
                 true,
                 Some(if self.protocol_locked {
-                    "An existing config keeps its protocol."
+                    t!("form.config.protocol.locked")
                 } else {
-                    "Every protocol the importer accepts."
+                    t!("form.config.protocol.all")
                 }),
                 picker,
             ));
@@ -643,13 +649,13 @@ impl ConfigForm {
                 .child(dialog_field(
                     kit,
                     "config-field-server",
-                    "Server",
+                    t!("form.config.server.label"),
                     true,
                     error("guided_server").as_deref(),
                     field_control(
                         "config-server",
-                        labelled_input("Server", &self.server)
-                            .placeholder("edge.example.net")
+                        labelled_input(t!("form.config.server.label"), &self.server)
+                            .placeholder(t!("form.config.server.placeholder"))
                             .invalid(invalid("guided_server"))
                             .on_edit(|app: &mut crate::App| &mut app.form.server)
                             .on_change(|app: &mut crate::App, _| app.form.touch("guided_server"))
@@ -659,13 +665,13 @@ impl ConfigForm {
                 .child(dialog_field(
                     kit,
                     "config-field-server-port",
-                    "Server port",
+                    t!("form.config.server-port.label"),
                     true,
                     error("guided_port").as_deref(),
                     field_control(
                         "config-server-port",
-                        labelled_input("Server port", &self.server_port)
-                            .placeholder("443")
+                        labelled_input(t!("form.config.server-port.label"), &self.server_port)
+                            .placeholder(t!("form.config.server-port.placeholder"))
                             .invalid(invalid("guided_port"))
                             .on_edit(|app: &mut crate::App| &mut app.form.server_port)
                             .on_change(|app: &mut crate::App, _| app.form.touch("guided_port"))
@@ -682,12 +688,13 @@ impl ConfigForm {
                 .child(dialog_field(
                     kit,
                     "config-field-identity",
-                    "Credential",
+                    t!("form.config.credential.label"),
                     false,
-                    Some(&format!(
-                        "{} needs {needs}. {}",
-                        self.protocol,
-                        secret_state_caption(&self.identity.text, self.reveal_secret)
+                    Some(&tf!(
+                        "form.config.credential.help",
+                        protocol = self.protocol,
+                        needs = needs,
+                        state = secret_state_caption(&self.identity.text, self.reveal_secret)
                     )),
                     field_control(
                         "config-identity",
@@ -695,21 +702,25 @@ impl ConfigForm {
                             &ConfigForm::identity_field_label(&self.protocol),
                             &self.identity,
                         )
-                        .placeholder("Password, UUID or key")
+                        .placeholder(t!("form.config.credential.placeholder"))
                         .revealed(self.reveal_secret)
                         .invalid(invalid("uuid"))
                         // The reveal sits inside the field, as the kit draws
                         // a trailing accessory: one control, not a second row.
                         .trailing(
-                            Button::new(if self.reveal_secret { "Hide" } else { "Show" })
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .help("Show or hide the credential in plain text")
-                                .on_press(|app: &mut crate::App| {
-                                    app.form.reveal_secret = !app.form.reveal_secret
-                                })
-                                .build(kit)
-                                .key("config-identity-reveal"),
+                            Button::new(if self.reveal_secret {
+                                t!("form.config.hide")
+                            } else {
+                                t!("form.config.show")
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .help(t!("form.config.reveal-help"))
+                            .on_press(|app: &mut crate::App| {
+                                app.form.reveal_secret = !app.form.reveal_secret
+                            })
+                            .build(kit)
+                            .key("config-identity-reveal"),
                         )
                         .on_edit(|app: &mut crate::App| &mut app.form.identity)
                         .on_change(|app: &mut crate::App, _| app.form.touch("uuid"))
@@ -730,12 +741,12 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-bind",
-                "Bind",
+                t!("form.config.bind.label"),
                 false,
                 error("bind_ip").as_deref(),
                 field_control(
                     "config-bind",
-                    labelled_input("Bind", &self.bind)
+                    labelled_input(t!("form.config.bind.label"), &self.bind)
                         .placeholder(DEFAULT_BIND)
                         .invalid(invalid("bind_ip"))
                         .on_edit(|app: &mut crate::App| &mut app.form.bind)
@@ -746,13 +757,13 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-port",
-                "Port",
+                t!("form.config.port.label"),
                 false,
                 error("port").as_deref(),
                 field_control(
                     "config-port",
-                    labelled_input("Port", &self.port)
-                        .placeholder("auto")
+                    labelled_input(t!("form.config.port.label"), &self.port)
+                        .placeholder(t!("form.config.port.placeholder"))
                         .invalid(invalid("port") || port_taken)
                         .on_edit(|app: &mut crate::App| &mut app.form.port)
                         .on_change(|app: &mut crate::App, _| app.form.touch("port"))
@@ -789,12 +800,12 @@ impl ConfigForm {
             .child(dialog_field(
                 kit,
                 "config-field-params",
-                "Params",
+                t!("form.config.params.label"),
                 false,
                 error("params").as_deref(),
                 field_control(
                     "config-params",
-                    labelled_textarea("Params", &self.params)
+                    labelled_textarea(t!("form.config.params.label"), &self.params)
                         .rows(6)
                         .max_height(180.0)
                         .invalid(invalid("params"))

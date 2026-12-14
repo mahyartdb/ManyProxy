@@ -10,6 +10,7 @@ use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
 use crate::batch;
 use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
+use crate::{t, tp};
 use nav::NavSelection;
 
 /// The slot that holds the status line and Start/Stop, or the batch bar.
@@ -68,26 +69,22 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
 fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
     let total = app.rows.len();
     Toolbar::new()
-        .title("ManyProxy")
+        .title(t!("app.title"))
         .leading(
-            text(if total == 1 {
-                "1 config".to_owned()
-            } else {
-                format!("{total} configs")
-            })
-            .key("shown-count")
-            .font(kit.ty.ui)
-            .color(kit.c.text_muted),
+            text(tp!("band.config-count", total))
+                .key("shown-count")
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
         )
         .trailing(
-            Button::new("Import")
+            Button::new(t!("band.import"))
                 .variant(ButtonVariant::Ghost)
                 .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
                 .build(kit)
                 .key("import-action"),
         )
         .trailing(
-            Button::new("Add")
+            Button::new(t!("band.add"))
                 .variant(ButtonVariant::Ghost)
                 .on_press_tx(|app: &mut App, tx| {
                     app.open_editor_for_new(crate::EditorKind::Config, tx)
@@ -96,7 +93,7 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
                 .key("add-action"),
         )
         .trailing(
-            Button::new("Columns")
+            Button::new(t!("band.columns"))
                 .variant(ButtonVariant::Ghost)
                 .expanded(app.sheet)
                 .on_press(|app: &mut App| app.sheet = true)
@@ -214,7 +211,7 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let split = SplitPane::vertical(ratio, table_el, console_el)
         .key(SPLIT)
         .min_sizes(table_floor(app.density, kit), console_min)
-        .label("Resize table and console")
+        .label(t!("shell.resize-split"))
         // A drag follows the pointer: the height lands, it does not spring.
         .on_change_tx(|app: &mut App, ratio, tx| {
             app.console_resized(ratio);

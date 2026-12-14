@@ -211,7 +211,7 @@ fn routing_presets_utility_opens_the_presets_sheet() {
     assert!(!built(&h.rt, "preset-commit"), "nothing to commit at rest");
     assert_eq!(
         words_under(&h.rt, "preset-not-applied-note"),
-        crate::forms::preset::NOT_APPLIED_NOTE
+        crate::forms::preset::not_applied_note()
     );
     // Escape closes it, and the manager keeps nothing.
     escape(&mut h.rt);
@@ -1144,7 +1144,7 @@ fn every_preset_surface_says_its_rules_are_not_applied() {
         .set_config_preset(&work, Some(&preset.id))
         .expect("attach");
     let mut h = harness(store);
-    let note = crate::forms::preset::NOT_APPLIED_NOTE;
+    let note = crate::forms::preset::not_applied_note();
     assert!(note.contains("not applied"), "the note says it: {note}");
     // The manager.
     h.rt.update(|app, tx| app.open_presets(tx));

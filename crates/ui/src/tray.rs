@@ -20,7 +20,7 @@ use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use crate::engine_bar::serving_string;
 use crate::lifetime::APP_ID;
 use crate::palette;
-use crate::App;
+use crate::{t, tf, App};
 
 /// The tray menu's ids.
 pub mod menu_id {
@@ -43,11 +43,11 @@ pub enum TrayAction {
 /// Quit stands last behind a rule, so it is one slip further from Start all.
 pub fn menu() -> Vec<TrayItem> {
     vec![
-        TrayItem::action(menu_id::SHOW, "Show"),
-        TrayItem::action(menu_id::START_ALL, "Start all"),
-        TrayItem::action(menu_id::STOP_ALL, "Stop all"),
+        TrayItem::action(menu_id::SHOW, t!("tray.show")),
+        TrayItem::action(menu_id::START_ALL, t!("tray.start-all")),
+        TrayItem::action(menu_id::STOP_ALL, t!("tray.stop-all")),
         TrayItem::Separator,
-        TrayItem::action(menu_id::QUIT, "Quit"),
+        TrayItem::action(menu_id::QUIT, t!("tray.quit")),
     ]
 }
 
@@ -170,7 +170,7 @@ impl TaskbarState {
         let failing = self.failing.min(u32::MAX as usize) as u32;
         rune::Taskbar::new()
             .progress(self.progress)
-            .badge(failing, format!("{failing} failing configs"))
+            .badge(failing, tf!("tray.badge", count = failing))
     }
 }
 
@@ -268,7 +268,7 @@ pub fn start(
             }
         });
     if spawned.is_err() {
-        report(&failed, "the tray's thread could not start".to_owned());
+        report(&failed, t!("tray.thread-failed").to_owned());
     }
     tx
 }

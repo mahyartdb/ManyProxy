@@ -19,7 +19,7 @@ use rune::{el, El};
 use crate::batch::BatchVerb;
 use crate::settings::{effective_close_action, Settings};
 use crate::tray;
-use crate::{App, Confirm, Notice};
+use crate::{t, tf, App, Confirm, Notice};
 
 /// The one id ManyProxy is known by to the shell: the single-instance pipe
 /// and the notification identity. A reverse-DNS name, as Windows asks.
@@ -57,23 +57,20 @@ pub fn serving_names(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// The quit confirm's sentence: the count, then every name.
+/// The quit confirm's sentence: the count, then every name. One sentence per
+/// count, each with the count and the names filled; the configs word is part
+/// of the sentence, so a locale that agrees differently can say so.
 pub fn quit_words(names: &[String]) -> String {
     let named = names
         .iter()
         .map(|name| format!("\u{201c}{name}\u{201d}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let configs = if names.len() == 1 {
-        "config"
+    if names.len() == 1 {
+        tf!("lifetime.quit.one", count = names.len(), named = named)
     } else {
-        "configs"
-    };
-    format!(
-        "Quitting stops {} serving {configs}: {named}. Stop {} and quit?",
-        names.len(),
-        if names.len() == 1 { "it" } else { "them" }
-    )
+        tf!("lifetime.quit.other", count = names.len(), named = named)
+    }
 }
 
 /// What a close did.
@@ -194,7 +191,7 @@ impl App {
             return;
         };
         if tray.send(want.clone()).is_err() {
-            self.tray_missing = Some("the tray's thread ended".to_owned());
+            self.tray_missing = Some(t!("lifetime.tray-ended").to_owned());
             return;
         }
         self.tray_sent = Some(want);
@@ -215,12 +212,7 @@ impl App {
                 self.preview = Some(preview);
                 tx.focus("import-commit", true);
             }
-            None => {
-                self.notice = Some(Notice::Error(
-                    "ManyProxy cannot open that link: it is not a manyproxy://add/ link."
-                        .to_owned(),
-                ))
-            }
+            None => self.notice = Some(Notice::Error(t!("lifetime.link-refused").to_owned())),
         }
     }
 

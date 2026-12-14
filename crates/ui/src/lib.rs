@@ -14,6 +14,7 @@ mod engine_bar;
 mod filters;
 mod first_run;
 mod forms;
+mod i18n;
 mod inspector;
 mod lifetime;
 mod mark;
@@ -76,6 +77,8 @@ pub use palette::contrast;
 use manyproxy_core::production_startup_reap;
 
 use nav::NavSelection;
+
+use crate::i18n::text_named;
 
 /// The lead gutter's column id. Not a `ColumnId`: the gutter is not the
 /// user's to hide, move or resize, so the layout never lists it.
@@ -949,8 +952,8 @@ impl Worker {
                     .map_err(|error| error.to_string())
             }) {
                 Ok(Some(sub)) => Ok(sub.url.expose().to_owned()),
-                Ok(None) => Err("That subscription is no longer in the library.".to_owned()),
-                Err(error) => Err(format!("The subscription could not be read: {error}")),
+                Ok(None) => Err(t!("notice.sub.gone").to_owned()),
+                Err(error) => Err(tf!("notice.sub.read-failed", error = error)),
             };
             let jobs = self.jobs.clone();
             match fetched {
@@ -1002,15 +1005,11 @@ impl Worker {
         };
         let current = match store.get_subscription(id) {
             Ok(Some(sub)) => sub,
-            Ok(None) => {
-                return refused("That subscription is no longer in the library.".to_owned())
-            }
-            Err(error) => return refused(format!("The subscription could not be read: {error}")),
+            Ok(None) => return refused(t!("notice.sub.gone").to_owned()),
+            Err(error) => return refused(tf!("notice.sub.read-failed", error = error)),
         };
         if current.url.expose() != url {
-            return refused(
-                "The subscription's URL was changed while it refreshed, so what was fetched was not applied.".to_owned(),
-            );
+            return refused(t!("notice.sub.url-changed").to_owned());
         }
         let fetched = match fetched {
             Ok(fetched) => fetched,
@@ -1030,7 +1029,7 @@ impl Worker {
                     return refused(error);
                 }
                 if let Err(error) = store.set_subscription_quota(id, fetched.quota) {
-                    return refused(format!("The quota could not be saved: {error}"));
+                    return refused(tf!("notice.quota.save-failed", error = error));
                 }
                 Msg::Refreshed {
                     id: id.to_owned(),
@@ -1044,7 +1043,7 @@ impl Worker {
                     }),
                 }
             }
-            Err(error) => refused(format!("The refresh could not be written: {error}")),
+            Err(error) => refused(tf!("notice.refresh.write-failed", error = error)),
         }
     }
 
@@ -1062,7 +1061,7 @@ impl Worker {
             .or_else(|| {
                 unreadable
                     .first()
-                    .map(|name| format!("{name} could not be read"))
+                    .map(|name| tf!("notice.import.unreadable", name = name))
             });
         let failed = batch.failures.len() + unreadable.len();
         let outcome = self
@@ -1286,12 +1285,16 @@ impl Worker {
                     // Any other refusal names the same file and the folder looked in.
                     other => {
                         let searched = manyproxy_core::current_app_dir().map_or_else(
-                            || "no app directory".to_owned(),
+                            || t!("notice.engine.no-app-dir").to_owned(),
                             |dir| dir.display().to_string(),
                         );
                         (
                             manyproxy_core::engine_binary_file_name(),
-                            format!("{searched} ({other})"),
+                            tf!(
+                                "notice.engine.other-error",
+                                searched = searched,
+                                other = other
+                            ),
                         )
                     }
                 });
@@ -1488,7 +1491,7 @@ impl Worker {
                                     .sample
                                     .error
                                     .clone()
-                                    .unwrap_or_else(|| "no answer".to_owned()),
+                                    .unwrap_or_else(|| t!("notice.probe.no-answer").to_owned()),
                             )),
                         }
                     }
@@ -2894,7 +2897,11 @@ impl App {
         match verbs::run(self, verb, tx) {
             verbs::Ran::Done => {}
             verbs::Ran::NeedsSelection(words) => {
-                self.notice = Some(Notice::Info(format!("{}. {words}", verb.name)));
+                self.notice = Some(Notice::Info(tf!(
+                    "verbs.needs-selection",
+                    verb = verb.name(),
+                    needs = words
+                )));
             }
         }
     }
@@ -2969,7 +2976,7 @@ impl App {
             return;
         };
         self.copy_urls_of(&row, tx, which);
-        self.notice = Some(Notice::Info(format!("Copied {}'s URL", row.name)));
+        self.notice = Some(Notice::Info(tf!("notice.copied-url", name = row.name)));
     }
 
     /// Open the routing preset picker for the one selected row.
@@ -3033,7 +3040,7 @@ impl App {
                 self.plate.report = Some(first_run::Report {
                     imported: 0,
                     duplicates: 0,
-                    refused: Some(format!("{words}.")),
+                    refused: Some(tf!("notice.import.refused-sentence", words = words)),
                 });
                 self.toast(ToastSpec::error(words));
             }
@@ -3062,9 +3069,7 @@ impl App {
                 // Cancelled: nothing was picked, so nothing is said.
                 Ok(_) => {}
                 Err(error) => {
-                    let words = format!(
-                        "The file picker did not open: {error}. Paste the link, or drop the file on the window."
-                    );
+                    let words = tf!("notice.file-picker", error = error);
                     app.notice = Some(Notice::Error(words.clone()));
                     app.toast(ToastSpec::error(words));
                 }
@@ -3266,9 +3271,9 @@ impl App {
     /// unavailable and says why; this is the backstop for any other caller.
     pub fn edit_preset(&mut self, preset: &RoutePreset, tx: &mut Tx) {
         if preset.locked {
-            self.notice = Some(Notice::Info(format!(
-                "\"{}\" is locked. Its rules cannot be edited.",
-                preset.name
+            self.notice = Some(Notice::Info(tf!(
+                "notice.preset.locked",
+                name = preset.name
             )));
             return;
         }
@@ -3518,7 +3523,12 @@ pub fn spec() -> AppSpec<App> {
         min_size: Some((WindowGeometry::MIN_WIDTH, WindowGeometry::MIN_HEIGHT)),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("ManyProxy", (1100.0, 720.0), || unreachable!(), view)
+        ..AppSpec::new(
+            manyproxy_core::APP_TITLE,
+            (1100.0, 720.0),
+            || unreachable!(),
+            view,
+        )
     }
 }
 
@@ -3620,6 +3630,14 @@ pub fn run() {
 }
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
+    // The locale is resolved here and nowhere else per frame: the store's
+    // choice, else the system's, else English. Both inputs are cached
+    // slices, so this reads no store and asks the OS nothing; `set_locale`
+    // runs only on the frame a change lands.
+    i18n::set_locale(&i18n::resolve_locale(
+        Some(&app.settings.locale),
+        cx.system_languages(),
+    ));
     let dark = cx.system_dark();
     let kit = app.kit_now(dark);
     let mut overlays: Vec<El> = Vec::new();
@@ -3702,8 +3720,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             // A reply lands whole: the sparkline draws, it never animates.
             _tx.instant();
             if let Some(error) = error {
-                app.notice = Some(Notice::Error(format!(
-                    "Could not read the library: {error}"
+                app.notice = Some(Notice::Error(tf!(
+                    "notice.library.read-failed",
+                    error = error
                 )));
             }
             // The first list's launch restore: the LAN rows wait for their
@@ -3721,9 +3740,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     });
                 }
                 if !restored.failed.is_empty() {
-                    app.notice = Some(Notice::Error(format!(
-                        "{} did not start on launch",
-                        restored.failed.join(", ")
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.restore.failed",
+                        names = restored.failed.join(", ")
                     )));
                 }
             }
@@ -3834,10 +3853,10 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 .row(&id)
                 .map_or_else(|| id.clone(), |row| row.name.clone());
             app.notice = Some(match &result {
-                Ok(()) => Notice::Info(format!("{name} started")),
+                Ok(()) => Notice::Info(tf!("notice.row.started", name = name)),
                 // The status line keeps the engine's words for the reader
                 // who wants them; the toast is where §Copy's shape lives.
-                Err(error) => Notice::Error(format!("{name}: {error}")),
+                Err(error) => Notice::Error(tf!("notice.row.error", name = name, error = error)),
             });
             // A start that lands is the mark's colour and nothing louder: no
             // toast on success. A refusal speaks once, and stays to be read.
@@ -3874,8 +3893,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 .row(&id)
                 .map_or_else(|| id.clone(), |row| row.name.clone());
             app.notice = Some(match error {
-                Some(error) => Notice::Error(format!("{name}: {error}")),
-                None => Notice::Info(format!("{name} stopped")),
+                Some(error) => Notice::Error(tf!("notice.row.error", name = name, error = error)),
+                None => Notice::Info(tf!("notice.row.stopped", name = name)),
             });
             set_running(app, &id, running);
             app.sync();
@@ -3883,17 +3902,16 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
         }
         Msg::LayoutSaved { error } => {
             if let Some(error) = error {
-                app.notice = Some(Notice::Error(format!(
-                    "Could not save the column layout: {error}"
+                app.notice = Some(Notice::Error(tf!(
+                    "notice.layout.save-failed",
+                    error = error
                 )));
             }
             true
         }
         Msg::PanesSaved { error } => {
             if let Some(error) = error {
-                app.banner = Some(format!(
-                    "ManyProxy cannot save your panes: {error}. Widths and open states will reset when it quits."
-                ));
+                app.banner = Some(tf!("notice.panes.save-failed", error = error));
                 // A banner lands at once: an animated one keeps its old
                 // height a few frames, and the slot under it overlaps.
                 _tx.instant();
@@ -4008,12 +4026,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         .filter(|_| summary.imported == 0)
                         .map(|reason| {
                             if summary.failed > 1 {
-                                format!(
-                                    "Nothing was imported: {reason}. {} more did not parse either.",
-                                    summary.failed - 1
+                                tf!(
+                                    "notice.import.nothing.more",
+                                    reason = reason,
+                                    failed = summary.failed - 1
                                 )
                             } else {
-                                format!("Nothing was imported: {reason}.")
+                                tf!("notice.import.nothing", reason = reason)
                             }
                         });
                     app.plate.report = Some(first_run::Report {
@@ -4038,15 +4057,15 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         let mut words = forms::import::imported_words(summary.imported);
                         words.push('.');
                         if summary.duplicates > 0 {
-                            words.push_str(&format!(
-                                " {} already in the library.",
-                                forms::import::counted(summary.duplicates, "was", "were")
+                            words.push_str(&tf!(
+                                "notice.import.duplicates",
+                                counted = forms::import::counted(summary.duplicates, "was", "were")
                             ));
                         }
                         if summary.refused.is_some() {
-                            words.push_str(&format!(
-                                " {} did not import.",
-                                forms::import::counted(summary.failed, "item", "items")
+                            words.push_str(&tf!(
+                                "notice.import.did-not-import",
+                                counted = forms::import::counted(summary.failed, "item", "items")
                             ));
                         }
                         app.notice = Some(Notice::Info(words.clone()));
@@ -4070,10 +4089,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.sub_committing = false;
             match (result, existing) {
                 (_, Some(label)) => {
-                    app.sub_form.commit_error = Some(format!(
-                        "\"{}\" already follows that URL. No duplicate was added.",
-                        label
-                    ));
+                    app.sub_form.commit_error = Some(tf!("notice.sub.duplicate", label = label));
                 }
                 (Ok(sub), None) => {
                     let label = sub.label.clone();
@@ -4081,16 +4097,15 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     app.load();
                     // Adding is a request: the first fetch is the user's.
                     app.refresh_source(&sub.id);
-                    app.notice = Some(Notice::Info(format!(
-                        "\"{label}\" added \u{b7} fetching its configs"
+                    app.notice = Some(Notice::Info(tf!(
+                        "notice.sub.added.fetching",
+                        label = label
                     )));
-                    app.toast(ToastSpec::success(format!("\"{label}\" added")));
+                    app.toast(ToastSpec::success(tf!("notice.sub.added", label = label)));
                 }
                 (Err(error), None) => {
-                    app.sub_form.commit_error = Some(format!(
-                        "The subscription was not added: {}.",
-                        trim_sentence(&error)
-                    ));
+                    app.sub_form.commit_error =
+                        Some(tf!("notice.sub.add-failed", error = trim_sentence(&error)));
                 }
             }
             true
@@ -4101,14 +4116,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 Ok(sub) => {
                     app.sub_form = forms::SubForm::blank();
                     app.load();
-                    app.notice = Some(Notice::Info(format!("\"{}\" saved", sub.label)));
-                    app.toast(ToastSpec::success(format!("\"{}\" saved", sub.label)));
+                    let words = tf!("notice.sub.saved", label = sub.label);
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
                 }
                 Err(error) => {
-                    app.sub_form.commit_error = Some(format!(
-                        "The subscription was not saved: {}.",
-                        trim_sentence(&error)
-                    ));
+                    app.sub_form.commit_error =
+                        Some(tf!("notice.sub.save-failed", error = trim_sentence(&error)));
                 }
             }
             true
@@ -4125,27 +4139,32 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         app.sub_form = forms::SubForm::blank();
                     }
                     app.load();
-                    app.notice = Some(Notice::Info(format!(
-                        "\"{label}\" removed \u{b7} its configs stay in the library"
-                    )));
-                    app.toast(ToastSpec::success(format!(
-                        "\"{label}\" removed. Its configs stay in the library."
+                    app.notice = Some(Notice::Info(tf!("notice.sub.removed.stay", label = label)));
+                    app.toast(ToastSpec::success(tf!(
+                        "notice.sub.removed.stay-sentence",
+                        label = label
                     )));
                 }
                 Ok(false) => {
-                    app.notice = Some(Notice::Info(format!("\"{label}\" was already removed")));
-                    app.toast(ToastSpec::warning(format!(
-                        "\"{label}\" was already removed."
+                    app.notice = Some(Notice::Info(tf!(
+                        "notice.sub.already-removed",
+                        label = label
+                    )));
+                    app.toast(ToastSpec::warning(tf!(
+                        "notice.sub.already-removed.sentence",
+                        label = label
                     )));
                 }
                 Err(error) => {
-                    app.notice = Some(Notice::Error(format!(
-                        "\"{label}\" was not removed: {}",
-                        trim_sentence(&error)
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.sub.remove-failed",
+                        label = label,
+                        error = trim_sentence(&error)
                     )));
-                    app.toast(ToastSpec::error(format!(
-                        "\"{label}\" was not removed: {}. Nothing changed.",
-                        trim_sentence(&error)
+                    app.toast(ToastSpec::error(tf!(
+                        "notice.sub.remove-failed.sentence",
+                        label = label,
+                        error = trim_sentence(&error)
                     )));
                 }
             }
@@ -4158,18 +4177,32 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     let rules = forms::preset::rules_words(
                         preset.rules().map(|rules| rules.len()).unwrap_or(0),
                     );
-                    let verb = if id.is_some() { "saved" } else { "added" };
-                    let words = format!("\"{}\" {verb} \u{b7} {rules}", preset.name);
+                    let words = tf!(
+                        "notice.preset.saved",
+                        name = preset.name,
+                        verb = text_named(if id.is_some() {
+                            "notice.preset.verb.saved"
+                        } else {
+                            "notice.preset.verb.added"
+                        }),
+                        rules = rules
+                    );
                     app.preset_form = forms::PresetForm::blank();
                     app.load();
                     app.notice = Some(Notice::Info(words.clone()));
                     app.toast(ToastSpec::success(words));
                 }
                 Err(error) => {
-                    let what = if id.is_some() { "saved" } else { "added" };
-                    app.preset_form.commit_error = Some(format!(
-                        "The routing preset was not {what}: {}.",
-                        trim_sentence(&store_words(&error))
+                    let what = text_named(if id.is_some() {
+                        "notice.preset.verb.saved"
+                    } else {
+                        "notice.preset.verb.added"
+                    });
+                    let words = store_words(&error);
+                    app.preset_form.commit_error = Some(tf!(
+                        "notice.preset.save-failed",
+                        what = what,
+                        error = trim_sentence(&words)
                     ));
                 }
             }
@@ -4190,19 +4223,30 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         app.rule_editor = false;
                     }
                     app.load();
-                    let words = format!("\"{name}\" removed");
+                    let words = tf!("notice.preset.removed", name = name);
                     app.notice = Some(Notice::Info(words.clone()));
                     app.toast(ToastSpec::success(words));
                 }
                 Ok(false) => {
-                    let words = format!("\"{name}\" was already removed");
+                    let words = tf!("notice.preset.already-removed", name = name);
                     app.notice = Some(Notice::Info(words.clone()));
-                    app.toast(ToastSpec::warning(format!("{words}.")));
+                    app.toast(ToastSpec::warning(tf!(
+                        "notice.preset.already-removed.sentence",
+                        name = name
+                    )));
                 }
                 Err(error) => {
-                    let words = format!("\"{name}\" was not removed: {}", trim_sentence(&error));
+                    let words = tf!(
+                        "notice.preset.remove-failed",
+                        name = name,
+                        error = trim_sentence(&error)
+                    );
                     app.notice = Some(Notice::Error(words.clone()));
-                    app.toast(ToastSpec::error(format!("{words}. Nothing changed.")));
+                    app.toast(ToastSpec::error(tf!(
+                        "notice.preset.remove-failed.sentence",
+                        name = name,
+                        error = trim_sentence(&error)
+                    )));
                 }
             }
             true
@@ -4220,19 +4264,22 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     }
                     app.sync();
                     let words = match preset.as_deref() {
-                        Some(id) => format!(
-                            "\"{name}\" now has routing preset \"{}\"",
-                            app.preset_name(id).unwrap_or(id)
+                        Some(id) => tf!(
+                            "notice.preset.attached",
+                            name = name,
+                            preset = app.preset_name(id).unwrap_or(id)
                         ),
-                        None => format!("\"{name}\" no longer has a routing preset"),
+                        None => tf!("notice.preset.detached", name = name),
                     };
                     app.notice = Some(Notice::Info(words));
                 }
                 Err(error) => {
                     let name = app.row(&config).map_or(config, |row| row.name.clone());
-                    app.notice = Some(Notice::Error(format!(
-                        "\"{name}\" kept its routing preset: {}",
-                        trim_sentence(&store_words(&error))
+                    let words = store_words(&error);
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.preset.attach-failed",
+                        name = name,
+                        error = trim_sentence(&words)
                     )));
                 }
             }
@@ -4241,14 +4288,15 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
         Msg::HealthCleared { error } => {
             match error {
                 Some(error) => {
-                    app.notice = Some(Notice::Error(format!(
-                        "Could not clear test results: {error}"
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.health.clear-failed",
+                        error = error
                     )));
                 }
                 None => {
                     app.health.clear();
                     app.history.clear();
-                    app.notice = Some(Notice::Info("Cleared test results".to_owned()));
+                    app.notice = Some(Notice::Info(t!("notice.health.cleared").to_owned()));
                 }
             }
             _tx.instant();
@@ -4291,7 +4339,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
         }
         Msg::TestsStopped => {
             app.testing = false;
-            app.notice = Some(Notice::Info("Stopping the test.".to_owned()));
+            app.notice = Some(Notice::Info(t!("notice.tests.stopping").to_owned()));
             true
         }
         Msg::Added { result, lan } => {
@@ -4305,9 +4353,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     app.table.select(row_key(&row.id));
                     app.cursor_moved();
                     let words = if lan {
-                        format!("{name} added \u{b7} LAN-visible; starting it asks first")
+                        tf!("notice.row.added.lan", name = name)
                     } else {
-                        format!("{name} added")
+                        tf!("notice.row.added", name = name)
                     };
                     app.notice = Some(Notice::Info(words.clone()));
                     app.toast(ToastSpec::success(words));
@@ -4317,7 +4365,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     // The dialog stays open with the failure on its field.
                     app.form.commit_error = Some(forms::FormError {
                         field: field_of(&error),
-                        message: format!("The config was not added: {}.", store_words(&error)),
+                        message: tf!("notice.config.add-failed", error = store_words(&error)),
                         engine_words: Some(error.to_string()),
                         revealed: false,
                     });
@@ -4356,12 +4404,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         // The row was not serving, and is not now: the save
                         // is the whole story.
                         Restart::NotServing => {
-                            app.notice = Some(Notice::Info(format!("{name} saved")));
-                            app.toast(ToastSpec::success(format!("{name} saved")));
+                            let words = tf!("notice.config.saved", name = name);
+                            app.notice = Some(Notice::Info(words.clone()));
+                            app.toast(ToastSpec::success(words));
                         }
                         Restart::Restarted => {
                             set_running(app, &id, true);
-                            let words = format!("{name} saved \u{b7} restarted to apply");
+                            let words = tf!("notice.config.saved-restarted", name = name);
                             app.notice = Some(Notice::Info(words.clone()));
                             app.toast(ToastSpec::success(words));
                         }
@@ -4370,17 +4419,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         Restart::RolledBack(refused) => {
                             set_running(app, &id, true);
                             let words = crate::forms::engine_words(&refused);
-                            app.notice = Some(Notice::Error(format!(
-                                "{name} did not restart on the new settings"
-                            )));
+                            let head = tf!("notice.config.rollback.head", name = name);
+                            app.notice = Some(Notice::Error(head));
                             app.toast(
-                                ToastSpec::error(format!(
-                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings are back, and serving."
+                                ToastSpec::error(tf!(
+                                    "notice.config.rollback.serving",
+                                    name = name
                                 ))
                                 .detail(words)
                                 .action(
                                     "toast-edit-config",
-                                    "Edit config",
+                                    t!("toast.edit-config"),
                                     forms::ToastRun::Open { surface: "config" },
                                 ),
                             );
@@ -4394,17 +4443,18 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         } => {
                             set_running(app, &id, false);
                             let words = crate::forms::engine_words(&refused);
-                            app.notice = Some(Notice::Error(format!(
-                                "{name} did not restart on the new settings"
-                            )));
+                            let head = tf!("notice.config.rollback.head", name = name);
+                            app.notice = Some(Notice::Error(head));
                             app.toast(
-                                ToastSpec::error(format!(
-                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings are kept, but could not be started either: {error}. The row is not serving."
+                                ToastSpec::error(tf!(
+                                    "notice.config.rollback.stranded",
+                                    name = name,
+                                    error = error
                                 ))
                                 .detail(words)
                                 .action(
                                     "toast-edit-config",
-                                    "Edit config",
+                                    t!("toast.edit-config"),
                                     forms::ToastRun::Open { surface: "config" },
                                 ),
                             );
@@ -4418,17 +4468,18 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         } => {
                             set_running(app, &id, false);
                             let words = crate::forms::engine_words(&refused);
-                            app.notice = Some(Notice::Error(format!(
-                                "{name} did not restart on the new settings"
-                            )));
+                            let head = tf!("notice.config.rollback.head", name = name);
+                            app.notice = Some(Notice::Error(head));
                             app.toast(
-                                ToastSpec::error(format!(
-                                    "{name} did not restart on the new settings: mihomo refused them. The previous settings could not be put back: {error}. The new settings are saved, and the row is not serving."
+                                ToastSpec::error(tf!(
+                                    "notice.config.rollback.not-written",
+                                    name = name,
+                                    error = error
                                 ))
                                 .detail(words)
                                 .action(
                                     "toast-edit-config",
-                                    "Edit config",
+                                    t!("toast.edit-config"),
                                     forms::ToastRun::Open { surface: "config" },
                                 ),
                             );
@@ -4458,14 +4509,15 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     let names: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
                     app.rows.extend(rows);
                     app.sync();
-                    app.notice = Some(Notice::Info(restore_words(&names, names.len())));
-                    app.toast(ToastSpec::success(restore_words(&names, names.len())));
+                    let words = restore_words(&names, names.len());
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
                 }
                 Err(error) => {
                     app.toast(
-                        ToastSpec::error(format!(
-                            "The delete could not be undone: {}.",
-                            store_words(&error)
+                        ToastSpec::error(tf!(
+                            "notice.delete.undo-failed",
+                            error = store_words(&error)
                         ))
                         .detail(error.to_string()),
                     );
@@ -4483,10 +4535,11 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     let name = CARDS
                         .iter()
                         .find(|card| card.id == setting.card())
-                        .map_or("The setting", |card| card.name);
-                    app.notice = Some(Notice::Error(format!(
-                        "{name} was not saved: {}.",
-                        trim_sentence(&error)
+                        .map(|card| card.name());
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.setting.save-failed",
+                        name = name.unwrap_or_else(|| t!("notice.setting.unnamed")),
+                        error = trim_sentence(&error)
                     )));
                     app.settings_page.failure = Some((setting.card(), error));
                 }
@@ -4505,16 +4558,18 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     // The row was stopped when the port was found taken, so
                     // the move is not a restart: it is the start that was
                     // asked for, on the port that is free.
-                    app.notice = Some(Notice::Info(format!(
-                        "{name} moved to port {port} \u{b7} starting"
+                    app.notice = Some(Notice::Info(tf!(
+                        "notice.port.moved",
+                        name = name,
+                        port = port
                     )));
                     app.start(row);
                 }
                 Err(error) => {
                     app.toast(
-                        ToastSpec::error(format!(
-                            "The port could not be changed: {}.",
-                            store_words(&error)
+                        ToastSpec::error(tf!(
+                            "notice.port.change-failed",
+                            error = store_words(&error)
                         ))
                         .detail(error.to_string()),
                     );

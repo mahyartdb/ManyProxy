@@ -318,7 +318,7 @@ fn choose(rt: &mut Runtime<App>, id: &str) {
         .iter()
         .find(|verb| verb.id == id)
         .unwrap_or_else(|| panic!("{id} is a verb"));
-    rt.paste(verb.name.to_owned());
+    rt.paste(verb.name().to_owned());
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent {
         key: Key::Enter,
@@ -335,18 +335,19 @@ fn a_setting_says_why() {
     let h = settings(library(), settings::Section::Appearance);
     // Every card in the table has a line, and the line is not its name.
     for card in settings::CARDS {
-        assert!(!card.why.trim().is_empty(), "{} has no line", card.name);
+        assert!(!card.why().trim().is_empty(), "{} has no line", card.name());
         assert_ne!(
-            card.why, card.name,
+            card.why(),
+            card.name(),
             "{}'s line restates its name",
-            card.name
+            card.name()
         );
         for word in ["Enable", "Allow", "Configure"] {
             assert!(
-                !card.why.trim_start().starts_with(word),
+                !card.why().trim_start().starts_with(word),
                 "{}'s line opens with {word}: {}",
-                card.name,
-                card.why
+                card.name(),
+                card.why()
             );
         }
     }
@@ -369,16 +370,20 @@ fn a_setting_says_why() {
             .iter()
             .find(|row| row.id == id)
             .unwrap_or_else(|| panic!("{id} is a card"));
-        assert_eq!(card.label.as_deref(), Some(row.name), "the card is named");
+        assert_eq!(card.label.as_deref(), Some(row.name()), "the card is named");
         let why =
-            why_of(&h.rt, &card.path).unwrap_or_else(|| panic!("{} shows its line", row.name));
+            why_of(&h.rt, &card.path).unwrap_or_else(|| panic!("{} shows its line", row.name()));
         assert_eq!(
             why.text.as_deref(),
-            Some(row.why),
+            Some(row.why()),
             "{}'s line is the table's",
-            row.name
+            row.name()
         );
-        assert!(!why.truncate, "{}'s line is not set to cut short", row.name);
+        assert!(
+            !why.truncate,
+            "{}'s line is not set to cut short",
+            row.name()
+        );
     }
 }
 
@@ -468,17 +473,17 @@ fn a_count_chip_appears_only_on_a_section_with_five_or_more_rows() {
                     && e.role == "button"
                     && e.path.starts_with(&element(&rt, section.key()).path)
             })
-            .unwrap_or_else(|| panic!("{} has a trigger", section.title()));
+            .unwrap_or_else(|| panic!("{} has a trigger", crate::i18n::text(section.title())));
         assert_eq!(
             trigger.label.as_deref(),
-            Some(section.title()),
+            Some(crate::i18n::text(section.title())),
             "the trigger says the section's name"
         );
         assert_eq!(
             trigger.expanded,
             Some(true),
             "{} starts open",
-            section.title()
+            crate::i18n::text(section.title())
         );
         let rows = if section == settings::Section::Shortcuts {
             verbs::VERBS.len()
@@ -499,14 +504,14 @@ fn a_count_chip_appears_only_on_a_section_with_five_or_more_rows() {
                 chips.len(),
                 1,
                 "{} has {rows} rows and shows one chip",
-                section.title()
+                crate::i18n::text(section.title())
             );
             assert_eq!(chips[0].label.as_deref(), Some(rows.to_string().as_str()));
         } else {
             assert!(
                 chips.is_empty(),
                 "{} has {rows} rows and no chip: a number the user does not need",
-                section.title()
+                crate::i18n::text(section.title())
             );
         }
     }
@@ -526,7 +531,7 @@ fn a_count_chip_appears_only_on_a_section_with_five_or_more_rows() {
     // The titles are five different words: the nav reads by them.
     let titles: std::collections::HashSet<&str> = settings::Section::ALL
         .iter()
-        .map(|section| section.title())
+        .map(|section| crate::i18n::text(section.title()))
         .collect();
     assert_eq!(
         titles.len(),
@@ -581,7 +586,7 @@ fn the_shortcuts_section_lists_every_verb_from_the_table() {
         assert_eq!(name.len(), 1, "{} is named once", verb.id);
         assert_eq!(
             name[0].text.as_deref(),
-            Some(verb.name),
+            Some(verb.name()),
             "{} is named by the table",
             verb.id
         );
@@ -717,7 +722,7 @@ fn card_why(id: &str) -> &'static str {
     settings::CARDS
         .iter()
         .find(|card| card.id == id)
-        .map(|card| card.why)
+        .map(|card| card.why())
         .unwrap_or_else(|| panic!("{id} is a card"))
 }
 
@@ -802,7 +807,7 @@ fn settings_search_narrows_the_cards_and_empties_a_section() {
     let verbs_kept = verbs::VERBS
         .iter()
         .filter(|verb| {
-            format!("{} {} {}", verb.name, verb.label(), verb.chord)
+            format!("{} {} {}", verb.name(), verb.label(), verb.chord)
                 .to_lowercase()
                 .contains(word)
         })
@@ -842,7 +847,7 @@ fn settings_search_narrows_the_cards_and_empties_a_section() {
     let cards_kept = settings::CARDS
         .iter()
         .filter(|card| {
-            format!("{} {} {}", card.name, card.why, card.id)
+            format!("{} {} {}", card.name(), card.why(), card.id)
                 .to_lowercase()
                 .contains(word)
         })
@@ -1404,7 +1409,7 @@ fn one_column_at_every_width() {
                 card.rect[2],
                 sections[2] - indent,
                 "{width}: {} is {} wide, not the column's {} less its {indent} indent",
-                row.name,
+                row.name(),
                 card.rect[2],
                 sections[2]
             );
@@ -1412,7 +1417,7 @@ fn one_column_at_every_width() {
                 card.rect[0] + card.rect[2],
                 sections[0] + sections[2],
                 "{width}: {} ends at the column's right edge",
-                row.name
+                row.name(),
             );
             // No card shares a row with another: one column.
             assert!(
@@ -1422,7 +1427,7 @@ fn one_column_at_every_width() {
                         || card.rect[1] >= other.rect[1] + other.rect[3] - 0.5
                 }),
                 "{width}: {} stands beside another card",
-                row.name
+                row.name(),
             );
         }
     }
@@ -1656,7 +1661,7 @@ fn the_palette_is_complete() {
         let name = verbs::VERBS
             .iter()
             .find(|verb| verb.id == *verb_id)
-            .map(|verb| verb.name);
+            .map(|verb| verb.name());
         assert_eq!(
             option.label.as_deref(),
             name,
@@ -1866,12 +1871,12 @@ fn a_verb_that_needs_a_selection_says_so_instead_of_being_disabled() {
         let option = rt
             .elements()
             .into_iter()
-            .find(|e| !e.exiting && e.role == "option" && e.label.as_deref() == Some(verb.name))
-            .unwrap_or_else(|| panic!("{} is listed", verb.name));
+            .find(|e| !e.exiting && e.role == "option" && e.label.as_deref() == Some(verb.name()))
+            .unwrap_or_else(|| panic!("{} is listed", verb.name()));
         // Not disabled: a disabled row is inert to the keyboard and the
         // pointer, and the kit drops its handler, so a verb the user cannot
         // choose cannot tell them what it needs.
-        assert!(!option.inert, "{} is not inert", verb.name);
+        assert!(!option.inert, "{} is not inert", verb.name());
         // It says what it needs, then its key, on the row's second line.
         let detail = rt
             .elements()
@@ -1883,16 +1888,16 @@ fn a_verb_that_needs_a_selection_says_so_instead_of_being_disabled() {
                     && e.path.starts_with(&option.path)
             })
             .and_then(|e| e.text)
-            .unwrap_or_else(|| panic!("{} says nothing under its name", verb.name));
+            .unwrap_or_else(|| panic!("{} says nothing under its name", verb.name()));
         assert!(
-            detail.starts_with(verb.needs),
+            detail.starts_with(verb.needs()),
             "{} says what it needs: {detail:?}",
-            verb.name
+            verb.name()
         );
         assert!(
             detail.ends_with(&verb.label()),
             "{}'s key comes from the table: {detail:?}",
-            verb.name
+            verb.name()
         );
     }
 

@@ -4,6 +4,10 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. A handful of Settings fields, and some library-formatting helpers in core, still hold their words directly.
+
 ### Added
 
 - Settings is a page in the window, opened from `Settings` at the bottom of the left nav, from `Ctrl+,`, or from the command palette. It has four sections: Appearance, Behaviour, Network and Shortcuts, and a search field that narrows it to the settings whose words match. A change is saved as you make it. Appearance holds the appearance (System, Light or Dark), the accent colour in seven presets, the text size from 100% to 150% in steps of 5%, and the row density. Behaviour holds the tray icon, what the close button does, `Restore on launch`, and how many log lines the console keeps. With the tray icon off, closing the window always quits, and `Close button` says so until the icon is back on. Network holds the test URL and the test timeout. Shortcuts lists every command, each beside the key it has. This version has no client that could read a release feed, so Settings offers no update check and its footer carries the version only.

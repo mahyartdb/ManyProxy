@@ -21,6 +21,8 @@ use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::t;
+use crate::tf;
 use manyproxy_core::{
     parse_subscription_userinfo, subscription_fetch_policy, subscription_fetch_policy_resolved,
     subscription_url_host, SubscriptionFetchPolicy, APP_VERSION, SUBSCRIPTION_MAX_BYTES,
@@ -49,9 +51,7 @@ impl FetchError {
     pub fn message(&self) -> String {
         match self {
             FetchError::Blocked(reason) => (*reason).clone(),
-            FetchError::Unsupported(scheme) => format!(
-                "{scheme} links cannot be fetched yet. ManyProxy has no TLS client; paste the subscription's text instead."
-            ),
+            FetchError::Unsupported(scheme) => tf!("fetch.unsupported", scheme = scheme),
             FetchError::Failed(reason) => (*reason).clone(),
         }
     }
@@ -156,14 +156,10 @@ fn fetch_with(
             return Err(FetchError::Blocked(reason.to_owned()));
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(FetchError::Failed(
-                "subscription fetch timed out".to_owned(),
-            ));
+            return Err(FetchError::Failed(t!("fetch.timed-out").to_owned()));
         };
         if remaining.is_zero() {
-            return Err(FetchError::Failed(
-                "subscription fetch timed out".to_owned(),
-            ));
+            return Err(FetchError::Failed(t!("fetch.timed-out").to_owned()));
         }
         let response = transport(&current, &resolved)?;
         if is_fetch_redirect(response.status) {
@@ -178,19 +174,19 @@ fn fetch_with(
                 }
                 None => {
                     return Err(FetchError::Failed(
-                        "subscription fetch failed (bad redirect)".to_owned(),
+                        t!("fetch.failed.bad-redirect").to_owned(),
                     ));
                 }
             }
         }
         if !(200..300).contains(&response.status) {
-            return Err(FetchError::Failed(format!(
-                "subscription fetch failed (status {})",
-                response.status
+            return Err(FetchError::Failed(tf!(
+                "fetch.failed.status",
+                status = response.status
             )));
         }
         let body = String::from_utf8(response.body)
-            .map_err(|_| FetchError::Failed("subscription body is not UTF-8".to_owned()))?;
+            .map_err(|_| FetchError::Failed(t!("fetch.body-not-utf8").to_owned()))?;
         return Ok(Fetched {
             body,
             quota: response
@@ -200,7 +196,7 @@ fn fetch_with(
         });
     }
     Err(FetchError::Failed(
-        "subscription fetch failed (too many redirects)".to_owned(),
+        t!("fetch.failed.too-many-redirects").to_owned(),
     ))
 }
 
@@ -215,14 +211,16 @@ fn unsupported_scheme(url: &str) -> Option<String> {
 /// same way; this is that request with a host that is not loopback.
 fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
     let parts = HttpUrl::parse(url)
-        .ok_or_else(|| FetchError::Failed("subscription fetch failed (bad URL)".to_owned()))?;
-    let failed = |what: &str| FetchError::Failed(format!("subscription fetch failed ({what})"));
-    let addr = resolved.first().ok_or_else(|| failed("no address"))?;
+        .ok_or_else(|| FetchError::Failed(t!("fetch.failed.bad-url").to_owned()))?;
+    let failed = |what: &str| FetchError::Failed(tf!("fetch.failed", what = what));
+    let addr = resolved
+        .first()
+        .ok_or_else(|| failed(t!("fetch.no-address")))?;
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::new(*addr, parts.port),
         Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS),
     )
-    .map_err(|error| failed(&format!("could not connect: {error}")))?;
+    .map_err(|error| failed(&tf!("fetch.could-not-connect", error = error)))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
         .ok();
@@ -237,7 +235,7 @@ fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|_| failed("could not send the request"))?;
+        .map_err(|_| failed(t!("fetch.could-not-send")))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16_384];
     loop {
@@ -245,9 +243,9 @@ fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
             if error.kind() == std::io::ErrorKind::TimedOut
                 || error.kind() == std::io::ErrorKind::WouldBlock
             {
-                FetchError::Failed("subscription fetch timed out".to_owned())
+                FetchError::Failed(t!("fetch.timed-out").to_owned())
             } else {
-                failed(&format!("read failed: {error}"))
+                failed(&tf!("fetch.read-failed", error = error))
             }
         })?;
         if read == 0 {
@@ -255,7 +253,7 @@ fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
         }
         buf.extend_from_slice(&chunk[..read]);
         if buf.len() > SUBSCRIPTION_MAX_BYTES + 65_536 {
-            return Err(FetchError::Failed("subscription body too large".to_owned()));
+            return Err(FetchError::Failed(t!("fetch.body-too-large").to_owned()));
         }
     }
     parse_response(&buf)
@@ -265,18 +263,18 @@ fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
 /// the body. Chunked bodies are reassembled; a compressed one is refused, as
 /// the request sends no `Accept-Encoding`.
 fn parse_response(raw: &[u8]) -> Result<Response, FetchError> {
-    let failed = |what: &str| FetchError::Failed(format!("subscription fetch failed ({what})"));
+    let failed = |what: &str| FetchError::Failed(tf!("fetch.failed", what = what));
     let end = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| failed("malformed response"))?;
+        .ok_or_else(|| failed(t!("fetch.malformed-response")))?;
     let head = String::from_utf8_lossy(&raw[..end]);
     let mut lines = head.lines();
     let status = lines
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| failed("malformed response"))?;
+        .ok_or_else(|| failed(t!("fetch.malformed-response")))?;
     let mut location = None;
     let mut userinfo = None;
     let mut chunked = false;
@@ -299,16 +297,16 @@ fn parse_response(raw: &[u8]) -> Result<Response, FetchError> {
         }
     }
     if encoded {
-        return Err(failed("compressed body"));
+        return Err(failed(t!("fetch.compressed-body")));
     }
     let body = &raw[end + 4..];
     let body = if chunked {
-        unchunk(body).ok_or_else(|| failed("malformed chunked body"))?
+        unchunk(body).ok_or_else(|| failed(t!("fetch.malformed-chunked")))?
     } else {
         body.to_vec()
     };
     if body.len() > SUBSCRIPTION_MAX_BYTES {
-        return Err(FetchError::Failed("subscription body too large".to_owned()));
+        return Err(FetchError::Failed(t!("fetch.body-too-large").to_owned()));
     }
     Ok(Response {
         status,

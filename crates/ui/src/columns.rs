@@ -24,6 +24,7 @@ use rune_kit::{
 };
 
 use crate::palette;
+use crate::{t, tf};
 
 /// The endpoint chip: one control, this tall and at least this wide, so it
 /// clears the 24pt pointer floor with room in both densities. Its caption line
@@ -110,10 +111,10 @@ fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -
     }
     let (rx, tx) = traffic.unwrap_or((0, 0));
     cell.justify_end().child(
-        text(format!(
-            "\u{2191} {} \u{b7} \u{2193} {}",
-            format_bytes(tx),
-            format_bytes(rx)
+        text(tf!(
+            "columns.traffic",
+            up = format_bytes(tx),
+            down = format_bytes(rx)
         ))
         .key("traffic-text")
         .font(kit.ty.mono.features("'tnum' 1"))
@@ -131,11 +132,17 @@ fn health_cell(
     kit: &'static Kit,
 ) -> El {
     let (word, color) = match health.map(|health| &health.state) {
-        None | Some(RowState::Unknown) => ("Not tested".to_owned(), kit.c.text_muted),
+        None | Some(RowState::Unknown) => (
+            t!("inspector.verdict.untested").to_owned(),
+            kit.c.text_muted,
+        ),
         Some(RowState::Live) => {
             let latency = health.and_then(|health| health.latency_ms);
             (
-                latency.map_or_else(|| "Live".to_owned(), |ms| format!("{ms} ms")),
+                latency.map_or_else(
+                    || t!("inspector.verdict.live").to_owned(),
+                    |ms| tf!("inspector.ms", ms = ms),
+                ),
                 kit.c.text_base,
             )
         }
@@ -143,7 +150,7 @@ fn health_cell(
             let word = health
                 .and_then(|health| health.cause.as_deref())
                 .map(failure_label)
-                .unwrap_or("Failed");
+                .unwrap_or_else(|| t!("phase.failed"));
             (
                 word.to_owned(),
                 crate::palette::tones(kit.dark).failed_text[0],
@@ -208,7 +215,7 @@ impl Fold {
             parts.push(Cow::Borrowed(row.protocol.as_str()));
         }
         if let Some(hop) = via {
-            parts.push(Cow::Owned(format!("via {hop}")));
+            parts.push(Cow::Owned(tf!("columns.via", hop = hop)));
         }
         (!parts.is_empty()).then(|| Cow::Owned(parts.join(" \u{b7} ")))
     }
@@ -259,18 +266,18 @@ fn chip(row: &ProxyConfig, kit: &'static Kit) -> El {
     let lan = requires_lan_confirm(&row.bind_ip);
     let (caption, caption_color) = if lan {
         (
-            format!("{} \u{b7} LAN", row.bind_ip.trim()),
+            tf!("columns.lan", bind = row.bind_ip.trim()),
             palette::tones(kit.dark).advisory_text[0],
         )
     } else {
-        ("SOCKS5 \u{b7} HTTP".to_owned(), kit.c.text_muted)
+        (t!("columns.schemes").to_owned(), kit.c.text_muted)
     };
-    let label = format!("Copy SOCKS URL for {}", row.name);
+    let label = tf!("columns.copy-socks-for", name = row.name);
     let chip = col()
         .key("endpoint-chip")
         .role("button")
         .label(label)
-        .description(format!("Copies {socks}"))
+        .description(tf!("columns.copies", socks = socks))
         .focusable(false)
         .cursor(rune::Cursor::Pointer)
         // The chip fills its cell's inner width, which the Endpoint floor
@@ -328,10 +335,10 @@ pub fn keeps_actions(phase: manyproxy_core::RowPhase) -> bool {
 /// edit,more}`.
 pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bool) -> El {
     let paint = |e: El| if shown { e } else { e.group_opacity(0.0, 1.0) };
-    let (verb, word, key) = if running {
-        (crate::BatchVerb::Stop, "Stop", "stop")
+    let (verb, key) = if running {
+        (crate::BatchVerb::Stop, "stop")
     } else {
-        (crate::BatchVerb::Start, "Start", "start")
+        (crate::BatchVerb::Start, "start")
     };
     let glyph: &rune::Icon = if running { &STOP } else { &glyphs::CARET_RIGHT };
     let (press_id, more_id, edit_id) = (id.to_owned(), id.to_owned(), id.to_owned());
@@ -346,7 +353,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         .child(paint(
             IconButton::new(glyph)
                 .variant(IconButtonVariant::Ghost)
-                .label(format!("{word} {name}"))
+                .label(tf!("columns.reserve.verb", verb = verb.word(), name = name))
                 .on_press(move |app: &mut crate::App| app.row_action(press_id.clone(), verb))
                 .build(kit)
                 .key(key),
@@ -354,7 +361,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         .child(paint(
             IconButton::new(&PENCIL)
                 .variant(IconButtonVariant::Ghost)
-                .label(format!("Edit endpoint for {name}"))
+                .label(tf!("columns.reserve.edit", name = name))
                 .on_press_tx(move |app: &mut crate::App, tx| {
                     app.open_editor_for(&edit_id, crate::EditorKind::Endpoint, tx)
                 })
@@ -364,7 +371,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         .child(paint(
             IconButton::new(kit.glyph.chevron_down)
                 .variant(IconButtonVariant::Ghost)
-                .label(format!("More actions for {name}"))
+                .label(tf!("columns.reserve.more", name = name))
                 .on_press_tx(move |app: &mut crate::App, tx| {
                     let point = tx
                         .press_point()

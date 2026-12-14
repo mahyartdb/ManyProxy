@@ -13,10 +13,13 @@ use manyproxy_core::{
 };
 
 use rune::{col, el, row, text, El, TextEdit, Tx};
+use rune_i18n::Key;
 use rune_kit::{Collapsible, Kit, SegmentedControl, Slider, Switch, TextInput};
 
 use crate::appearance::{accent_swatch, Appearance};
 use crate::dialog::{field_control, labelled_input};
+use crate::t;
+use crate::tk;
 use crate::verbs::VERBS;
 use crate::App;
 
@@ -113,6 +116,9 @@ pub struct Settings {
     pub passive_update_check: bool,
     /// The stored test URL, empty when the default is in force.
     pub test_url: String,
+    /// The locale the store names, empty when it names none and the
+    /// system's decides. Read, never written: no control sets it yet.
+    pub locale: String,
 }
 
 impl Default for Settings {
@@ -129,6 +135,7 @@ impl Default for Settings {
             log_max_lines: MAX_LOG_RECORDS,
             passive_update_check: true,
             test_url: String::new(),
+            locale: String::new(),
         }
     }
 }
@@ -200,9 +207,21 @@ pub fn effective_test_url(stored: &str) -> &str {
 pub struct Card {
     pub id: CardId,
     pub section: Section,
-    pub name: &'static str,
-    pub why: &'static str,
+    pub name: Key,
+    pub why: Key,
     pub control: Control,
+}
+
+impl Card {
+    /// The card's name, in the current locale.
+    pub fn name(&self) -> &'static str {
+        crate::i18n::text(self.name)
+    }
+
+    /// The card's why, in the current locale.
+    pub fn why(&self) -> &'static str {
+        crate::i18n::text(self.why)
+    }
 }
 
 /// What a card's control is.
@@ -236,12 +255,12 @@ impl Section {
         Section::Shortcuts,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> Key {
         match self {
-            Section::Appearance => "Appearance",
-            Section::Behaviour => "Behaviour",
-            Section::Network => "Network",
-            Section::Shortcuts => "Shortcuts",
+            Section::Appearance => tk!("section.appearance"),
+            Section::Behaviour => tk!("section.behaviour"),
+            Section::Network => tk!("section.network"),
+            Section::Shortcuts => tk!("section.shortcuts"),
         }
     }
 
@@ -266,73 +285,73 @@ pub const CARDS: &[Card] = &[
     Card {
         id: "appearance",
         section: Section::Appearance,
-        name: "Appearance",
-        why: "Follow Windows, or force one. Dark is easier on a lit desk at night; Light matches the apps around it in the day.",
+        name: tk!("card.appearance.name"),
+        why: tk!("card.appearance.why"),
         control: Control::Segments(&["System", "Light", "Dark"]),
     },
     Card {
         id: "accent",
         section: Section::Appearance,
-        name: "Accent",
-        why: "Tints selection, switches and the Start button. Green, amber and red never change: they are what is serving, what needs a look, and what is dead.",
+        name: tk!("card.accent.name"),
+        why: tk!("card.accent.why"),
         control: Control::Swatches,
     },
     Card {
         id: "text-size",
         section: Section::Appearance,
-        name: "Text size",
-        why: "Scales every word in the window, including ports and log lines, from 100% to 150%. The row height follows, so nothing overlaps at a larger size.",
+        name: tk!("card.text-size.name"),
+        why: tk!("card.text-size.why"),
         control: Control::Stepped,
     },
     Card {
         id: "density",
         section: Section::Appearance,
-        name: "Row density",
-        why: "Comfortable gives every config two lines, its name over its group and protocol. Compact drops the second line and fits more configs on screen.",
+        name: tk!("card.density.name"),
+        why: tk!("card.density.why"),
         control: Control::Segments(&["Comfortable", "Compact"]),
     },
     // Behaviour.
     Card {
         id: "tray-icon",
         section: Section::Behaviour,
-        name: "Show tray icon",
-        why: "Keeps a ManyProxy icon in the notification area, with every config's state and the way back to the window. Off, closing the window quits.",
+        name: tk!("card.tray-icon.name"),
+        why: tk!("card.tray-icon.why"),
         control: Control::Switch,
     },
     Card {
         id: "close-button",
         section: Section::Behaviour,
-        name: "Close button",
-        why: "With the tray on, closing the window keeps every endpoint serving and puts ManyProxy in the notification area. Off, closing stops everything and quits. A tray icon you cannot find is a proxy you cannot stop.",
+        name: tk!("card.close-button.name"),
+        why: tk!("card.close-button.why"),
         control: Control::Segments(&["Close to tray", "Quit the app"]),
     },
     Card {
         id: "restore",
         section: Section::Behaviour,
-        name: "Restore on launch",
-        why: "Brings back the configs that were serving when ManyProxy last closed. A config bound beyond this machine still asks before it starts.",
+        name: tk!("card.restore.name"),
+        why: tk!("card.restore.why"),
         control: Control::Switch,
     },
     Card {
         id: "console-ring",
         section: Section::Behaviour,
-        name: "Console keeps",
-        why: "How many engine log lines the console holds. Past it the oldest line goes as a new one arrives; changing it keeps only the newest lines up to the new number.",
+        name: tk!("card.console-ring.name"),
+        why: tk!("card.console-ring.why"),
         control: Control::Text("Lines, 500 to 50,000"),
     },
     // Network.
     Card {
         id: "test-url",
         section: Section::Network,
-        name: "Test URL",
-        why: "The page a test fetches through a config to see whether it works. A small page that answers quickly shows a dead config fastest.",
+        name: tk!("card.test-url.name"),
+        why: tk!("card.test-url.why"),
         control: Control::Text(manyproxy_core::DEFAULT_TEST_URL),
     },
     Card {
         id: "probe-timeout",
         section: Section::Network,
-        name: "Test timeout",
-        why: "How long one test waits for an answer before the config reads as dead. A short timeout finds dead configs faster and marks slow ones dead.",
+        name: tk!("card.probe-timeout.name"),
+        why: tk!("card.probe-timeout.why"),
         control: Control::Text("Seconds, 1 to 60"),
     },
 ];
@@ -358,6 +377,12 @@ impl Settings {
                 .map(|value| value.as_deref() != Some("0"))
                 .unwrap_or(true),
             test_url: store.test_url().unwrap_or_default(),
+            // An unreadable row is no choice: the system's locale decides.
+            locale: store
+                .get_meta(crate::i18n::LOCALE_META_KEY)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
         }
     }
 }
@@ -473,7 +498,7 @@ impl Page {
         if query.is_empty() {
             return true;
         }
-        let haystack = format!("{} {} {}", card.name, card.why, card.id).to_lowercase();
+        let haystack = format!("{} {} {}", card.name(), card.why(), card.id).to_lowercase();
         query
             .split_whitespace()
             .all(|token| haystack.contains(token))
@@ -571,7 +596,7 @@ fn shortcuts_match(query: &str) -> bool {
         .map(str::to_owned)
         .collect();
     VERBS.iter().any(|verb| {
-        let haystack = format!("{} {} {}", verb.name, verb.label(), verb.chord).to_lowercase();
+        let haystack = format!("{} {} {}", verb.name(), verb.label(), verb.chord).to_lowercase();
         tokens.iter().all(|token| haystack.contains(token))
     })
 }
@@ -594,8 +619,8 @@ fn header(app: &App, kit: &'static Kit, shown: usize, total: usize, searching: b
             field_control(
                 "settings-search",
                 TextInput::new(&app.settings_page.search)
-                    .label("Search settings")
-                    .placeholder("Search settings")
+                    .label(t!("settings.search"))
+                    .placeholder(t!("settings.search"))
                     .leading_icon(kit.glyph.search)
                     .width(None)
                     .on_edit(|app: &mut App| &mut app.settings_page.search)
@@ -625,7 +650,7 @@ fn section_el(
 ) -> El {
     let rows = rows_in(section);
     let open = searching || !app.settings_page.folded.contains(&section);
-    let mut collapsible = Collapsible::new(section.title(), open)
+    let mut collapsible = Collapsible::new(crate::i18n::text(section.title()), open)
         .arrow_always()
         .on_toggle(move |app: &mut App| {
             if !app.settings_page.folded.remove(&section) {
@@ -701,7 +726,7 @@ fn card_el(app: &App, kit: &'static Kit, card: &Card) -> El {
         .min_w(0.0)
         .gap(6.0)
         .child(
-            text(card.name)
+            text(card.name())
                 .key("settings-card-name")
                 .font(kit.ty.ui_medium)
                 .color(if muted {
@@ -713,7 +738,7 @@ fn card_el(app: &App, kit: &'static Kit, card: &Card) -> El {
         .child(
             // The consequence. It wraps to as many lines as it needs and is
             // never cut: a line that is cut does not say why.
-            text(disabled_reason.unwrap_or(card.why))
+            text(disabled_reason.unwrap_or_else(|| card.why()))
                 .key("settings-card-why")
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted)
@@ -741,8 +766,8 @@ fn card_el(app: &App, kit: &'static Kit, card: &Card) -> El {
     col()
         .key(format!("settings-{}", card.id))
         .role("group")
-        .label(card.name)
-        .description(disabled_reason.unwrap_or(card.why))
+        .label(card.name())
+        .description(disabled_reason.unwrap_or_else(|| card.why()))
         .w_full()
         .min_w(0.0)
         .padding(12.0)
@@ -798,7 +823,7 @@ fn switch_control(app: &App, kit: &'static Kit, card: &Card, disabled: bool) -> 
     let id = card.id;
     Some(
         Switch::new(on)
-            .label(card.name)
+            .label(card.name())
             .hide_label()
             .on_toggle(move |app: &mut App| app.flip(flip.clone()))
             .build(kit)
@@ -860,7 +885,7 @@ fn control_el(app: &App, kit: &'static Kit, card: &Card, value: Value, disabled:
                     _ => None,
                 }
             };
-            let mut segments = SegmentedControl::new(labels, Some(selected)).label(card.name);
+            let mut segments = SegmentedControl::new(labels, Some(selected)).label(card.name());
             // A disabled card's choice is not the user's to make while its
             // parent is off: every segment is unavailable, and a press does
             // nothing rather than saving a choice that cannot apply.
@@ -889,7 +914,7 @@ fn control_el(app: &App, kit: &'static Kit, card: &Card, value: Value, disabled:
                     Slider::new("settings-text-size-slider", percent as f32)
                         .range(TextSize::MIN as f32..=TextSize::MAX as f32)
                         .step(TextSize::STEP as f32)
-                        .label(card.name)
+                        .label(card.name())
                         .hide_label()
                         .value_text(value_text.clone())
                         .width(240.0)
@@ -922,7 +947,7 @@ fn swatches(kit: &'static Kit, card: &Card, current: Accent) -> El {
     row()
         .key(card_focus_key(card.id))
         .role("radiogroup")
-        .label(card.name)
+        .label(card.name())
         .gap(8.0)
         .center_y()
         .children(Accent::ALL.into_iter().map(move |accent| {
@@ -990,7 +1015,7 @@ fn text_card(app: &App, kit: &'static Kit, card: &Card, placeholder: &'static st
             Err(reason) => app.settings_page.failure = Some((id, reason)),
         }
     };
-    labelled_input(card.name, draft)
+    labelled_input(card.name(), draft)
         .placeholder(placeholder)
         .width(None)
         .invalid(
@@ -1039,7 +1064,7 @@ fn shortcuts(kit: &'static Kit) -> El {
                 .center_y()
                 .px(8.0)
                 .child(
-                    text(verb.name)
+                    text(verb.name())
                         .key("settings-shortcut-name")
                         .font(kit.ty.ui)
                         .color(kit.c.text_base)
