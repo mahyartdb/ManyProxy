@@ -1,12 +1,13 @@
 //! The fetch layer's tests. The old names are kept: each is a behaviour the
 //! old interface's `update/fetch.rs` and `tests/filters.rs` pinned.
 
-use std::net::IpAddr;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, TcpListener};
 use std::time::{Duration, Instant};
 
 // The functions these tests are named after are reached as `super::…`, so a
 // test and the function it tests never share one name in one scope.
-use super::{fetch_with, resolve_fetch_redirect, FetchError, Response};
+use super::{fetch_with, resolve_fetch_redirect, FetchError};
 
 fn public(_host: &str) -> Result<Vec<IpAddr>, String> {
     Ok(vec!["93.184.216.34".parse().expect("ip parses")])
@@ -27,10 +28,10 @@ pub(crate) type FetchLog = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
 /// for. Nothing here touches a network: the request the policy refused is the
 /// one that must never reach a transport, which is what the log proves.
 fn recording(
-    mut answer: impl FnMut(&str) -> Response,
+    mut answer: impl FnMut(&str) -> super::Response,
 ) -> (
     FetchLog,
-    impl FnMut(&str, &[IpAddr]) -> Result<Response, FetchError>,
+    impl FnMut(&str, &[IpAddr]) -> Result<super::Response, FetchError>,
 ) {
     let fetched = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = fetched.clone();
@@ -46,8 +47,8 @@ fn asked(fetched: &std::cell::RefCell<Vec<String>>) -> Vec<String> {
     fetched.borrow().clone()
 }
 
-fn response(status: u16, location: Option<&str>, body: &str) -> Response {
-    Response {
+fn response(status: u16, location: Option<&str>, body: &str) -> super::Response {
+    super::Response {
         status,
         location: location.map(str::to_owned),
         userinfo: None,
@@ -223,50 +224,67 @@ fn t48_resolve_fetch_redirect_edges() {
     );
 }
 
-/// The transport over plain HTTP. A scheme it cannot speak is refused before
-/// anything is sent: no socket is opened for an `https://` URL. When a TLS
-/// client lands this test turns into the old assertion, that the `https`
-/// hop is followed.
+/// With the `ureq` transport both web schemes pass the scheme gate and reach
+/// the transport: an `https://` hop is followed exactly like an `http://` one.
+/// A scheme neither speaks is refused before anything is sent.
 #[test]
-fn https_is_refused_before_any_socket() {
-    let (fetched, transport) = recording(|_| response(200, None, "must never fetch"));
-    let error = fetch_with("https://example.com/sub.txt", public, transport)
-        .expect_err("https has no client yet");
-    assert!(
-        matches!(error, FetchError::Unsupported(ref scheme) if scheme == "https"),
-        "{error:?}"
-    );
-    assert!(
-        asked(&fetched).is_empty(),
-        "nothing was sent: {:?}",
-        asked(&fetched)
-    );
-    assert!(
-        error.message().contains("no TLS client"),
-        "the user is told why: {}",
-        error.message()
-    );
+fn https_hops_are_fetched_and_other_schemes_refused() {
+    let (fetched, transport) = recording(|_| response(200, None, "https-body"));
+    let got = fetch_with("https://example.com/sub.txt", public, transport)
+        .expect("https passes the scheme gate");
+    assert_eq!(got.body, "https-body");
+    assert_eq!(asked(&fetched), ["https://example.com/sub.txt".to_owned()]);
+
+    let (fetched, transport) = recording(|_| response(200, None, "http-body"));
+    let got = fetch_with("http://example.com/sub.txt", public, transport).expect("http fetches");
+    assert_eq!(got.body, "http-body");
+    assert_eq!(asked(&fetched), ["http://example.com/sub.txt".to_owned()]);
+}
+
+/// A scheme the transport cannot speak (`ftp`, `file`) is refused before any
+/// socket, with the reason that names the scheme.
+#[test]
+fn non_web_schemes_are_refused_before_any_socket() {
+    for url in ["ftp://example.com/sub.txt", "file:///etc/sub.txt"] {
+        let (fetched, transport) = recording(|_| response(200, None, "must never fetch"));
+        let error = fetch_with(url, public, transport).expect_err("unsupported scheme");
+        assert!(
+            matches!(error, FetchError::Unsupported(ref scheme) if url.to_ascii_lowercase().starts_with(&format!("{scheme}://"))),
+            "{url}: {error:?}"
+        );
+        assert!(
+            asked(&fetched).is_empty(),
+            "nothing was sent: {:?}",
+            asked(&fetched)
+        );
+    }
 }
 
 /// Old `tests/filters.rs`: a redirect into the local network is refused at
-/// the gate, and the hop is never fetched.
+/// the gate, and the hop is never fetched. The same holds from an `https`
+/// origin: TLS does not buy a pass into the loopback.
 #[test]
 fn t48_fetch_redirect_to_internal_blocked_without_fetch() {
-    let (fetched, transport) = recording(|url| {
-        if url == "http://example.com/sub.txt" {
-            response(302, Some("http://127.0.0.1/evil"), "")
-        } else {
-            response(200, None, "must never fetch")
-        }
-    });
-    let error = fetch_with("http://example.com/sub.txt", public, transport)
-        .expect_err("internal redirect blocked");
-    assert!(error.message().contains("internal"), "{}", error.message());
-    assert_eq!(
-        asked(&fetched),
-        ["http://example.com/sub.txt".to_owned()],
-        "the evil hop is never fetched"
-    );
+    for (origin, location) in [
+        ("http://example.com/sub.txt", "http://127.0.0.1/evil"),
+        ("https://example.com/sub.txt", "http://127.0.0.1/evil"),
+        ("https://example.com/sub.txt", "https://127.0.0.1/evil"),
+    ] {
+        let (fetched, transport) = recording(|url| {
+            if url == origin {
+                response(302, Some(location), "")
+            } else {
+                response(200, None, "must never fetch")
+            }
+        });
+        let error = fetch_with(origin, public, transport).expect_err("internal redirect blocked");
+        assert!(error.message().contains("internal"), "{}", error.message());
+        assert_eq!(
+            asked(&fetched),
+            [origin.to_owned()],
+            "the evil hop is never fetched"
+        );
+    }
 }
 
 /// Old `tests/filters.rs`: the short form of a loopback literal is the same
@@ -305,27 +323,23 @@ fn t48_fetch_resolved_internal_and_dead_hosts_block_without_fetch() {
 
 /// Old `tests/filters.rs`: a public redirect is followed once, and a direct
 /// internal URL never reaches the transport.
-///
-/// The old test redirected to `https://`. This build has no TLS client, so
-/// the second hop here stays on `http`: the property under test is that the
-/// loop resolves and fetches the hop, which is the same on either scheme.
 #[test]
 fn t48_fetch_redirect_to_public_followed_once() {
     let (fetched, transport) = recording(|url| {
-        if url == "http://example.com/sub.txt" {
-            response(302, Some("http://cdn.example.com/sub.txt"), "")
+        if url == "https://example.com/sub.txt" {
+            response(302, Some("https://cdn.example.com/sub.txt"), "")
         } else {
             response(200, None, "cdn-body")
         }
     });
-    let got = fetch_with("http://example.com/sub.txt", public, transport)
+    let got = fetch_with("https://example.com/sub.txt", public, transport)
         .expect("a public redirect is followed");
     assert_eq!(got.body, "cdn-body");
     assert_eq!(
         asked(&fetched),
         [
-            "http://example.com/sub.txt".to_owned(),
-            "http://cdn.example.com/sub.txt".to_owned(),
+            "https://example.com/sub.txt".to_owned(),
+            "https://cdn.example.com/sub.txt".to_owned(),
         ],
         "both hops went out, in order, once each"
     );
@@ -370,7 +384,7 @@ fn t48_fetch_redirect_loop_bounded_and_locationless_loud() {
 /// A body that arrives is the body, and the quota header rides with it.
 #[test]
 fn a_body_and_its_quota_header_come_back() {
-    let (fetched, transport) = recording(|_| Response {
+    let (fetched, transport) = recording(|_| super::Response {
         status: 200,
         location: None,
         userinfo: Some("upload=7; download=8; total=100".to_owned()),
@@ -396,50 +410,186 @@ fn a_failed_status_names_the_code() {
     );
 }
 
-/// The response parser: a chunked body is reassembled, a compressed one is
-/// refused rather than handed back as bytes that are not the text.
+// --- The real ureq transport, against a local loopback server ---------------
+
+/// One threaded test server: reads one request, answers with `reply`, and
+/// records every request it saw. Loopback only: the policy gate keeps this
+/// address away from `fetch_with`, which is why these tests drive `get`
+/// directly.
+struct TestServer {
+    port: u16,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestServer {
+    fn start(reply: impl Into<Vec<u8>>) -> TestServer {
+        let reply = reply.into();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+        let port = listener.local_addr().expect("bound").port();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push(String::from_utf8_lossy(&request).into_owned());
+                }
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+            }
+        });
+        TestServer { port, requests }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn resolved(&self) -> Vec<IpAddr> {
+        vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
+    }
+
+    /// Every request the server received, head only.
+    fn saw(&self) -> Vec<String> {
+        self.requests.lock().expect("no poison").clone()
+    }
+}
+
+/// The real transport speaks HTTP/1.1 over the pinned address: a plain GET
+/// goes out with `ManyProxy/…` as its user agent, comes back 200 with the
+/// body, and the quota header is picked up case-insensitively.
 #[test]
-fn parse_response() {
-    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSubscription-Userinfo: upload=1; total=9\r\n\r\n5\r\nhello\r\n3\r\n wo\r\n0\r\n\r\n";
-    let parsed = super::parse_response(raw).expect("chunked parses");
-    assert_eq!(parsed.status, 200);
-    assert_eq!(parsed.body, b"hello wo");
-    assert_eq!(parsed.userinfo.as_deref(), Some("upload=1; total=9"));
-
-    let raw = b"HTTP/1.1 302 Found\r\nLocation:  /next \r\n\r\n";
-    let parsed = super::parse_response(raw).expect("redirect parses");
-    assert_eq!(parsed.status, 302);
-    assert_eq!(parsed.location.as_deref(), Some("/next"));
-
-    let raw = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n\x1f\x8b";
-    assert!(
-        super::parse_response(raw).is_err(),
-        "a compressed body is refused"
+fn transport_fetches_loopback_get_with_user_agent_and_quota() {
+    let server = TestServer::start(concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "SUBSCRIPTION-USERINFO: upload=7; total=100\r\n",
+        "Content-Length: 9\r\n",
+        "Connection: close\r\n\r\n",
+        "vless://x"
+    ));
+    let got = super::get(&server.url("/sub.txt"), &server.resolved()).expect("fetches");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"vless://x");
+    assert_eq!(
+        got.userinfo.as_deref(),
+        Some("upload=7; total=100"),
+        "the quota header is picked up case-insensitively"
     );
-
-    let raw = b"HTTP/1.1 200 OK\r\n\r\nplain";
-    let parsed = super::parse_response(raw).expect("plain parses");
-    assert_eq!(parsed.body, b"plain");
-
+    assert_eq!(got.location, None);
+    let seen = server.saw();
+    assert_eq!(seen.len(), 1, "one request: {seen:?}");
     assert!(
-        super::parse_response(b"garbage").is_err(),
-        "no head, no response"
+        seen[0].starts_with("GET /sub.txt HTTP/1.1\r\n"),
+        "an HTTP/1.1 GET went out: {:?}",
+        seen[0]
+    );
+    assert!(
+        seen[0].to_ascii_lowercase().contains(&format!(
+            "user-agent: {}",
+            super::user_agent_header().to_ascii_lowercase()
+        )),
+        "the ManyProxy UA went out: {:?}",
+        seen[0]
     );
 }
 
-/// The request target keeps the query and defaults the path.
+/// The transport follows nothing itself: a 302 comes back as a redirect the
+/// loop above resolves, and a non-2xx status is said with its code.
 #[test]
-fn http_url() {
-    let url = super::HttpUrl::parse("http://example.com:8080/a/b?x=1#frag").expect("parses");
-    assert_eq!(url.authority, "example.com:8080");
-    assert_eq!(url.port, 8080);
-    assert_eq!(url.target(), "/a/b?x=1");
-    let url = super::HttpUrl::parse("http://example.com").expect("parses");
-    assert_eq!(url.port, 80);
-    assert_eq!(url.target(), "/");
-    let url = super::HttpUrl::parse("http://[::1]:9000/sub").expect("parses");
-    assert_eq!(url.port, 9000);
-    assert_eq!(url.authority, "[::1]:9000");
-    assert!(super::HttpUrl::parse("ftp://example.com/x").is_none());
-    assert!(super::HttpUrl::parse("http://").is_none());
+fn transport_returns_redirect_and_status_untouched() {
+    let redirect = TestServer::start(
+        "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let got = super::get(&redirect.url("/a"), &redirect.resolved()).expect("redirect parses");
+    assert_eq!(got.status, 302);
+    assert_eq!(got.location.as_deref(), Some("/next"));
+
+    let missing = TestServer::start(
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let got = super::get(&missing.url("/a"), &missing.resolved()).expect("status parses");
+    assert_eq!(got.status, 404);
+}
+
+/// A body bigger than `SUBSCRIPTION_MAX_BYTES` is refused, not buffered: the
+/// server really sends the overlarge body and the transport stops at the cap.
+#[test]
+fn transport_refuses_oversized_body() {
+    let big = manyproxy_core::SUBSCRIPTION_MAX_BYTES + 1024;
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {big}\r\nConnection: close\r\n\r\n");
+    let mut reply = head.into_bytes();
+    reply.extend(std::iter::repeat_n(b'a', big));
+    let server = TestServer::start(reply);
+    let error =
+        super::get(&server.url("/big"), &server.resolved()).expect_err("over the cap is refused");
+    assert!(error.message().contains("too large"), "{}", error.message());
+}
+
+/// No address to dial is the fetch's own error, said before any socket.
+#[test]
+fn transport_without_an_address_is_the_no_address_error() {
+    let server =
+        TestServer::start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let error = super::get(&server.url("/a"), &[]).expect_err("no address");
+    assert!(
+        error.message().contains("no address"),
+        "{}",
+        error.message()
+    );
+}
+
+/// The pinned resolver dials the policy's addresses, not a fresh lookup: the
+/// port comes from the URL, the IP from the validated set.
+#[test]
+fn pinned_resolver_dials_the_validated_address_and_port() {
+    use std::sync::Arc;
+    let resolver = super::PinnedResolver {
+        resolved: Arc::new(std::sync::Mutex::new(vec!["192.0.2.10"
+            .parse()
+            .expect("ip parses")])),
+    };
+    let config = ureq::config::Config::default();
+    let timeout = ureq::unversioned::transport::NextTimeout::default();
+    let uri: ureq::http::Uri = "https://example.com:8443/sub".parse().expect("parses");
+    let addrs = ureq::unversioned::resolver::Resolver::resolve(&resolver, &uri, &config, timeout)
+        .expect("the validated address");
+    assert_eq!(
+        addrs.to_vec(),
+        vec![std::net::SocketAddr::new(
+            "192.0.2.10".parse().expect("ip parses"),
+            8443
+        )]
+    );
+
+    let uri: ureq::http::Uri = "https://example.com/sub".parse().expect("parses");
+    let addrs = ureq::unversioned::resolver::Resolver::resolve(&resolver, &uri, &config, timeout)
+        .expect("the default https port");
+    assert_eq!(addrs[0].port(), 443);
+}
+
+/// An empty pinned set is a refusal, so a hop can never dial blind.
+#[test]
+fn pinned_resolver_with_no_addresses_refuses() {
+    use std::sync::Arc;
+    let resolver = super::PinnedResolver {
+        resolved: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let config = ureq::config::Config::default();
+    let timeout = ureq::unversioned::transport::NextTimeout::default();
+    let uri: ureq::http::Uri = "http://example.com/".parse().expect("parses");
+    let error = ureq::unversioned::resolver::Resolver::resolve(&resolver, &uri, &config, timeout)
+        .expect_err("no addresses");
+    assert!(matches!(error, ureq::Error::HostNotFound), "{error:?}");
 }

@@ -1,5 +1,6 @@
 //! The HTTP fetch layer. Lives in the UI crate because its transport is
-//! `std`'s; the policy and the version rules stay in `manyproxy_core`.
+//! `ureq` (rustls for `https`, plain TCP for `http`); the policy and the
+//! version rules stay in `manyproxy_core`.
 
 mod fetch;
 
