@@ -2104,14 +2104,32 @@ fn every_chord_reaches_the_same_state_as_its_click_path() {
         driven.push(verb.id);
     }
     // The copy verbs' effect is the status line and the clipboard, which
-    // the digest leaves out. Both routes say the same line: read it on each
-    // before anything else can clear it.
+    // the digest leaves out. Both routes say the same line and write the
+    // bind-only URL (never any secret material from `params`) to the board.
+    let canary_store = || {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        store
+            .add(manyproxy_core::NewConfig {
+                name: "Alpha".to_owned(),
+                protocol: "shadowsocks".to_owned(),
+                params: Secret::new(
+                    r#"{"type":"shadowsocks","server":"203.0.113.7","server_port":8388,"method":"aes-128-gcm","password":"CANARY-COPY-SECRET-7766"}"#,
+                ),
+                group: "work".to_owned(),
+                bind_ip: "127.0.0.1".to_owned(),
+                port: "10801".to_owned(),
+            })
+            .expect("the row adds");
+        store
+    };
     for id in ["copy-socks", "copy-http", "copy-both"] {
         let verb = verbs::VERBS
             .iter()
             .find(|verb| verb.id == id)
             .expect("a copy verb");
-        let mut by_row = Harness::new(library());
+        let board = rune::clipboard::memory();
+        let mut by_row = Harness::new(canary_store());
+        by_row.rt.use_clipboard(&board);
         by_row.load();
         select_first(&mut by_row);
         by_row.rt.key(ctrl('k'));
@@ -2123,9 +2141,28 @@ fn every_chord_reaches_the_same_state_as_its_click_path() {
             Some("Copied Alpha's URL"),
             "{id}: the palette row says what it copied"
         );
+        let copied = board
+            .text()
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        let expected = match id {
+            "copy-socks" => "socks5://127.0.0.1:10801".to_owned(),
+            "copy-http" => "http://127.0.0.1:10801".to_owned(),
+            _ => "socks5://127.0.0.1:10801\nhttp://127.0.0.1:10801".to_owned(),
+        };
+        assert_eq!(
+            copied, expected,
+            "{id}: the board holds the bind-only URL, never secret material"
+        );
+        assert!(
+            !copied.contains("CANARY-COPY-SECRET-7766") && !copied.contains("8388"),
+            "{id}: no credential leaked onto the clipboard: {copied}"
+        );
         // Ctrl+U is the one copy chord; it copies the SOCKS URL.
         if id == "copy-socks" {
-            let mut by_key = Harness::new(library());
+            let key_board = rune::clipboard::memory();
+            let mut by_key = Harness::new(canary_store());
+            by_key.rt.use_clipboard(&key_board);
             by_key.load();
             select_first(&mut by_key);
             by_key.rt.key(chord_of(verb));
@@ -2134,6 +2171,11 @@ fn every_chord_reaches_the_same_state_as_its_click_path() {
                 notice_text(&by_key.rt).as_deref(),
                 row_line.as_deref(),
                 "{id}: the chord says the same"
+            );
+            assert_eq!(
+                key_board.text().map(|text| text.to_string()).as_deref(),
+                Some("socks5://127.0.0.1:10801"),
+                "{id}: the chord writes the same bind-only URL"
             );
         }
     }
@@ -2242,4 +2284,137 @@ impl Harness {
     fn stored_text_size(&mut self) -> u32 {
         self.store().text_size().percent()
     }
+}
+
+/// Old `tests/library.rs` (`action_table_is_the_single_source`): `verbs::VERBS`
+/// is the one source of truth. Every verb id is unique, every non-empty chord
+/// parses cleanly, and no two verbs bind the same parsed chord.
+#[test]
+fn no_verb_id_or_chord_is_duplicated() {
+    let mut ids = std::collections::HashSet::new();
+    let mut chords = std::collections::HashSet::new();
+    for verb in verbs::VERBS {
+        assert!(
+            ids.insert(verb.id),
+            "duplicate verb id `{}` in verbs::VERBS",
+            verb.id
+        );
+        if !verb.chord.is_empty() {
+            let parsed = verb.parsed().unwrap_or_else(|| {
+                panic!("verb `{}` has unparseable chord `{}`", verb.id, verb.chord)
+            });
+            assert!(
+                chords.insert(parsed),
+                "duplicate chord `{}` (verb `{}`) in verbs::VERBS",
+                verb.chord,
+                verb.id
+            );
+        }
+    }
+    assert!(!ids.is_empty(), "verbs::VERBS is non-empty");
+}
+
+/// New: every icon-only button (a `button` with no text child) across the
+/// shell, inspector, console, and column sheet carries a non-empty accessible
+/// name in the runtime's a11y tree.
+#[test]
+fn every_icon_only_control_has_an_accessible_name() {
+    fn check_buttons(node: &serde_json::Value, scene: &str, checked: &mut usize) {
+        if node.get("role").and_then(serde_json::Value::as_str) == Some("button") {
+            let has_text = node
+                .get("children")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|children| {
+                    children.iter().any(|child| {
+                        matches!(
+                            child.get("role").and_then(serde_json::Value::as_str),
+                            Some("text") | Some("label") | Some("text_run")
+                        ) || child
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|v| !v.trim().is_empty())
+                    })
+                });
+            if !has_text {
+                *checked += 1;
+                let key = node
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("<unkeyed>");
+                let name = node
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                assert!(
+                    !name.trim().is_empty(),
+                    "{scene}: icon-only button `{key}` has no accessible name: {node}"
+                );
+            }
+        }
+        if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+            for child in children {
+                check_buttons(child, scene, checked);
+            }
+        }
+    }
+
+    let mut total = 0usize;
+
+    // 1. Shell + table (row reserve icon buttons, engine bar `?`).
+    {
+        let mut h = Harness::new(library());
+        h.load();
+        h.click("row-1");
+        h.frame();
+        let json = h.rt.accessibility_json();
+        check_buttons(&json, "shell", &mut total);
+    }
+
+    // 2. Inspector (copy-socks, copy-http icon buttons).
+    {
+        let mut h = Harness::new(library());
+        h.load();
+        h.click("row-1");
+        h.rt.update(|app, _| app.inspector.set_open(true));
+        for _ in 0..30 {
+            h.frame();
+        }
+        let json = h.rt.accessibility_json();
+        check_buttons(&json, "inspector", &mut total);
+    }
+
+    // 3. Console open on Connections (the destination buttons there carry text).
+    {
+        let mut h = Harness::new(library());
+        h.load();
+        h.click("row-1");
+        h.rt.update(|app, _| {
+            app.engine = Engine::Ready;
+            app.console_open = true;
+            app.console_scope = ConsoleScope::All;
+            app.console_tab = ConsoleTab::Connections;
+        });
+        for _ in 0..30 {
+            h.frame();
+        }
+        let json = h.rt.accessibility_json();
+        check_buttons(&json, "console", &mut total);
+    }
+
+    // 4. Column sheet (per-column Move up / Move down icon buttons).
+    {
+        let mut h = Harness::new(library());
+        h.load();
+        h.click("columns-action");
+        for _ in 0..30 {
+            h.frame();
+        }
+        let json = h.rt.accessibility_json();
+        check_buttons(&json, "column-sheet", &mut total);
+    }
+
+    assert!(
+        total >= 10,
+        "expected at least 10 icon-only buttons audited across shell/inspector/console/sheet, got {total}"
+    );
 }

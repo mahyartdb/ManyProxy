@@ -156,7 +156,7 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             .min_h(0.0)
             .child(crate::settings::page(app, kit, overlays));
     }
-    if app.rows.is_empty() && app.now.is_some() {
+    if app.rows.is_empty() && app.now.is_some() && !app.load_failed {
         return col()
             .key("main")
             .w_full()

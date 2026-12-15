@@ -141,6 +141,15 @@ fn ctrl_digit(digit: char) -> KeyEvent {
     }
 }
 
+/// The status line's text, where the acting row's name is spoken.
+fn status_line(rt: &Runtime<App>) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("status-line") && !e.exiting)
+        .and_then(|e| e.text)
+        .unwrap_or_default()
+}
+
 /// One selected, serving row with live health, history, traffic and logs.
 fn serving_row(rt: &mut Runtime<App>) {
     rt.update(|app, _| {
@@ -495,6 +504,16 @@ fn render_inspector_identity() {
     assert_eq!(field_value(&rt, "route-upstream"), "No upstream");
     assert_eq!(field_value(&rt, "route-auto-start"), "On");
     assert_eq!(text_of(&rt, "source-label"), "Manual");
+    // The header names the row it acts on: the status line beside the
+    // inspector carries the acting row's own name (selection_text), and the
+    // inspector's fields are that row's, not another's.
+    let acting = rt.state.rows[0].name.clone();
+    assert_eq!(status_line(&rt), format!("{acting} · Serving"));
+    // Switch the acting row: the identity follows the selection.
+    let second = rt.state.rows[1].id.clone();
+    rt.update(|app, _| app.select_config(&second));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(status_line(&rt), "Frankfurt relay · Stopped");
 }
 
 #[test]
@@ -675,23 +694,27 @@ fn only_auto_start_carries_the_state_note() {
 
 #[test]
 fn the_endpoint_is_pinned_and_inside_the_inspector_on_the_first_frame() {
-    for dark in [true, false] {
-        let mut rt = runtime_at((1200.0, 800.0), dark);
-        serving_row(&mut rt);
-        let inspector = element(&rt, "inspector").rect;
-        let endpoint = element(&rt, "inspector-endpoint").rect;
-        assert!(
-            endpoint[0] >= inspector[0] - 0.5
-                && endpoint[1] >= inspector[1] - 0.5
-                && endpoint[0] + endpoint[2] <= inspector[0] + inspector[2] + 0.5
-                && endpoint[1] + endpoint[3] <= inspector[1] + inspector[3] + 0.5,
-            "the endpoint is inside the inspector: {endpoint:?} in {inspector:?}"
-        );
-        let sections = element(&rt, "inspector-sections").rect;
-        assert!(
-            endpoint[1] + endpoint[3] <= sections[1] + 0.5,
-            "the endpoint stands above the scroll, not in it"
-        );
+    // The contract's size, and the window's minimum: the endpoint stays
+    // pinned and inside the inspector at both.
+    for size in [(1200.0, 800.0), (1100.0, 640.0)] {
+        for dark in [true, false] {
+            let mut rt = runtime_at(size, dark);
+            serving_row(&mut rt);
+            let inspector = element(&rt, "inspector").rect;
+            let endpoint = element(&rt, "inspector-endpoint").rect;
+            assert!(
+                endpoint[0] >= inspector[0] - 0.5
+                    && endpoint[1] >= inspector[1] - 0.5
+                    && endpoint[0] + endpoint[2] <= inspector[0] + inspector[2] + 0.5
+                    && endpoint[1] + endpoint[3] <= inspector[1] + inspector[3] + 0.5,
+                "the endpoint is inside the inspector: {endpoint:?} in {inspector:?}"
+            );
+            let sections = element(&rt, "inspector-sections").rect;
+            assert!(
+                endpoint[1] + endpoint[3] <= sections[1] + 0.5,
+                "the endpoint stands above the scroll, not in it"
+            );
+        }
     }
 }
 
@@ -854,4 +877,83 @@ fn the_inspector_takes_width_and_the_engine_bar_does_not_move() {
         "opening takes width from the table again"
     );
     assert_eq!(table_open[3], table_before[3], "and no height");
+}
+
+/// New: the sections scroll reaches its last section, and reopening starts
+/// clamped at the top. The scroll is a viewport the user drives; its clamp
+/// is what keeps the first frame honest after a deep scroll.
+#[test]
+fn inspector_body_scrolls_to_reach_below_fold_sections() {
+    let mut rt = runtime_at((1100.0, 640.0), true);
+    serving_row(&mut rt);
+    let viewport = element(&rt, "inspector-sections").rect;
+
+    // The last section starts below the fold at the minimum height: the
+    // source section is the last one built.
+    let last = element(&rt, "inspector-source").rect;
+    assert!(
+        last[1] + last[3] > viewport[1] + viewport[3],
+        "the last section is below the fold before the scroll: {last:?} in {viewport:?}"
+    );
+
+    // Scroll the body to its bottom: the last section comes inside.
+    reveal_bottom(&mut rt);
+    let viewport = element(&rt, "inspector-sections").rect;
+    let last = element(&rt, "inspector-source").rect;
+    assert!(
+        last[1] + last[3] <= viewport[1] + viewport[3] + 0.5,
+        "the last section is inside the viewport at the bottom: {last:?} in {viewport:?}"
+    );
+    assert!(
+        last[1] >= viewport[1] - 0.5,
+        "and its top has not been scrolled past the top edge: {last:?} in {viewport:?}"
+    );
+
+    // Rebuilding from a fresh state clamps at the top: the first section's
+    // top edge is at the viewport's, never partway down.
+    let mut rt = runtime_at((1100.0, 640.0), true);
+    serving_row(&mut rt);
+    let viewport = element(&rt, "inspector-sections").rect;
+    let first = element(&rt, "inspector-health").rect;
+    assert!(
+        (first[1] - viewport[1]).abs() <= 1.0,
+        "a fresh open clamps at the top: {first:?} in {viewport:?}"
+    );
+}
+
+/// Old `tests/inspector.rs`: the endpoint's Copy buttons put the row's own
+/// URLs on the clipboard, in full, bind-only.
+#[test]
+fn t06_endpoint_copy_copies_the_rows_urls() {
+    let mut rt = runtime_at((1200.0, 800.0), true);
+    serving_row(&mut rt);
+    // The pane's opening spring runs out, so the buttons sit at their final
+    // rects before a press.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+
+    let press = |rt: &mut Runtime<App>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is built"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+    press(&mut rt, "copy-socks");
+    assert_eq!(
+        board.text().map(|text| text.to_string()).as_deref(),
+        Some("socks5://127.0.0.1:10801"),
+        "copy-socks puts the SOCKS URL on the board"
+    );
+    press(&mut rt, "copy-http");
+    assert_eq!(
+        board.text().map(|text| text.to_string()).as_deref(),
+        Some("http://127.0.0.1:10801"),
+        "copy-http puts the HTTP URL on the board"
+    );
 }

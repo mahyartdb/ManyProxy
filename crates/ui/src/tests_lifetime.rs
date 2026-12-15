@@ -698,6 +698,203 @@ fn the_quit_job_stops_everything_and_clears_the_snapshot() {
     }
 }
 
+// --- The clean-exit mark ----------------------------------------------------
+
+/// The file store's own folder, unique per test, for the tests that prove
+/// what a quit writes beside the library. The suite's stores are in memory;
+/// these two need a real directory to read.
+fn file_store(base: &str) -> (Store, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("manyproxy-t84-{base}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the temp folder is made");
+    let path = dir.join("library.db");
+    let store = Store::open_file(&path).expect("the file store opens");
+    (store, dir)
+}
+
+/// Old `t84_clean_quit_flags_last_clean_exit`: the full quit path — the
+/// worker stops every endpoint, writes the snapshot and, all engines
+/// stopped clean, marks the session's exit as orderly. The mark lives in
+/// the store's meta: the old `running.marker` sibling file is gone, and
+/// nothing writes a file for this.
+#[test]
+fn t84_clean_quit_flags_last_clean_exit() {
+    let (mut store, dir) = file_store("quit");
+    store
+        .add(NewConfig {
+            name: "Solo".to_owned(),
+            protocol: "shadowsocks".to_owned(),
+            params: Secret::new(SS_PARAMS),
+            group: "default".to_owned(),
+            bind_ip: "127.0.0.1".to_owned(),
+            port: "10891".to_owned(),
+        })
+        .expect("the row adds");
+    let rows = store.list().expect("rows");
+    for row in &rows {
+        store.set_enabled(&row.id, true).expect("flag sets");
+    }
+    let (mut worker, _) = worker_over(store);
+    let row = rows[0].clone();
+    worker
+        .engine
+        .start_one_confirmed(&row)
+        .expect("the fake starts the row");
+    assert_eq!(worker.engine.running_count(), 1);
+
+    let Msg::Quitting { serving: left } = worker.exec(Job::Quit) else {
+        panic!("the quit replies as one");
+    };
+    assert!(left.is_empty(), "every endpoint stopped: {left:?}");
+    let held = worker
+        .library
+        .as_ref()
+        .and_then(|library| library.as_ref().ok())
+        .expect("the library is open");
+    assert!(
+        held.last_clean_exit(),
+        "an orderly quit marks the exit clean"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Old `t84_boot_assumes_dirty_until_quits_cleanly`: a store with no meta
+/// yet — a fresh install, a legacy library — reads as unclean, so a boot
+/// after it never trusts a snapshot it finds.
+#[test]
+fn t84_boot_assumes_dirty_until_quits_cleanly() {
+    let store = Store::open_in_memory().expect("in-memory store opens");
+    assert!(
+        !store.last_clean_exit(),
+        "no meta at all is an unclean exit, never a clean one"
+    );
+}
+
+/// Old `t84_unclean_boot_with_running_snapshot_toasts_once`: the mark says
+/// the last exit was not orderly and the snapshot still names configs, so
+/// the first list's reply carries the count and the window raises exactly
+/// one warning toast. A later list carries none: the notice is per-boot,
+/// never persisted.
+#[test]
+fn t84_unclean_boot_with_running_snapshot_toasts_once() {
+    let mut store = library();
+    store.set_restore_running(true).expect("opt-in writes");
+    // No clean-exit mark was ever written by this store: the boot reads it
+    // dirty, as a kill or crash leaves it.
+    let rows = store.list().expect("rows");
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    store.save_running_snapshot(&ids).expect("snapshot writes");
+    let (mut worker, _) = worker_over(store);
+    let Msg::Rows(first) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    assert_eq!(
+        first.unclean_exit_snapshot,
+        Some(ids.len()),
+        "the first reply carries the snapshot's count"
+    );
+
+    // The window shows it once, as one warning toast.
+    let (mut rt, _) = bare((1100.0, 720.0));
+    rt.update_if(|app, tx| apply(app, tx, Msg::Rows(first)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.toasts.len(),
+        1,
+        "exactly one unclean-exit toast: {}",
+        rt.state.toasts.len()
+    );
+    let toast = rt.state.toasts.entries()[0].options.clone();
+    assert_eq!(toast.key.as_deref(), Some("unclean-exit"));
+    assert!(
+        toast.message.contains(&ids.len().to_string()),
+        "the count is named: {}",
+        toast.message
+    );
+
+    // The second list carries no notice: per-boot, never again this boot.
+    let Msg::Rows(later) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    assert_eq!(
+        later.unclean_exit_snapshot, None,
+        "a later list never raises the notice again"
+    );
+    rt.update_if(|app, tx| apply(app, tx, Msg::Rows(later)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.toasts.len(),
+        1,
+        "and the window still shows the one toast"
+    );
+}
+
+/// Old `t84_clean_boot_never_toasts_even_with_snapshot`: the last exit was
+/// an orderly one, so a snapshot it left (a quit writes an empty one, but
+/// any marks the next boot tolerates) raises nothing.
+#[test]
+fn t84_clean_boot_never_toasts_even_with_snapshot() {
+    let mut store = library();
+    store.set_restore_running(true).expect("opt-in writes");
+    store.set_last_clean_exit(true).expect("the mark sets");
+    let rows = store.list().expect("rows");
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    store.save_running_snapshot(&ids).expect("snapshot writes");
+    let (mut worker, _) = worker_over(store);
+    let Msg::Rows(first) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    assert_eq!(
+        first.unclean_exit_snapshot, None,
+        "a clean exit names nothing to be warned about"
+    );
+    let (mut rt, _) = bare((1100.0, 720.0));
+    rt.update_if(|app, tx| apply(app, tx, Msg::Rows(first)));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.toasts.is_empty(),
+        "no toast after a clean exit: {:?}",
+        rt.state
+            .toasts
+            .entries()
+            .iter()
+            .map(|e| e.options.message.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Old `t84_no_marker_file_ever_written`: the mark and the snapshot live in
+/// the store's meta, so a quit and a boot leave no `running.marker` beside
+/// the library — the store replaced the file.
+#[test]
+fn t84_no_marker_file_ever_written() {
+    let (mut store, dir) = file_store("marker");
+    let rows = store.list().expect("rows");
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    store.save_running_snapshot(&ids).expect("snapshot writes");
+    store.set_last_clean_exit(false).expect("the mark sets");
+    let (mut worker, _) = worker_over(store);
+    let Msg::Rows(_) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    let _ = worker.exec(Job::Quit);
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the folder reads")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !left.iter().any(|name| name.contains("marker")),
+        "no marker file beside the library: {left:?}"
+    );
+    assert_eq!(
+        left.iter().filter(|name| name.ends_with(".db")).count(),
+        1,
+        "the library file is all there is: {left:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// New: a second launch focuses the first. The kit's single instance
 /// cannot be driven headless, so the function that handles the second
 /// launch's signal is tested, and the real second launch is unverified.

@@ -2,13 +2,12 @@
 //! the batch bar's completed verbs.
 
 use super::*;
-use batch_tests::{click_with, focused_row, selected_rows};
+use batch_tests::{click_with, focused_row, press, selected_rows};
 use manyproxy_core::{
     FilterQuery, LatencyBucket, LatencyFacet, LibraryScope, PortPredicate, Secret, StatusFacet,
     Subscription,
 };
 use rune::Key;
-
 fn row_count(rt: &Runtime<App>) -> usize {
     rt.elements()
         .into_iter()
@@ -683,6 +682,516 @@ fn delete_confirms_naming_the_count_and_the_rows() {
     assert!(status.contains("Deleted 2"), "{status}");
     assert!(status.contains("Alpha"), "{status}");
     assert!(status.contains("Gamma"), "{status}");
+}
+
+/// One row's latency as core's facet reads it: the UI has no latency mirror
+/// yet (`App::visible_ids` feeds the query an empty map), so the facet's
+/// inclusivity is asserted on the query's own evaluator against the exact
+/// bucket boundaries, and the menu is asserted to reach it.
+#[test]
+fn t05_latency_facet_filters_inclusively_and_composes() {
+    for (bucket, edge) in [
+        (LatencyBucket::Ms100, 100),
+        (LatencyBucket::Ms300, 300),
+        (LatencyBucket::Ms1000, 1000),
+    ] {
+        let facet = LatencyFacet {
+            bucket,
+            include_unprobed: true,
+        };
+        assert!(facet.matches(Some(edge)), "{edge} ms is inside {bucket:?}");
+        assert!(
+            !facet.matches(Some(edge + 1)),
+            "{} ms is outside {bucket:?}",
+            edge + 1
+        );
+    }
+
+    // The menu drives the same facet into the app's query.
+    let mut h = seeded(fifty());
+    h.click("filter-menu");
+    h.click("latency-1000");
+    assert_eq!(
+        h.rt.state.query.latency,
+        LatencyFacet {
+            bucket: LatencyBucket::Ms1000,
+            include_unprobed: true,
+        },
+        "the menu sets the bucket and leaves unprobed rows in"
+    );
+    assert!(
+        h.rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("latency-1000")
+                && a11y_state(&h.rt, "latency-1000", "checked")),
+        "the menu marks the chosen bucket checked"
+    );
+    assert!(
+        !a11y_state(&h.rt, "latency-300", "checked"),
+        "and only that bucket"
+    );
+    assert_eq!(
+        filter_count(&h.rt),
+        "50 of 50",
+        "no row is probed, and unprobed rows stay while the toggle is on"
+    );
+
+    // It composes with a port facet from the same menu: AND across sets.
+    h.click("port-12007");
+    assert_eq!(
+        h.rt.state.query.port,
+        Some(PortPredicate {
+            lo: 12007,
+            hi: 12007
+        })
+    );
+    assert_eq!(h.rt.state.visible, ["cfg-07".to_owned()]);
+    assert_eq!(filter_count(&h.rt), "1 of 50");
+    assert_eq!(
+        h.rt.state.query.latency.bucket,
+        LatencyBucket::Ms1000,
+        "the port item left the latency facet alone"
+    );
+
+    // Any releases only the latency dimension; the port facet stays.
+    h.click("latency-any");
+    assert_eq!(
+        h.rt.state.query.latency,
+        LatencyFacet::default(),
+        "Any is the default facet, so it reads as no latency filter"
+    );
+    assert_eq!(
+        h.rt.state.query.port,
+        Some(PortPredicate {
+            lo: 12007,
+            hi: 12007
+        }),
+        "the port facet stayed"
+    );
+    assert_eq!(filter_count(&h.rt), "1 of 50");
+}
+
+/// The old debounce is gone by code: `on_change` applies the query on every
+/// keystroke (`filters.rs` `search_changed`), so a fast burst lands the final
+/// text's result without waiting for a timer.
+#[test]
+fn search_applies_on_every_change_and_a_burst_lands_once() {
+    let mut h = seeded(fifty());
+    focus_search(&mut h.rt);
+    // A burst sent with no frame between its keys, as a fast typist or a
+    // paste-like run of events arrives: nothing may wait for a timer.
+    for ch in "Configuration 3".chars() {
+        h.rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+    }
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        h.rt.state.query.search, "Configuration 3",
+        "the query is the final text, not the first key's"
+    );
+    // 03 and 30..39: the whole set, narrowed on the frame the burst landed.
+    let expected: Vec<String> = (1..=50)
+        .filter(|i| format!("Configuration {i:02}").contains("Configuration 3"))
+        .map(|i| format!("cfg-{i:02}"))
+        .collect();
+    assert_eq!(
+        h.rt.state.visible, expected,
+        "visible is the final text's set"
+    );
+    assert_eq!(
+        row_count(&h.rt),
+        expected.len(),
+        "the tree narrowed with it"
+    );
+    assert_eq!(filter_count(&h.rt), format!("{} of 50", expected.len()));
+
+    // One more key applies at once too: 33 alone.
+    let commits = h.rt.stats.commits;
+    h.rt.key(KeyEvent {
+        key: Key::Text("3".to_string()),
+        mods: Mods::default(),
+    });
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(h.rt.state.query.search, "Configuration 33");
+    assert_eq!(h.rt.state.visible, ["cfg-33".to_owned()]);
+    assert!(
+        h.rt.stats.commits > commits,
+        "the frame painted the new set"
+    );
+    assert_eq!(row_count(&h.rt), 1);
+    assert_eq!(filter_count(&h.rt), "1 of 50");
+}
+
+/// Return submits the field (`on_submit`) and the field's Clear button
+/// empties it, both without the debounce the old suite waited on.
+#[test]
+fn enter_and_clear_apply_immediately() {
+    let mut h = seeded(fifty());
+    focus_search(&mut h.rt);
+    type_text(&mut h.rt, "Configuration 07");
+    assert_eq!(h.rt.state.visible.len(), 1);
+
+    // Clear the query back to empty on the field itself, then submit Enter.
+    for _ in 0..16 {
+        h.rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        h.rt.frame(1.0 / 60.0);
+    }
+    assert!(h.rt.state.search_edit.text.is_empty());
+    assert_eq!(h.rt.state.visible.len(), 50, "backspace applied as it went");
+
+    type_text(&mut h.rt, "Configuration 08");
+    h.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        h.rt.state.query.search, "Configuration 08",
+        "Enter applied the field's text"
+    );
+    assert_eq!(h.rt.state.visible, ["cfg-08".to_owned()]);
+
+    // The field's own Clear button empties the search at once. The kit keys
+    // it `action` inside the field's box.
+    let clear =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("action")
+                    && e.label.as_deref() == Some("Clear")
+                    && e.path.contains("filter-search")
+            })
+            .expect("the search field carries a Clear button");
+    let (x, y) = (
+        clear.rect[0] + clear.rect[2] * 0.5,
+        clear.rect[1] + clear.rect[3] * 0.5,
+    );
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert!(
+        h.rt.state.search_edit.text.is_empty(),
+        "the Clear button emptied the field"
+    );
+    assert_eq!(h.rt.state.query.search, "", "and the query with it");
+    assert_eq!(h.rt.state.visible.len(), 50, "the rows came back");
+}
+
+#[test]
+fn t77_sort_composes_with_facets_and_port_filter() {
+    let row = |id: &str, name: &str, protocol: &str, port: u16| ProxyConfig {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        protocol: protocol.to_owned(),
+        params: Secret::default(),
+        group: "work".to_owned(),
+        enabled: true,
+        bind_ip: "127.0.0.1".to_owned(),
+        port,
+        subscription_id: None,
+        identity_key: None,
+        preset_id: None,
+    };
+    // Out of name order, spanning both sides of the port range and two protocols.
+    let mut h = seeded(vec![
+        row("1", "Zulu", "vless", 1085),
+        row("2", "Alpha", "vless", 1080),
+        row("3", "Mike", "vless", 1099),
+        row("4", "Bravo", "vless", 1100),
+        row("5", "Charlie", "shadowsocks", 1090),
+        row("6", "Delta", "vless", 1079),
+    ]);
+    let (x, y) = header_centre(&h.rt, "name");
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    h.click("filter-protocol");
+    h.click("protocol-vless");
+    h.rt.update(|app, _| {
+        app.query.set_search("port=1080:1099");
+        app.search_edit.text = "port=1080:1099".to_owned();
+        app.sync();
+    });
+    h.frame();
+
+    let query = &h.rt.state.query;
+    assert_eq!(query.port, Some(PortPredicate { lo: 1080, hi: 1099 }));
+    assert!(query.protocols.contains("vless"));
+    // 2 Alpha 1080, 3 Mike 1099 and 1 Zulu 1085 pass all three; 4 sits above
+    // the port ceiling, 6 below its floor, and 5 is shadowsocks. Name
+    // ascending over those is Alpha, Mike, Zulu.
+    assert_eq!(
+        h.rt.state.visible,
+        ["2".to_owned(), "3".to_owned(), "1".to_owned()],
+        "narrowed by protocol and port range, and still sorted ascending by Name"
+    );
+    assert_eq!(filter_count(&h.rt), "3 of 6");
+    assert_eq!(row_count(&h.rt), 3, "the tree shows only the composed set");
+    let visible_names: Vec<String> =
+        h.rt.state
+            .visible
+            .iter()
+            .map(|id| {
+                h.rt.state
+                    .rows
+                    .iter()
+                    .find(|row| &row.id == id)
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect();
+    assert_eq!(visible_names, ["Alpha", "Mike", "Zulu"]);
+
+    // Each cut is real: without the port token the vless set is larger and
+    // still sorted, and the store order (Zulu first) never leaks through.
+    h.rt.update(|app, _| {
+        app.query.set_search("");
+        app.search_edit.text = String::new();
+        app.sync();
+    });
+    h.frame();
+    assert_eq!(
+        h.rt.state.sorted,
+        [
+            "2".to_owned(),
+            "4".to_owned(),
+            "5".to_owned(),
+            "6".to_owned(),
+            "3".to_owned(),
+            "1".to_owned()
+        ],
+        "all six rows remain sorted ascending by Name (Alpha, Bravo, Charlie, Delta, Mike, Zulu)"
+    );
+    assert_eq!(
+        h.rt.state.visible,
+        [
+            "2".to_owned(),
+            "4".to_owned(),
+            "6".to_owned(),
+            "3".to_owned(),
+            "1".to_owned()
+        ],
+        "vless alone: Alpha, Bravo, Delta, Mike, Zulu in name order"
+    );
+    assert_eq!(h.rt.state.table.sort().map(|(c, _)| c), Some("name"));
+}
+
+#[test]
+fn thousand_rows_render_filter_and_scroll() {
+    // 1,000 rows with 20 sitting inside port=1080:1099 (every 50th row) and
+    // the rest outside it, so both search and the port-range filter have real
+    // non-empty hits at scale.
+    let rows: Vec<ProxyConfig> = (1..=1000)
+        .map(|i| ProxyConfig {
+            id: format!("cfg-{i:04}"),
+            name: format!("Configuration {i:04}"),
+            protocol: if i % 2 == 0 { "vless" } else { "shadowsocks" }.to_owned(),
+            params: Secret::default(),
+            group: if i % 3 == 0 { "work" } else { "personal" }.to_owned(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_owned(),
+            port: if i % 50 == 0 {
+                1080 + (i / 50 - 1) as u16
+            } else {
+                20000 + i as u16
+            },
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut h = seeded(rows);
+    h.frame();
+    assert_eq!(filter_count(&h.rt), "1000 of 1000");
+    assert!(row_count(&h.rt) > 0, "the virtual table mounted rows");
+    assert!(
+        row_count(&h.rt) < 100,
+        "virtualisation keeps the mount well under the whole library"
+    );
+
+    focus_search(&mut h.rt);
+    type_text(&mut h.rt, "Configuration 0999");
+    assert_eq!(h.rt.state.visible, ["cfg-0999".to_owned()]);
+    assert_eq!(filter_count(&h.rt), "1 of 1000");
+    assert_eq!(row_count(&h.rt), 1);
+
+    // Filter to port=1080:1099 through the search field: the 20 multiples of
+    // 50 (cfg-0050, cfg-0100, ..., cfg-1000) match at scale and fast.
+    h.click("filter-clear");
+    focus_search(&mut h.rt);
+    type_text(&mut h.rt, "port=1080:1099");
+    assert_eq!(
+        h.rt.state.query.port,
+        Some(PortPredicate { lo: 1080, hi: 1099 })
+    );
+    assert_eq!(
+        h.rt.state.visible.len(),
+        20,
+        "20 rows fall inside 1080:1099"
+    );
+    assert_eq!(filter_count(&h.rt), "20 of 1000");
+    assert!(h.rt.state.visible.first().map(String::as_str) == Some("cfg-0050"));
+    assert!(h.rt.state.visible.last().map(String::as_str) == Some("cfg-1000"));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs() < 10,
+        "seed, paint and two queries over 1,000 rows ran in {elapsed:?}"
+    );
+
+    // Clear back to all 1,000 rows, scroll the table to the bottom, and move
+    // the keyboard cursor to the last row with End (kit NavPolicy::list has
+    // home_end enabled).
+    h.click("filter-clear");
+    settle(&mut h.rt, 120);
+    assert_eq!(filter_count(&h.rt), "1000 of 1000");
+    h.rt.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
+    h.frame();
+    assert!(
+        h.rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("row-cfg-1000")),
+        "scrolling to the bottom mounts the 1,000th row"
+    );
+    let last =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("row-cfg-1000"))
+            .expect("row-cfg-1000 is mounted");
+    let (lx, ly) = (
+        last.rect[0] + last.rect[2] * 0.5,
+        last.rect[1] + last.rect[3] * 0.5,
+    );
+    h.rt.pointer_down(lx, ly);
+    h.rt.pointer_up(lx, ly);
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        h.rt.state.table.cursor(),
+        Some("row-cfg-1000"),
+        "clicking the scrolled-in last row puts the cursor there"
+    );
+    press(&mut h.rt, Key::Home);
+    settle(&mut h.rt, 120);
+    assert_eq!(
+        h.rt.state.table.cursor(),
+        Some("row-cfg-0001"),
+        "Home jumped back to the first row"
+    );
+    press(&mut h.rt, Key::End);
+    settle(&mut h.rt, 120);
+    assert_eq!(
+        h.rt.state.table.cursor(),
+        Some("row-cfg-1000"),
+        "End jumped to the 1,000th row"
+    );
+}
+
+/// The no-match surface is the query's, not the library's: a refresh reply
+/// landing under it — both while another source is still in flight and when
+/// the last reply triggers a reload — must not replace it with the empty plate.
+#[test]
+fn b16_search_no_matches_keeps_its_copy_while_a_refresh_is_in_flight() {
+    let mut h = Harness::new(library());
+    h.load();
+    h.rt.update(|app, _| {
+        app.query.set_search("nothing matches this");
+        app.search_edit.text = "nothing matches this".to_owned();
+        app.sync();
+    });
+    h.frame();
+    assert!(
+        h.rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("no-match") && !e.exiting),
+        "the no-match surface is up"
+    );
+
+    // Two sources are in flight; the first reply lands while the batch is
+    // still running, and the second reply triggers the final reload.
+    let subs = vec![
+        subscription("a", "Feed A", "work"),
+        subscription("b", "Feed B", "work"),
+    ];
+    h.rt.update(|app, _| {
+        app.subscriptions = subs;
+        app.refreshing.insert("a".to_owned());
+        app.refreshing.insert("b".to_owned());
+        app.sync();
+    });
+    h.frame();
+
+    let assert_no_match_painted = |rt: &Runtime<App>, stage: &str| {
+        let title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("no-match-title") && !e.exiting)
+            .and_then(|e| e.text)
+            .unwrap_or_default();
+        assert_eq!(title, "No configs match", "{stage}: no-match title painted");
+        let detail = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("no-match-detail") && !e.exiting)
+            .and_then(|e| e.text)
+            .unwrap_or_default();
+        assert!(!detail.is_empty(), "{stage}: no-match detail painted");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("no-match-clear") && !e.exiting),
+            "{stage}: no-match Clear button painted"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("first-run")),
+            "{stage}: never replaced by the first-run plate"
+        );
+    };
+
+    // First reply: source "b" is still in flight.
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::Refreshed {
+                id: "a".to_owned(),
+                label: "Feed A".to_owned(),
+                error: None,
+                outcome: Some(forms::sub::RefreshSummary::default()),
+            },
+        )
+    });
+    h.frame();
+    assert_no_match_painted(&h.rt, "mid-batch refresh");
+    assert!(h.rt.state.refreshing.contains("b"));
+
+    // Final reply: triggers Job::Load, and the reload's Msg::Rows lands.
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::Refreshed {
+                id: "b".to_owned(),
+                label: "Feed B".to_owned(),
+                error: None,
+                outcome: Some(forms::sub::RefreshSummary::default()),
+            },
+        )
+    });
+    h.run_jobs();
+    assert_no_match_painted(&h.rt, "after reload");
+    assert_eq!(
+        h.rt.state.query.search, "nothing matches this",
+        "the query survived"
+    );
 }
 
 fn subscription(id: &str, label: &str, group: &str) -> Subscription {

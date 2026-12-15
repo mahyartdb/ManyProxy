@@ -3,7 +3,7 @@
 
 use std::sync::mpsc;
 
-use manyproxy_core::{EngineController, EngineError, NewConfig, Secret};
+use manyproxy_core::{EngineController, EngineError, NewConfig, RowHealth, RowState, Secret};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
@@ -12,7 +12,7 @@ use crate::forms::{
     dialog_protocol_choices, lan_hint_for_bind as hint_for_bind, start_failure, ConfigForm,
     EditorKind, Section, ToastKind, ToastRun, ToastSpec, UNDO_SECS,
 };
-use batch_tests::{click_with, startable_library_at};
+use batch_tests::{click_with, selected_rows, startable_library_at};
 
 /// A runtime over the window's own hooks, after its first frame.
 fn runtime_at(size: (f32, f32)) -> Runtime<App> {
@@ -1607,6 +1607,31 @@ fn a_failed_commit_keeps_the_dialog_open_with_the_error_on_its_field() {
         "a refused commit sends nothing to the worker"
     );
 
+    // A garbage bind is named on the bind field before commit, the same gate
+    // the port lives under: the user fixes the field, not the store's reply.
+    // Typed, as the field's on_change marks it: the refusal shows.
+    h.rt.update(|app, _| {
+        app.form.port.replace_text("10801");
+        app.form.bind.replace_text("999.999.999.999");
+        app.form.touch("bind_ip");
+    });
+    h.frame();
+    let bind_help = texts_under(&h.rt, "config-field-bind").join(" ");
+    assert!(
+        bind_help.contains("must be an IP address or localhost")
+            && bind_help.contains("999.999.999.999"),
+        "the bind field says why, live: {bind_help}"
+    );
+    assert!(
+        a11y_state(&h.rt, "config-commit", "disabled"),
+        "and the commit cannot be sent: {}",
+        a11y_node(&h.rt, "config-commit")
+    );
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "the refused bind sends nothing to the worker"
+    );
+
     // A commit the form cannot see coming: the store refuses it. Put the port
     // back and send the commit through the worker's own path, where the store
     // is the one that says no.
@@ -1930,7 +1955,56 @@ fn add_opens_from_the_band_and_ctrl_n_and_a_landed_commit_closes_the_dialog() {
     h.click("config-cancel");
     assert!(h.rt.state.editor.is_none(), "Cancel closes it");
 
-    // Ctrl+N, the keyboard's Add.
+    // A landed add repaints the selection to the created row: whatever the
+    // set held, the reply's own `table.select` replaces it with the new row.
+    // Two rows were pre-selected; the reply leaves neither of them selected.
+    click_with(&mut h.rt, &format!("row-{tokyo}"), Mods::default());
+    let amsterdam = row_id(&h, "Amsterdam edge");
+    click_with(
+        &mut h.rt,
+        &format!("row-{amsterdam}"),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(
+        selected_rows(&h.rt).len(),
+        2,
+        "two rows are selected before the add"
+    );
+    press_key(&mut h.rt, Key::Command('n'), false);
+    settle(&mut h.rt, 120);
+    h.rt.update(|app, _| {
+        app.form.name.replace_text("Osaka edge");
+        app.form.server.replace_text("198.51.100.9");
+        app.form.server_port.replace_text("443");
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+    });
+    for _ in 0..4 {
+        h.frame();
+    }
+    h.click("config-commit");
+    let job = h.jobs.try_recv().expect("the commit went to the worker");
+    assert!(matches!(job, Job::Add { .. }), "as an add");
+    h.deliver(vec![job]);
+    settle(&mut h.rt, 120);
+    let added = h.row("Osaka edge");
+    assert_eq!(
+        h.rt.state.selected_ids(),
+        vec![added.id],
+        "the landed add repaints the selection to the created row alone"
+    );
+    assert!(
+        !h.rt.state.selected_ids().contains(&tokyo)
+            && !h.rt.state.selected_ids().contains(&amsterdam),
+        "and the pre-selected rows are out of the set"
+    );
+
+    // Ctrl+N again, the keyboard's Add, from the new selection.
     press_key(&mut h.rt, Key::Command('n'), false);
     settle(&mut h.rt, 120);
     assert!(editor_dialog(&h.rt).is_some(), "Ctrl+N opens the editor");
@@ -1939,12 +2013,12 @@ fn add_opens_from_the_band_and_ctrl_n_and_a_landed_commit_closes_the_dialog() {
     // A commit the store accepts: the dialog waits for the reply, and the
     // reply closes it with the row in the table.
     h.rt.update(|app, _| {
-        app.form.name.replace_text("Osaka edge");
-        app.form.server.replace_text("198.51.100.9");
+        app.form.name.replace_text("Kobe edge");
+        app.form.server.replace_text("198.51.100.10");
         app.form.server_port.replace_text("443");
         app.form
             .identity
-            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+            .replace_text("4b1d2f3e-9b4d-4c61-8e2f-7d5a0b9c1234");
     });
     for _ in 0..4 {
         h.frame();
@@ -1967,18 +2041,81 @@ fn add_opens_from_the_band_and_ctrl_n_and_a_landed_commit_closes_the_dialog() {
         "a successful reply closes the dialog"
     );
     assert_eq!(dialogs(&h.rt), 0, "and nothing else is open");
-    assert_eq!(h.rt.state.rows.len(), 4, "the row landed in the table");
-    let added = h.row("Osaka edge");
-    assert_eq!(added.port, 10804, "auto-assign took the next free port");
+    assert_eq!(h.rt.state.rows.len(), 5, "the row landed in the table");
+    let added = h.row("Kobe edge");
+    assert_eq!(added.port, 10805, "auto-assign took the next free port");
     assert_eq!(
         h.rt.state.toasts.entries()[0].options.message,
-        "Osaka edge added",
+        "Kobe edge added",
         "and what just happened is said"
     );
     assert_eq!(
         h.rt.state.selected_ids(),
         vec![added.id],
         "the new row is the selection"
+    );
+}
+
+/// Old `f12`: an Add commit lands under a filter that hides the created row.
+/// Decided in 12b row 1: select-the-created-row, current code wins. The
+/// reply's own `table.select` runs on every landed add, filter or no filter,
+/// so the created row is the set even while the query keeps it out of the
+/// table — and the row the user held before the add is out of it.
+#[test]
+fn f12_add_under_excluding_filter_keeps_selection() {
+    let mut h = harness();
+    let tokyo = row_id(&h, "Tokyo edge");
+    click_with(&mut h.rt, &format!("row-{tokyo}"), Mods::default());
+    assert_eq!(h.rt.state.selected_ids(), vec![tokyo.clone()]);
+
+    // A search nothing in the library matches, and nothing the commit will
+    // land matches either: the filter hides the row the add creates.
+    h.rt.update(|app, _| {
+        app.query.set_search("nothing matches this");
+        app.search_edit.text = "nothing matches this".to_owned();
+        app.sync();
+    });
+    h.frame();
+    assert!(
+        h.rt.state.visible.is_empty(),
+        "the filter keeps every row out: {:?}",
+        h.rt.state.visible
+    );
+
+    h.rt.update(|app, tx| app.open_editor_for_new(EditorKind::Config, tx));
+    settle(&mut h.rt, 120);
+    h.rt.update(|app, _| {
+        app.form.name.replace_text("Osaka edge");
+        app.form.server.replace_text("198.51.100.9");
+        app.form.server_port.replace_text("443");
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+    });
+    for _ in 0..4 {
+        h.frame();
+    }
+    h.click("config-commit");
+    let job = h.jobs.try_recv().expect("the commit went to the worker");
+    assert!(matches!(job, Job::Add { .. }), "as an add");
+    h.deliver(vec![job]);
+    settle(&mut h.rt, 120);
+
+    let added = h.row("Osaka edge");
+    assert!(h.rt.state.editor.is_none(), "the reply closes the dialog");
+    assert_eq!(
+        h.rt.state.selected_ids(),
+        vec![added.id.clone()],
+        "the created row is the selection, filter or no filter"
+    );
+    assert!(
+        !h.rt.state.visible.contains(&added.id),
+        "and the table still hides it: {:?}",
+        h.rt.state.visible
+    );
+    assert!(
+        !h.rt.state.selected_ids().contains(&tokyo),
+        "the row held before the add is out of the set"
     );
 }
 
@@ -2269,6 +2406,9 @@ fn prefilled() {
     assert_eq!(form.identity.text, "3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
     assert_eq!(form.port.text, "10801");
     assert!(form.protocol_locked, "an existing row keeps its protocol");
+    // The JSON editor is the last resort, not the first thing the user meets:
+    // an edit opens guided, with Advanced folded shut.
+    assert!(!form.advanced, "Advanced starts folded on an edit");
 }
 
 /// Old `src/forms/config.rs`: the automatic-port budget is a true count.
@@ -2871,4 +3011,269 @@ fn k5_update_feed_failure_copy() {
         "Couldn't reach the update feed",
         "no internals ride along"
     );
+}
+
+/// New: a refresh reply landing while the Add dialog is open never hijacks
+/// it: `Msg::Refreshed` reloads the library, and `load()` never touches the
+/// open draft. The dialog stays open with what the user typed intact.
+#[test]
+fn background_refresh_never_hijacks_add_dialog() {
+    let mut h = harness();
+    h.rt.update(|app, tx| app.open_editor_for_new(EditorKind::Config, tx));
+    settle(&mut h.rt, 120);
+    h.rt.update(|app, _| {
+        app.form.name.replace_text("Osaka edge");
+        app.form.server.replace_text("198.51.100.9");
+    });
+    h.frame();
+
+    // A background refresh of one source lands its reply: an error, so the
+    // story is said and nothing else is touched.
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::Refreshed {
+                id: "sub-1".to_owned(),
+                label: "Free plan".to_owned(),
+                error: Some("subscription fetch failed (status 503)".to_owned()),
+                outcome: None,
+            },
+        )
+    });
+    settle(&mut h.rt, 120);
+
+    assert!(h.rt.state.editor.is_some(), "the dialog stays open");
+    assert!(editor_dialog(&h.rt).is_some(), "and is on screen");
+    assert_eq!(
+        h.rt.state.form.name.text, "Osaka edge",
+        "the typed draft survives the reply"
+    );
+    assert_eq!(h.rt.state.form.server.text, "198.51.100.9");
+    assert_eq!(
+        draft_key(&h.rt),
+        "config-draft-new",
+        "still the same Add draft"
+    );
+    assert!(
+        !h.rt.state.toasts.entries().is_empty() || h.rt.state.notice.is_some(),
+        "the refresh said its own story somewhere else"
+    );
+}
+
+/// New: the Add dialog paints inside the window's minimum frame. The
+/// dialog's panel is inside the window on both axes, the body is a scroll
+/// viewport, and the header's title and the Name field are visible without
+/// scrolling.
+#[test]
+fn t11_add_dialog_paints_inside_minimum_frame() {
+    let mut h = harness();
+    h.rt.update(|app, tx| app.open_editor_for_new(EditorKind::Config, tx));
+    settle(&mut h.rt, 120);
+    let window = h.rt.window_viewport();
+    let panel = element(&h.rt, "config-dialog-dialog").rect;
+    assert!(
+        panel[0] >= 0.0
+            && panel[1] >= 0.0
+            && panel[0] + panel[2] <= window.0 + 0.5
+            && panel[1] + panel[3] <= window.1 + 0.5,
+        "the dialog fits the window: {panel:?} in {window:?}"
+    );
+    let scroll = element(&h.rt, "config-scroll").rect;
+    assert!(
+        scroll[1] + scroll[3] <= panel[1] + panel[3] + 0.5 && scroll[3] > 0.0,
+        "the body is a viewport inside the panel: {scroll:?}"
+    );
+    assert!(scroll[3] < panel[3], "the body can scroll below its fold");
+    let title =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Add config"))
+            .expect("the header's title");
+    assert!(
+        title.rect[1] + title.rect[3] <= window.1 && title.rect[1] >= 0.0,
+        "the title is on screen: {:?}",
+        title.rect
+    );
+    let name = control_box(&h.rt, "config-name").rect;
+    assert!(
+        name[1] >= scroll[1] - 0.5 && name[1] + name[3] <= scroll[1] + scroll[3] + 0.5,
+        "Name is visible without scrolling: {name:?} in {scroll:?}"
+    );
+}
+
+/// New: a canary secret in a row's params never reaches any surface the user
+/// can read or copy: the inspector's tree, the console, tooltips, or the
+/// clipboard after every copy verb. The redaction and the bind-only URLs are
+/// the whole guarantee, read here end to end.
+#[test]
+fn t08_secrets_audit_surfaces_carry_no_credentials() {
+    const CANARY: &str = "CANARY-SECRET-99887766";
+    let canary_params = format!(
+        r#"{{"type":"shadowsocks","server":"203.0.113.7","server_port":8388,"method":"aes-128-gcm","password":"{CANARY}"}}"#
+    );
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    store
+        .add(NewConfig {
+            name: "Canary edge".to_owned(),
+            protocol: "shadowsocks".to_owned(),
+            params: Secret::new(canary_params),
+            group: "work".to_owned(),
+            bind_ip: "127.0.0.1".to_owned(),
+            port: "10801".to_owned(),
+        })
+        .expect("the row adds");
+    let (engine, handle) = EngineController::fake();
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    let id = row_id(&h, "Canary edge");
+    // The row serves, so the engine's own lines can name the canary.
+    h.worker
+        .engine
+        .start_one_confirmed(&h.row("Canary edge"))
+        .expect("the fake starts");
+    h.rt.update(|app, _| {
+        app.running.insert(id.clone());
+    });
+    handle.emit_log(format!("info dial via {CANARY}").as_str());
+    let poll = h.worker.exec(Job::Poll);
+    h.rt.update_if(|app, tx| apply(app, tx, poll));
+    h.rt.update(|app, _| {
+        app.engine = Engine::Ready;
+        app.console_open = true;
+        app.console_scope = ConsoleScope::All;
+        app.inspector.set_open(true);
+        app.health.insert(
+            id.clone(),
+            RowHealth {
+                state: RowState::Live,
+                latency_ms: Some(84),
+                cause: None,
+                cause_kind: None,
+            },
+        );
+        app.sync();
+        app.table.select(crate::row_key(&id));
+        app.cursor_moved();
+    });
+    for _ in 0..30 {
+        h.frame();
+    }
+
+    let clean = |text: &str, where_: &str| {
+        assert!(
+            !text.contains(CANARY),
+            "{where_} carries the canary secret: {text}"
+        );
+    };
+
+    // The inspector's whole tree, the console, and every tooltip.
+    let tree = a11y_json(&h.rt);
+    clean(&tree, "the a11y tree");
+    let texts: String =
+        h.rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    clean(&texts, "the element texts");
+    let console_lines: String =
+        h.rt.state
+            .console_log_lines()
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    clean(&console_lines, "the console lines");
+
+    h.rt.help_delay = 0.0;
+    let tips: Vec<String> =
+        h.rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.help)
+            .collect();
+    for tip in &tips {
+        clean(tip, "a tooltip");
+    }
+
+    // Every copy verb puts a bind-only URL on the board, never the secret.
+    let board = rune::clipboard::memory();
+    h.rt.use_clipboard(&board);
+    h.rt.help_delay = 0.0;
+    for verb in ["copy-socks", "copy-http"] {
+        // The endpoint is pinned above the sections scroll, so its copy
+        // button is on screen; land it anyway, as a user reaching for it
+        // would.
+        h.rt.update(|_, tx| tx.scroll_into_view(verb.to_owned()));
+        h.frame();
+        settle(&mut h.rt, 30);
+        h.click(verb);
+        let copied = board.text().unwrap_or_default().to_string();
+        assert!(
+            copied.contains("127.0.0.1:10801") && !copied.contains("8388"),
+            "{verb} copies the bind URL: {copied}"
+        );
+        clean(&copied, verb);
+    }
+    // The palette's copy-both: the verbs' shared path over the selection.
+    h.rt.update(|app, tx| app.copy_selection(2, tx));
+    h.frame();
+    let both = board.text().unwrap_or_default().to_string();
+    assert!(
+        both.contains("socks5://127.0.0.1:10801") && both.contains("http://127.0.0.1:10801"),
+        "copy-both carries both bind URLs: {both}"
+    );
+    clean(&both, "copy-both");
+}
+
+/// New: deleting a serving row stops it first, then removes it. The engine
+/// is the witness: the stop landed before the store wrote the removal.
+#[test]
+fn ticket43_delete_running_stops_first() {
+    let (engine, _handle) = EngineController::fake();
+    let mut h = Harness::with_engine(startable_library_at(11101), engine);
+    h.load();
+    let alpha = row_id(&h, "Alpha");
+    let before = h.row("Alpha");
+    h.worker
+        .engine
+        .start_one_confirmed(&before)
+        .expect("the fake starts");
+    h.rt.update(|app, _| {
+        app.running.insert(alpha.clone());
+    });
+    h.frame();
+    assert!(h.worker.engine.is_running(&alpha), "the row serves");
+
+    // One row: the delete is immediate, with no confirm.
+    h.rt.update(|app, _| app.delete_rows(vec![alpha.clone()]));
+    let job = h.jobs.try_recv().expect("the delete went to the worker");
+    assert!(
+        !matches!(job, Job::Batch { .. }),
+        "the delete is its own job, not a batch"
+    );
+    let msg = h.worker.exec(job);
+    assert!(
+        !h.worker.engine.is_running(&alpha),
+        "the delete stopped the serving row"
+    );
+    h.rt.update_if(|app, tx| apply(app, tx, msg));
+    settle(&mut h.rt, 120);
+    assert!(
+        h.rt.state.rows.iter().all(|row| row.id != alpha),
+        "the row is gone from the table"
+    );
+    assert!(
+        !h.rt.state.running.contains(&alpha),
+        "and from the running set"
+    );
+    assert!(!h.worker.engine.is_running(&alpha), "and serves nothing");
+    let stored = h
+        .worker
+        .library
+        .as_ref()
+        .and_then(|opened| opened.as_ref().ok())
+        .and_then(|store| store.get(&alpha).ok().flatten());
+    assert!(stored.is_none(), "and the store dropped it");
 }

@@ -797,3 +797,102 @@ fn every_spring_the_crate_names_is_one_of_the_contracts() {
     }
     assert!(!named.is_empty(), "the console's toggle names its curve");
 }
+
+/// New: pressing Tab walks the shell in the contract's order: nav, then the
+/// band (toolbar + search/filter controls), then the table, then the open
+/// inspector, then the engine bar. The endpoint chip opts out of focus
+/// (`columns.rs:281`) so rows never multiply Tab stops per cell.
+#[test]
+fn focus_order_follows_the_shell() {
+    let mut rt = runtime_at((1200.0, 800.0));
+    seed_running(&mut rt);
+    rt.update(|app, _| {
+        app.table.select(crate::row_key("1"));
+        app.cursor_moved();
+        app.inspector.set_open(true);
+        app.engine = Engine::Ready;
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let tab = KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    };
+    let mut visited: Vec<String> = Vec::new();
+    let mut saw_table = false;
+    let mut saw_inspector = false;
+    let mut saw_engine_bar = false;
+
+    for _ in 0..80 {
+        rt.key(tab.clone());
+        rt.frame(1.0 / 60.0);
+        let Some(focused) = rt.elements().into_iter().find(|e| e.focused && !e.exiting) else {
+            continue;
+        };
+        let zone = if focused.path.contains("/sidebar") || focused.path.contains("/nav-") {
+            "nav"
+        } else if focused.path.contains("/toolbar")
+            || focused.path.contains("/controls")
+            || focused.path.contains("/filter-")
+            || focused.path.contains("/add-action")
+            || focused.path.contains("/import-action")
+            || focused.path.contains("/columns-action")
+        {
+            "band"
+        } else if focused.path.contains("/table") || focused.path.contains("/row-") {
+            "table"
+        } else if focused.path.contains("/inspector")
+            || focused.path.contains("/copy-socks")
+            || focused.path.contains("/copy-http")
+            || focused.path.contains("/endpoint-")
+        {
+            "inspector"
+        } else if focused.path.contains("/engine-bar") {
+            "engine-bar"
+        } else {
+            panic!(
+                "unclassified focused element: key={:?} path={}",
+                focused.key, focused.path
+            );
+        };
+        if visited.last().map(String::as_str) != Some(zone) {
+            visited.push(zone.to_owned());
+        }
+        match zone {
+            "table" => saw_table = true,
+            "inspector" => saw_inspector = true,
+            "engine-bar" => saw_engine_bar = true,
+            _ => {}
+        }
+        if visited.len() >= 12 && saw_table && saw_inspector && saw_engine_bar {
+            break;
+        }
+    }
+
+    // Every zone appeared in order: nav -> band -> table -> inspector -> engine-bar.
+    let pos = |name: &str| {
+        visited
+            .iter()
+            .position(|z| z == name)
+            .unwrap_or_else(|| panic!("{name} was never visited; visited={visited:?}"))
+    };
+    let nav_at = pos("nav");
+    let band_at = pos("band");
+    let table_at = pos("table");
+    let inspector_at = pos("inspector");
+    let bar_at = pos("engine-bar");
+    assert!(
+        nav_at < band_at && band_at < table_at && table_at < inspector_at && inspector_at < bar_at,
+        "Tab order must follow nav -> band -> table -> inspector -> engine-bar; visited={visited:?}"
+    );
+    // Every row's endpoint chip opts out of Tab order (`focusable(false)`).
+    assert!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("endpoint-chip"))
+            .all(|e| !e.focusable),
+        "no row endpoint chip is a Tab stop"
+    );
+}

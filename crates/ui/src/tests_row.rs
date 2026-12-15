@@ -4,6 +4,7 @@
 
 use manyproxy_core::{ColumnId, Density, NewConfig, RowPhase, Secret};
 use rune::{col, Key, Mods, Runtime};
+use rune_kit::SortDir;
 
 use super::*;
 use batch_tests::{click_at, click_with, focused_row, grid_rect, hold, press, selected_rows};
@@ -418,6 +419,100 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
     assert_eq!(selected_rows(&h.rt), [second]);
 }
 
+/// Old `multi_select_context_menu_plural_labels_and_full_target`, as 12b row 6
+/// decided it: the row-scoped menu. The context menu always acts on the
+/// clicked row — its labels name that row, never "3 rows", and no item lists
+/// the set — while bulk verbs live in the batch bar. Three rows are selected;
+/// the menu opened on one of them stays that row's own.
+#[test]
+fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    let rows = h.rt.state.rows.clone();
+    let (first, second, third) = (rows[0].id.clone(), rows[1].id.clone(), rows[2].id.clone());
+    let ctrl = Mods {
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    };
+    click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
+    click_with(&mut h.rt, &format!("row-{second}"), ctrl);
+    click_with(&mut h.rt, &format!("row-{third}"), ctrl);
+    assert_eq!(selected_rows(&h.rt).len(), 3, "three rows in the set");
+
+    // Right-click on the third: the set survives and the menu is its own.
+    let (x, y) = h.rt.find(&format!("row-{third}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    assert_eq!(selected_rows(&h.rt).len(), 3, "the set survives the click");
+    let items = menu_items(&h.rt);
+    assert_eq!(
+        items,
+        [
+            "Start",
+            "Copy SOCKS URL",
+            "Copy HTTP URL",
+            "Copy both",
+            "Routing preset\u{2026}",
+        ],
+        "the same five verbs the single-row menu carries, no plural surface"
+    );
+    // Every label is the clicked row's: nothing under the menu's path carries
+    // a plural count or a target list of the set's names.
+    let menu_path = format!("row-menu-{third}");
+    let menu =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.contains(menu_path.as_str()))
+            .expect("the menu is open");
+    let under_menu: Vec<_> =
+        h.rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.starts_with(&menu.path))
+            .collect();
+    for element in &under_menu {
+        let words = element
+            .label
+            .as_ref()
+            .or(element.text.as_ref())
+            .map(String::as_str)
+            .unwrap_or_default();
+        for row in &rows {
+            assert!(
+                !words.contains(row.name.as_str()),
+                "the menu never speaks for the set: {words:?} names {:?}",
+                row.name
+            );
+        }
+        assert!(
+            !words.contains("rows"),
+            "no plural label under {menu_path}: {words:?}"
+        );
+        assert!(
+            !words.contains(" · "),
+            "no item lists a count or target: {words:?}"
+        );
+    }
+    assert!(
+        menu_items(&h.rt).len() == 5,
+        "the menu is open with its verbs"
+    );
+
+    // Invoking a menu verb acts on the clicked row alone: Start sends one
+    // job, for the third row, and no other selected row is touched.
+    h.click(&format!("row-menu-{third}-start"));
+    match h.jobs.try_recv() {
+        Ok(Job::Start { config, .. }) => {
+            assert_eq!(config.id, third, "the verb acts on the clicked row alone")
+        }
+        Ok(_) => panic!("the menu's Start sent the row's own Start, another job came"),
+        Err(_) => panic!("the menu's Start sent no job"),
+    }
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "and nothing was sent for the other selected rows"
+    );
+}
+
 #[test]
 fn the_reserve_reveals_as_paint_only() {
     let mut h = Harness::new(table_library());
@@ -724,6 +819,172 @@ fn header_drag_reorder_moves_the_layout_column() {
         h.stored_layout().order()[1],
         ColumnId::Group,
         "the store holds the new order"
+    );
+}
+
+#[test]
+fn t04_column_drag_reorders_persists_and_keeps_sort() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    assert_eq!(
+        header_titles(&h.rt),
+        ["Name", "Endpoint", "Health", "Group"]
+    );
+    // A sort is live before the gesture: Name ascending puts Alpha first.
+    let (x, y) = header_centre(&h.rt, "name");
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert_eq!(h.rt.state.table.sort().map(|(c, _)| c), Some("name"));
+    let sorted_first = h.rt.state.sorted[0].clone();
+    assert_eq!(
+        h.rt.state
+            .rows
+            .iter()
+            .find(|row| row.id == sorted_first)
+            .map(|row| row.name.as_str()),
+        Some("Amsterdam edge"),
+        "the sort is Name ascending"
+    );
+
+    // Drag Group's header left past Health's middle, the same drag the
+    // unsorted test drives.
+    let (x, y) = header_centre(&h.rt, "group");
+    h.rt.pointer_down(x, y);
+    h.rt.frame(0.0);
+    for k in 1..=6 {
+        h.rt.pointer_move(x - 60.0 * k as f32, y);
+        h.rt.frame(0.0);
+    }
+    h.rt.pointer_up(x - 360.0, y);
+    h.frame();
+    settle(&mut h.rt, 120);
+
+    assert_eq!(
+        h.rt.state.layout.order()[1],
+        ColumnId::Group,
+        "the reorder landed"
+    );
+    assert_eq!(
+        h.rt.state.table.sort(),
+        Some(("name", SortDir::Ascending)),
+        "the sort survived the drag"
+    );
+    assert_eq!(
+        h.rt.state.sorted[0], sorted_first,
+        "and the shown order is still sorted by it"
+    );
+    let job = h.jobs.try_recv().expect("the move saves the layout");
+    assert!(matches!(job, Job::SaveLayout { .. }));
+    h.deliver(vec![job]);
+    assert_eq!(
+        h.stored_layout().order()[1],
+        ColumnId::Group,
+        "the store holds the order from this drag"
+    );
+}
+
+/// Old `t04_name_column_participates_in_reordering`, as 12b row 4 decided it:
+/// core is right, Name can move. "Locked" means cannot-be-hidden, never
+/// pinned in place: core's `move_column` lets Name participate normally, and
+/// the sheet's Up and Down are enabled on its row like any other column's.
+#[test]
+fn t04_name_column_participates_in_reordering() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    assert_eq!(
+        header_titles(&h.rt),
+        ["Name", "Endpoint", "Health", "Group"]
+    );
+    h.click("columns-action");
+    let dialog =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "dialog")
+            .expect("the sheet is open");
+    assert_eq!(dialog.label.as_deref(), Some("Columns"));
+
+    // Name's Up is enabled at the top? No: it is the first row, so Up is
+    // disabled for the same reason any first row's is — the edge, not a lock.
+    assert!(
+        a11y_state(&h.rt, "columns-up-name", "disabled"),
+        "Up on the first row is the edge, not a lock"
+    );
+    assert!(
+        !a11y_state(&h.rt, "columns-down-name", "disabled"),
+        "Down on Name is enabled: Name can move"
+    );
+
+    // Move Name down one place, past Endpoint.
+    h.click("columns-down-name");
+    h.run_jobs();
+    // The kit carries the header to its slot; the tree read waits for it.
+    settle(&mut h.rt, 120);
+    assert_eq!(
+        h.rt.state.layout.order()[0],
+        ColumnId::Endpoint,
+        "Endpoint took the lead"
+    );
+    assert_eq!(
+        h.rt.state.layout.order()[1],
+        ColumnId::Name,
+        "Name moved to the second slot"
+    );
+    assert_eq!(
+        header_titles(&h.rt),
+        ["Endpoint", "Name", "Health", "Group"],
+        "the header follows the layout"
+    );
+    // The lead mark is the gutter, not a column: it stays ahead of every
+    // cell whatever the order, and Name's own cells move with the column.
+    let rows = h.rt.state.rows.clone();
+    let first = &rows[0];
+    let row_path = h
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "row" && e.key.as_deref() == Some(format!("row-{}", first.id).as_str()))
+        .expect("the row is in the tree")
+        .path;
+    let lead =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "gridcell"
+                    && e.key.as_deref() == Some("lead")
+                    && e.path.starts_with(&row_path)
+            })
+            .expect("the lead gutter cell");
+    let name_cell =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "gridcell"
+                    && e.key.as_deref() == Some("name")
+                    && e.path.starts_with(&row_path)
+            })
+            .expect("the Name cell");
+    assert!(
+        lead.rect[0] < name_cell.rect[0],
+        "the lead mark still precedes the Name cell: {:?} then {:?}",
+        lead.rect,
+        name_cell.rect
+    );
+
+    // The move persists: the store holds Name second.
+    let stored = h.stored_layout();
+    assert_eq!(
+        stored.order()[1],
+        ColumnId::Name,
+        "the store holds the move"
+    );
+    assert_eq!(stored.order()[0], ColumnId::Endpoint);
+
+    // Name still cannot be hidden: the lock is on visibility, not position.
+    assert!(
+        a11y_state(&h.rt, "columns-toggle-name", "disabled"),
+        "Name's checkbox stays disabled: {}",
+        a11y_node(&h.rt, "columns-toggle-name")
     );
 }
 

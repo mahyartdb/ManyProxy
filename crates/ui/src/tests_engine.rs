@@ -265,6 +265,13 @@ fn ctrl_backtick_toggles_console_and_engine_bar_does_not_move() {
     }
     assert!(rt.state.console_open, "Ctrl+` opens the console");
     assert!(built(&rt, "console"), "and the dock is on screen");
+    // The bar's Console button says it expanded the dock, in step with the
+    // state a reader asks the button about.
+    assert!(
+        a11y_state(&rt, "console-toggle", "expanded"),
+        "the open dock is announced expanded: {}",
+        a11y_node(&rt, "console-toggle")
+    );
     for (frame, r) in samples.iter().enumerate() {
         assert_eq!(*r, before, "frame {frame}: the bar moved with the console");
     }
@@ -284,6 +291,11 @@ fn ctrl_backtick_toggles_console_and_engine_bar_does_not_move() {
         );
     }
     assert!(!rt.state.console_open);
+    assert!(
+        a11y_state(&rt, "console-toggle", "collapsed"),
+        "the closed dock is announced collapsed: {}",
+        a11y_node(&rt, "console-toggle")
+    );
     assert_eq!(
         rect(&rt, "table")[3],
         table[3],
@@ -1229,6 +1241,85 @@ fn console_pause_freezes_rows_and_clear_empties_the_ring() {
         "a new record does not reach the frozen rows"
     );
 
+    // The frozen snapshot and its scroll position survive a tab away and back:
+    // pause freezes enough lines to scroll, scroll away from the bottom, switch
+    // tabs while more records arrive, and assert both the frozen rows and the
+    // scroll offset hold when Logs returns.
+    rt.update(|app, _| {
+        app.console_ring = (0..30)
+            .map(|i| log_line(None, LogLevel::Info, &format!("frozen line {i}")))
+            .collect();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let list = rect(&rt, "console-log-list");
+    let (lx, ly) = (list[0] + list[2] * 0.5, list[1] + list[3] * 0.5);
+    // Scroll up from the bottom so the list is no longer stuck at the tail.
+    rt.wheel(lx, ly, 300.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let before_y = rect(&rt, "console-log-line-0")[1];
+    let at_rest_top = {
+        let mut probe = runtime_at((1100.0, 720.0));
+        console_scene(&mut probe, ConsoleTab::Logs);
+        probe.update(|app, _| {
+            app.console_ring = (0..30)
+                .map(|i| log_line(None, LogLevel::Info, &format!("frozen line {i}")))
+                .collect();
+        });
+        probe.frame(1.0 / 60.0);
+        probe.frame(1.0 / 60.0);
+        rect(&probe, "console-log-line-0")[1]
+    };
+    assert!(
+        before_y > at_rest_top + 5.0,
+        "wheel scrolled away from the bottom: {before_y} vs {at_rest_top}"
+    );
+
+    rt.update(|app, _| app.set_console_tab("connections"));
+    rt.frame(1.0 / 60.0);
+    assert!(built(&rt, "console-connections"), "the other tab shows");
+    assert!(
+        rt.state.console_paused(),
+        "the pause survives the tab change"
+    );
+    rt.update(|app, _| {
+        app.console_ring
+            .push(log_line(None, LogLevel::Error, "arrived while away"));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _| app.set_console_tab("logs"));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.console_paused(),
+        "back on Logs the freeze still holds"
+    );
+    assert_eq!(
+        rect(&rt, "console-log-line-0")[1],
+        before_y,
+        "the scroll position survived the tab round-trip"
+    );
+    let painted: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("message"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        painted.iter().any(|m| m == "first line")
+            && !painted.iter().any(|m| m == "arrived while away"),
+        "the frozen rows held and new arrivals stayed out: {painted:?}"
+    );
+
+    // Resume reads the ring again (including any record pushed after the freeze).
+    rt.update(|app, _| {
+        app.console_ring
+            .push(log_line(None, LogLevel::Warn, "second line"));
+    });
+    rt.frame(1.0 / 60.0);
+
     let (x, y) = rt.find("console-pause").expect("Resume");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -1471,6 +1562,34 @@ fn conn_copy_key() {
         ];
     });
     rt.frame(1.0 / 60.0);
+    // A press on the meta text changes no clipboard and sets no marker: the
+    // cell is plain text, and only the destination button copies.
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    let meta = element(&rt, "console-conn-meta");
+    let (x, y) = (
+        meta.rect[0] + meta.rect[2] / 2.0,
+        meta.rect[1] + meta.rect[3] / 2.0,
+    );
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        board.text().is_none(),
+        "a press on the meta copies nothing: {:?}",
+        board.text().map(|text| text.to_string())
+    );
+    assert_eq!(
+        rt.state.console_copied, None,
+        "and no marker is set on any row"
+    );
+    assert!(
+        !built(&rt, "console-conn-copied-dest"),
+        "no Copied marker is painted"
+    );
     // Copy the heavier flow's destination, which paints first.
     let (x, y) = rt.find("console-conn-dest").expect("a destination");
     rt.pointer_down(x, y);
@@ -1745,5 +1864,403 @@ fn a_poll_lands_lines_connections_traffic_and_the_engine_state() {
     assert!(
         on_logs - on_conns > 3.0,
         "Connections pulls the next visit in: {on_logs} then {on_conns}"
+    );
+}
+
+/// Old `tests/dialogs.rs`: the level filter reads past the ring cap. More
+/// than `RING` lines are pushed through `Msg::Polled`, the cap keeps the
+/// newest, and the filter shows only its level from whatever survived.
+#[test]
+fn t81_filters_unaffected_by_cap() {
+    let mut rt = runtime_at((1100.0, 720.0));
+    console_scene(&mut rt, ConsoleTab::Logs);
+    // 300 mixed lines pushed through the real poll reply path: 150 info, 150
+    // warn. `Msg::Polled` drains `console_ring` to the newest `RING` (200).
+    let lines: Vec<console::Line> = (0..300)
+        .map(|index| {
+            if index % 2 == 0 {
+                log_line(None, LogLevel::Info, &format!("info line {index}"))
+            } else {
+                log_line(None, LogLevel::Warn, &format!("warn line {index}"))
+            }
+        })
+        .collect();
+    rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::Polled(Box::new(PollReply {
+                binary: Ok(()),
+                lines,
+                conns: Vec::new(),
+                traffic: HashMap::new(),
+                crashed: HashSet::new(),
+                processes: Vec::new(),
+                database_bytes: None,
+                now: manyproxy_core::now_unix(),
+                started_at: manyproxy_core::now_unix(),
+            })),
+        )
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.console_ring.len(),
+        console::RING,
+        "the poll reply capped the ring at RING"
+    );
+    assert_eq!(
+        rt.state.console_ring[0].message, "info line 100",
+        "the oldest survivor is the 101st line pushed"
+    );
+    assert_eq!(
+        rt.state.console_ring[199].message, "warn line 299",
+        "and the newest is the last one pushed"
+    );
+
+    // The Warn filter shows only the warns among the survivors, oldest
+    // first, and nothing else.
+    rt.update(|app, _| app.console_level = Some(LogLevel::Warn));
+    rt.frame(1.0 / 60.0);
+    let shown = rt.state.console_log_lines();
+    assert_eq!(shown.len(), 100, "half the survivors are warns");
+    assert!(
+        shown
+            .iter()
+            .all(|line| line.level == LogLevel::Warn && line.message.starts_with("warn line ")),
+        "every shown line is a warn"
+    );
+    assert_eq!(
+        shown.first().map(|line| line.message.as_str()),
+        Some("warn line 101"),
+        "the oldest warn among the survivors"
+    );
+    assert_eq!(
+        shown.last().map(|line| line.message.as_str()),
+        Some("warn line 299"),
+        "the newest survived the cap"
+    );
+
+    // The tree agrees: the strip's filter says Warn and the list holds only
+    // warn lines.
+    assert_eq!(element(&rt, "console-level").label.as_deref(), Some("Warn"));
+    let tags: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("tag"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        !tags.is_empty() && tags.iter().all(|tag| tag == "[warn]"),
+        "only warn tags paint: {:?}",
+        &tags[..tags.len().min(4)]
+    );
+}
+
+/// Old `tests/engine.rs`: a Test all pressed while one is running is refused
+/// in words, and no second batch goes out to the worker.
+#[test]
+fn probe_dedupe_second_request_warns() {
+    let mut h = Harness::new(library());
+    h.load();
+    let alpha = h.row("Alpha");
+    // One serving row so `test_all` passes the empty-running gate and reaches
+    // the `self.testing` dedupe check.
+    h.rt.update(|app, _| {
+        app.running.insert(alpha.id.clone());
+        app.testing = true;
+    });
+    h.frame();
+
+    // Drain any prior jobs before triggering Test all again.
+    while h.jobs.try_recv().is_ok() {}
+
+    h.rt.update(|app, _| app.test_all());
+    h.frame();
+    let notice = match &h.rt.state.notice {
+        Some(Notice::Info(text)) => text.clone(),
+        Some(Notice::Error(text)) => panic!("expected info notice, got error: {text}"),
+        None => panic!("the second Test all says so: no notice"),
+    };
+    assert_eq!(
+        notice, "A health test is already running",
+        "the refusal, in the words the contract names"
+    );
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "no second probe batch was dispatched to the worker"
+    );
+    assert!(
+        h.rt.state.batch.is_none(),
+        "no fresh batch was opened for the refused press"
+    );
+}
+
+struct RecordingProber {
+    probed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    result: Result<manyproxy_core::ProbeSuccess, String>,
+}
+
+impl manyproxy_core::HealthProber for RecordingProber {
+    fn url_test(
+        &self,
+        config: &ProxyConfig,
+        _bind: &str,
+        _port: u16,
+        _url: &str,
+    ) -> Result<manyproxy_core::ProbeSuccess, String> {
+        self.probed
+            .lock()
+            .expect("prober mutex")
+            .push(config.id.clone());
+        self.result.clone()
+    }
+
+    fn tcp_ping(
+        &self,
+        _config: &ProxyConfig,
+        _bind: &str,
+        _port: u16,
+    ) -> Result<manyproxy_core::ProbeSuccess, String> {
+        Err("tcp ping unused in reprobe".to_owned())
+    }
+
+    fn clone_box(&self) -> Box<dyn manyproxy_core::HealthProber + Send + Sync> {
+        Box::new(Self {
+            probed: self.probed.clone(),
+            result: self.result.clone(),
+        })
+    }
+}
+
+fn reprobe_harness(
+    base: u16,
+    result: Result<manyproxy_core::ProbeSuccess, String>,
+) -> (
+    Harness,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    manyproxy_core::FakeHandle,
+) {
+    let store = startable_library_at(base);
+    let (engine, handle) = EngineController::fake();
+    let (job_tx, jobs) = mpsc::channel();
+    let mut worker = Worker::new(engine);
+    worker.library = Some(Ok(store));
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    worker.test_prober = Some(Box::new(RecordingProber {
+        probed: probed.clone(),
+        result,
+    }));
+    let mut rt = Runtime::new(
+        App::new(job_tx),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.on_key = Some(on_key);
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    let mut h = Harness { rt, jobs, worker };
+    h.load();
+    h.rt.update(|app, _| {
+        app.polling = true;
+        app.engine = Engine::Ready;
+    });
+    (h, probed, handle)
+}
+
+#[test]
+fn tick_reprobe_running_records_and_persists() {
+    let (mut h, probed, _handle) = reprobe_harness(
+        12801,
+        Ok(manyproxy_core::ProbeSuccess {
+            latency_ms: 42,
+            bytes_rx: 128,
+            bytes_tx: 64,
+        }),
+    );
+    let rows = h.rt.state.rows.clone();
+    let a = rows[0].id.clone();
+    let b = rows[1].id.clone();
+    h.worker
+        .engine
+        .start_one_confirmed(&rows[0])
+        .expect("row 0 starts");
+    h.worker
+        .engine
+        .start_one_confirmed(&rows[1])
+        .expect("row 1 starts");
+    h.rt.update(|app, _| {
+        app.running = [a.clone(), b.clone()].into_iter().collect();
+    });
+    // Arm the initial reprobe schedule at t = 1.0.
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(1.0, tx);
+    });
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "initial poll arms cadence without firing immediately"
+    );
+
+    // Advance past REPROBE_TICK_SECS.
+    let due = 1.0 + manyproxy_core::REPROBE_TICK_SECS as f64 + 1.0;
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(due, tx);
+    });
+    let job = h.jobs.try_recv().expect("reprobe job issued after cadence");
+    let Job::Reprobe { ref ids } = job else {
+        panic!("expected Job::Reprobe, got another job");
+    };
+    let id_set: HashSet<String> = ids.iter().cloned().collect();
+    assert_eq!(id_set.len(), 2);
+    assert!(id_set.contains(&a));
+    assert!(id_set.contains(&b));
+
+    // Execute the job on the worker and land the reply.
+    let msg = h.worker.exec(job);
+    h.rt.update_if(|app, tx| apply(app, tx, msg));
+    h.frame();
+
+    assert!(
+        !h.rt.state.testing,
+        "background reprobe never flips testing"
+    );
+    let called: HashSet<String> = probed
+        .lock()
+        .expect("prober mutex")
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(called, [a.clone(), b.clone()].into_iter().collect());
+    for id in [&a, &b] {
+        assert_eq!(
+            h.rt.state.health.get(id).and_then(|h| h.latency_ms),
+            Some(42),
+            "verdict landed in app.health for {id}"
+        );
+    }
+    let store = h
+        .worker
+        .library
+        .as_ref()
+        .and_then(|l| l.as_ref().ok())
+        .expect("store open");
+    for id in [&a, &b] {
+        let saved = store.load_health_snapshots().expect("snapshots");
+        assert!(
+            saved
+                .iter()
+                .any(|s| &s.config_id == id && s.latency_ms == Some(42)),
+            "snapshot persisted to store for {id}"
+        );
+    }
+}
+
+#[test]
+fn tick_reprobe_skips_rows_on_crashed_shards() {
+    let (mut h, probed, _handle) = reprobe_harness(
+        12851,
+        Ok(manyproxy_core::ProbeSuccess {
+            latency_ms: 35,
+            bytes_rx: 0,
+            bytes_tx: 0,
+        }),
+    );
+    let rows = h.rt.state.rows.clone();
+    let healthy = rows[0].id.clone();
+    let crashed = rows[1].id.clone();
+    h.worker
+        .engine
+        .start_one_confirmed(&rows[0])
+        .expect("healthy row starts");
+    h.worker
+        .engine
+        .start_one_confirmed(&rows[1])
+        .expect("crashed-shard row starts");
+    h.rt.update(|app, _| {
+        app.running = [healthy.clone(), crashed.clone()].into_iter().collect();
+        app.crashed = [crashed.clone()].into_iter().collect();
+    });
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(1.0, tx);
+    });
+    let due = 1.0 + manyproxy_core::REPROBE_TICK_SECS as f64 + 1.0;
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(due, tx);
+    });
+
+    let job = h
+        .jobs
+        .try_recv()
+        .expect("reprobe job issued for healthy row");
+    let Job::Reprobe { ref ids } = job else {
+        panic!("expected Job::Reprobe");
+    };
+    assert_eq!(ids, &vec![healthy.clone()], "crashed row omitted");
+
+    let msg = h.worker.exec(job);
+    h.rt.update_if(|app, tx| apply(app, tx, msg));
+    let called = probed.lock().expect("prober mutex").clone();
+    assert_eq!(called, vec![healthy]);
+    assert!(!called.contains(&crashed));
+}
+
+#[test]
+fn tick_reprobe_does_not_run_while_a_user_probe_is_in_flight() {
+    let (mut h, _probed, _handle) = reprobe_harness(
+        12901,
+        Ok(manyproxy_core::ProbeSuccess {
+            latency_ms: 20,
+            bytes_rx: 0,
+            bytes_tx: 0,
+        }),
+    );
+    let id = h.rt.state.rows[0].id.clone();
+    h.rt.update(|app, _| {
+        app.running.insert(id);
+        app.testing = true;
+    });
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(1.0, tx);
+    });
+    let due = 1.0 + manyproxy_core::REPROBE_TICK_SECS as f64 + 1.0;
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(due, tx);
+    });
+
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "no reprobe job issued while user test batch is in flight"
+    );
+    assert!(h.rt.state.testing, "user testing flag stays set");
+}
+
+#[test]
+fn tick_reprobe_waits_for_the_cadence() {
+    let (mut h, _probed, _handle) = reprobe_harness(
+        12951,
+        Ok(manyproxy_core::ProbeSuccess {
+            latency_ms: 20,
+            bytes_rx: 0,
+            bytes_tx: 0,
+        }),
+    );
+    let id = h.rt.state.rows[0].id.clone();
+    h.rt.update(|app, _| {
+        app.running.insert(id);
+    });
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(10.0, tx);
+    });
+    let before = 10.0 + manyproxy_core::REPROBE_TICK_SECS as f64 - 1.0;
+    h.rt.update(|app, tx| {
+        app.poll_reprobe(before, tx);
+    });
+
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "no reprobe issued before REPROBE_TICK_SECS elapses"
     );
 }

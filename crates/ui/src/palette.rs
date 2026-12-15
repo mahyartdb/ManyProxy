@@ -37,7 +37,9 @@ const LIGHT_RIM: &str = "#2F63CC";
 const DARK_SERVING: &str = "#3FB950";
 const LIGHT_SERVING: &str = "#1A7F37";
 const DARK_STOPPED: &str = "#6E7681";
-const LIGHT_STOPPED: &str = "#8C959F";
+/// The hollow mark's light stroke: the contract's grey darkened just past
+/// the 3:1 floor on the paper (the tokenised value was 2.81:1).
+const LIGHT_STOPPED: &str = "#7A8590";
 const DARK_FAILED: &str = "#F85149";
 const LIGHT_FAILED: &str = "#CF222E";
 const DARK_ADVISORY: &str = "#D29922";
@@ -371,6 +373,20 @@ mod tests {
             assert!(
                 ratio >= 4.5,
                 "{mode} on primary over the accent fill is {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stopped_stroke_meets_the_3_to_1_floor_on_paper_in_both_modes() {
+        for dark in [true, false] {
+            let mode = if dark { "dark" } else { "light" };
+            let t = tones(dark);
+            let paper = kit(dark, Accent::Blue).c.page;
+            let ratio = contrast(t.stopped_stroke, paper);
+            assert!(
+                ratio >= 3.0,
+                "{mode} stopped stroke on paper is {ratio:.2}:1, under the 3:1 floor"
             );
         }
     }

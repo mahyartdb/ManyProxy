@@ -459,6 +459,25 @@ fn a11y_json(rt: &Runtime<App>) -> String {
     rt.accessibility_json().to_string()
 }
 
+/// The width the table's viewport paints: the element the kit's scroll_wide
+/// table scrolls its content inside.
+fn viewport_width(rt: &Runtime<App>) -> f32 {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("viewport") && !e.exiting)
+        .expect("the table's viewport is built")
+        .rect[2]
+}
+
+/// The laid-out width of the table's content: what the columns sum to.
+fn content_width(rt: &Runtime<App>) -> f32 {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("content") && !e.exiting)
+        .expect("the table's content is built")
+        .rect[2]
+}
+
 /// The a11y dump of the node keyed `key`, from its opening brace to the
 /// start of its `children` (the kit lists states before children).
 fn a11y_node(rt: &Runtime<App>, key: &str) -> String {
@@ -780,6 +799,63 @@ fn resize_fit_clamps_and_double_click_resets() {
         !h.stored_layout().is_custom(ColumnId::Group),
         "and so did the store"
     );
+
+    // Fit measures every row, not just the ones the viewport paints: the
+    // widest value sits on a row the table has never mounted.
+    let mut rows: Vec<ProxyConfig> = (1..=60)
+        .map(|i| ProxyConfig {
+            id: format!("cfg-{i:02}"),
+            name: format!("Configuration {i:02}"),
+            protocol: "shadowsocks".to_owned(),
+            params: Secret::default(),
+            group: "work".to_owned(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_owned(),
+            port: 12000 + i as u16,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        })
+        .collect();
+    rows[59].name = "Frankfurt relay, primary uplink, failover to Amsterdam".to_owned();
+    h.rt.update(|app, _| seed(app, rows.clone()));
+    h.frame();
+    assert!(
+        h.rt.elements()
+            .iter()
+            .all(|e| e.key.as_deref() != Some("row-cfg-60")),
+        "the widest row is outside the painted window"
+    );
+
+    h.click("columns-action");
+    h.click("columns-fit-name");
+    h.run_jobs();
+    settle(&mut h.rt, 120);
+    let kit = base_kit(true);
+    let widest = columns::measure(&rows[59], ColumnId::Name, kit);
+    let page = rows
+        .iter()
+        .take(59)
+        .map(|row| columns::measure(row, ColumnId::Name, kit))
+        .fold(0.0, f32::max);
+    assert!(
+        widest > page + 100.0,
+        "the seeded widest row ({widest}) is far wider than anything the page paints ({page})"
+    );
+    let expected = (widest + FIT_CHROME)
+        .clamp(ColumnId::Name.min_width(), ColumnId::MAX_WIDTH)
+        .round();
+    assert!(
+        expected < ColumnId::MAX_WIDTH,
+        "the off-screen width stays below MAX_WIDTH so the exact measurement is visible: {expected}"
+    );
+    let fitted = h.rt.state.layout.width(ColumnId::Name);
+    assert_eq!(
+        fitted, expected,
+        "Fit measured the off-screen row rather than the visible page"
+    );
+    assert_eq!(header_width(&h.rt, "name"), fitted);
+    assert_eq!(h.stored_layout().width(ColumnId::Name), fitted);
 }
 
 #[test]
@@ -889,6 +965,191 @@ fn reorder_through_the_sheet_and_reset_order() {
     assert_eq!(
         header_titles(&h.rt),
         ["Name", "Endpoint", "Health", "Group"]
+    );
+
+    // Each reset touches only its own dimension, and every one of them saves.
+    // Break all three dimensions first. The down-group click queues its own
+    // save; run it, so the next job on the queue is the reset's and nothing
+    // else's.
+    h.click("columns-down-group");
+    h.run_jobs();
+    h.rt.update(|app, _| {
+        app.layout.set_width(ColumnId::Health, 300.0);
+        app.layout.set_hidden(ColumnId::Group, true);
+        app.sync();
+    });
+    h.frame();
+    let broken = h.rt.state.layout;
+    assert_ne!(broken.order(), &ColumnId::ALL);
+    assert!(broken.is_custom(ColumnId::Health));
+    assert!(!broken.is_visible(ColumnId::Group));
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "breaking the layout by hand queues no save"
+    );
+
+    h.click("columns-reset-widths");
+    let widths_reset = h.rt.state.layout;
+    assert!(
+        !widths_reset.is_custom(ColumnId::Health),
+        "the widths reset cleared the custom width"
+    );
+    assert_eq!(
+        widths_reset.order(),
+        broken.order(),
+        "reset-widths left the order alone"
+    );
+    assert_eq!(
+        widths_reset.is_visible(ColumnId::Group),
+        broken.is_visible(ColumnId::Group),
+        "reset-widths left the visibility alone"
+    );
+    let Job::SaveLayout { layout: saved } = h.jobs.try_recv().expect("reset-widths saves") else {
+        panic!("reset-widths saves the layout, and nothing else");
+    };
+    assert_eq!(
+        saved, widths_reset,
+        "the save carries the layout the app now holds"
+    );
+    h.deliver(vec![Job::SaveLayout { layout: saved }]);
+    assert_eq!(
+        h.stored_layout(),
+        widths_reset,
+        "the store holds the widths reset"
+    );
+
+    // Give Health a custom width before reset-visibility so the test proves
+    // reset-visibility leaves custom widths and custom order intact.
+    h.rt.update(|app, _| {
+        app.layout.set_width(ColumnId::Health, 300.0);
+        app.sync();
+    });
+    h.frame();
+    h.click("columns-reset-visibility");
+    let visibility_reset = h.rt.state.layout;
+    assert!(
+        visibility_reset.is_visible(ColumnId::Group),
+        "reset-visibility restored the hidden column"
+    );
+    assert_eq!(
+        visibility_reset.order(),
+        widths_reset.order(),
+        "reset-visibility left the order alone"
+    );
+    assert_eq!(
+        visibility_reset.width(ColumnId::Health),
+        300.0,
+        "reset-visibility left the custom width alone"
+    );
+    let Job::SaveLayout { layout: saved } = h.jobs.try_recv().expect("reset-visibility saves")
+    else {
+        panic!("reset-visibility saves the layout");
+    };
+    assert_eq!(saved, visibility_reset);
+    h.deliver(vec![Job::SaveLayout { layout: saved }]);
+    assert_eq!(
+        h.stored_layout(),
+        visibility_reset,
+        "the store holds the visibility reset"
+    );
+
+    // reset-all from a state broken in all three dimensions at once.
+    h.click("columns-down-group");
+    h.run_jobs();
+    h.rt.update(|app, _| {
+        app.layout.set_hidden(ColumnId::Group, true);
+        app.sync();
+    });
+    h.frame();
+    assert!(h.rt.state.layout.is_custom(ColumnId::Health));
+    assert!(!h.rt.state.layout.is_visible(ColumnId::Group));
+    assert_ne!(h.rt.state.layout.order(), &ColumnId::ALL);
+    h.click("columns-reset-all");
+    assert_eq!(
+        h.rt.state.layout,
+        ColumnLayout::default(),
+        "reset-all is whole"
+    );
+    let Job::SaveLayout { layout: saved } = h.jobs.try_recv().expect("reset-all saves") else {
+        panic!("reset-all saves the layout");
+    };
+    assert_eq!(saved, ColumnLayout::default());
+    h.deliver(vec![Job::SaveLayout { layout: saved }]);
+    assert_eq!(h.stored_layout(), ColumnLayout::default());
+}
+
+#[test]
+fn horizontal_scroll_moves_header_and_rows_together() {
+    let mut h = Harness::new(library());
+    h.load();
+    // Wide columns push the table's content past its viewport, so the
+    // scroll_wide table scrolls sideways.
+    h.rt.update(|app, _| {
+        for column in [ColumnId::Health, ColumnId::Group] {
+            app.layout.set_width(column, ColumnId::MAX_WIDTH);
+        }
+        app.sync();
+    });
+    settle(&mut h.rt, 120);
+    let content = content_width(&h.rt);
+    let viewport = viewport_width(&h.rt);
+    assert!(
+        content > viewport,
+        "the columns overflow: content {content} vs viewport {viewport}"
+    );
+
+    // Group sits after the frozen lead and Name, so it scrolls. Its header
+    // and a row's Group cell are read together before and after the scroll.
+    let row_id = h.rt.state.visible[0].clone();
+    let group_x = |rt: &Runtime<App>| {
+        let header = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "columnheader" && !e.exiting && e.key.as_deref() == Some("group"))
+            .expect("the Group header is built");
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "row" && !e.exiting && e.key.as_deref() == Some(&format!("row-{row_id}"))
+            })
+            .expect("the first row is mounted");
+        let cell = cell_in(rt, &row.path, "group").expect("the row's Group cell");
+        (header.rect[0], cell.rect[0])
+    };
+    let before = group_x(&h.rt);
+    assert!(
+        (before.0 - before.1).abs() <= 0.5,
+        "at rest the header and the cell share an x: {before:?}"
+    );
+
+    h.rt.update(|_, tx| tx.scroll_to_instant("viewport", 240.0, 0.0));
+    h.rt.frame(1.0 / 60.0);
+    settle(&mut h.rt, 120);
+    let after = group_x(&h.rt);
+    let (header_moved, cell_moved) = (before.0 - after.0, before.1 - after.1);
+    assert!(
+        (header_moved - 240.0).abs() <= 1.0,
+        "header moved by the 240pt horizontal scroll: {header_moved:.1}"
+    );
+    assert!(
+        (header_moved - cell_moved).abs() <= 0.5,
+        "header moved {header_moved:.1} and cell moved {cell_moved:.1}: they stay aligned"
+    );
+    assert!(
+        (after.0 - after.1).abs() <= 0.5,
+        "and still share an x afterwards: {after:?}"
+    );
+    // The frozen lead never moves with the scroll.
+    let lead_header =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "columnheader" && !e.exiting && e.key.as_deref() == Some("lead"))
+            .expect("the lead header");
+    assert!(
+        lead_header.rect[0] >= 0.0,
+        "the frozen lead stays at the viewport's left edge: {:.1}",
+        lead_header.rect[0]
     );
 }
 
@@ -1059,6 +1320,138 @@ fn a_loopback_endpoint_renders_whole() {
         texts.push(text.text.clone().unwrap_or_default());
     }
     assert_eq!(texts, [":10801", "[::1]:10801"]);
+}
+
+fn rows_reply_with(rows: Vec<ProxyConfig>, now: i64, error: Option<String>) -> RowsReply {
+    RowsReply {
+        rows,
+        running: HashSet::new(),
+        layout: ColumnLayout::default(),
+        panes: PaneLayout::default(),
+        groups: Vec::new(),
+        subscriptions: Vec::new(),
+        traffic: HashMap::new(),
+        health: HashMap::new(),
+        history: HashMap::new(),
+        logs: HashMap::new(),
+        presets: Vec::new(),
+        rule_sets: Vec::new(),
+        settings: Settings::default(),
+        now,
+        error,
+        restored: None,
+        unclean_exit_snapshot: None,
+    }
+}
+
+fn first_run_built(rt: &Runtime<App>) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("first-run-plate") && !e.exiting)
+}
+
+#[test]
+fn a_failed_library_load_never_paints_the_first_run_plate() {
+    let mut h = Harness::new(library());
+    let failed = rows_reply_with(Vec::new(), 1_700_000_000, Some("db corrupt".to_owned()));
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::Rows(Box::new(failed))));
+    h.frame();
+
+    assert!(
+        !first_run_built(&h.rt),
+        "a broken library must never paint the first-run plate"
+    );
+    assert!(
+        !h.rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("start-all") && !e.exiting),
+        "Start all is omitted when the library failed to load"
+    );
+    let status = status_text(&h.rt);
+    assert!(
+        status.contains("db corrupt"),
+        "status strip surfaces the store error: {status:?}"
+    );
+    // Calling Start all directly still sends nothing and never claims an empty library.
+    h.rt.update(|app, _| app.all(BatchVerb::Start));
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "Start all sends no batch when no rows loaded"
+    );
+    assert!(
+        h.rt.state.batch.is_none(),
+        "no batch result claims Started 0"
+    );
+}
+
+#[test]
+fn a_late_success_after_a_failed_load_repaints_normally() {
+    let mut h = Harness::new(library());
+    let failed = rows_reply_with(Vec::new(), 1_700_000_000, Some("db corrupt".to_owned()));
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::Rows(Box::new(failed))));
+    h.frame();
+    assert!(!first_run_built(&h.rt));
+
+    let good = library();
+    let rows = good.list().expect("rows");
+    let ok = rows_reply_with(rows, 1_700_000_005, None);
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::Rows(Box::new(ok))));
+    h.frame();
+
+    assert!(!first_run_built(&h.rt), "table replaced the blank state");
+    let visible_rows = h
+        .rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.role == "row" && !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("row-"))
+        })
+        .count();
+    assert_eq!(visible_rows, 4, "all loaded rows repaint");
+}
+
+#[test]
+fn reload_before_root_defers_the_store_error() {
+    // A failed load that arrives before any successful load keeps `rows` empty
+    // and `load_failed == true`: no plate, error held in notice, ready to clear
+    // once a later load succeeds.
+    let mut h = Harness::new(library());
+    let failed = rows_reply_with(Vec::new(), 1_700_000_000, Some("disk I/O error".to_owned()));
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::Rows(Box::new(failed))));
+    h.frame();
+
+    assert!(h.rt.state.load_failed);
+    assert!(h.rt.state.rows.is_empty());
+    assert!(!first_run_built(&h.rt));
+    assert!(status_text(&h.rt).contains("disk I/O error"));
+}
+
+#[test]
+fn reload_after_root_delivers_the_store_error_in_the_same_turn() {
+    // First load succeeds and paints the library; a subsequent failed reload
+    // keeps the prior rows visible and surfaces the error in the same turn.
+    let mut h = Harness::new(library());
+    h.load();
+    assert_eq!(h.rt.state.rows.len(), 4);
+    assert!(!first_run_built(&h.rt));
+
+    let failed = rows_reply_with(
+        Vec::new(),
+        1_700_000_010,
+        Some("database is locked".to_owned()),
+    );
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::Rows(Box::new(failed))));
+    h.frame();
+
+    assert!(h.rt.state.load_failed);
+    assert_eq!(h.rt.state.rows.len(), 4, "existing rows are preserved");
+    assert!(!first_run_built(&h.rt));
+    assert!(
+        status_text(&h.rt).contains("database is locked"),
+        "error surfaces in the same turn: {:?}",
+        status_text(&h.rt)
+    );
 }
 
 #[path = "tests_batch.rs"]

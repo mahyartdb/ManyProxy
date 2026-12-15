@@ -177,6 +177,11 @@ enum Job {
     /// the controllers for connections, read the stored traffic totals. Sent
     /// on a cadence from the frame's poll, only while something shows it.
     Poll,
+    /// Periodic background re-probe of serving rows on healthy shards. Runs the
+    /// same URL-test path as `BatchVerb::Test` without flipping `app.testing`.
+    Reprobe {
+        ids: Vec<String>,
+    },
     /// Ask the running probe batch to stop at its next row.
     StopTests,
     /// Write what an intake parses to: the text and the files, read again at
@@ -281,6 +286,10 @@ struct RowsReply {
     /// reply: the configs it started, the ones it could not, and the LAN
     /// ones waiting for their confirm.
     restored: Option<Box<LaunchRestore>>,
+    /// How many configs the running snapshot still named at boot, when the
+    /// previous exit was not clean. `None` when there is nothing to say:
+    /// a clean exit, or a later list.
+    unclean_exit_snapshot: Option<usize>,
     /// The worker's clock when it read the library, in Unix seconds.
     now: i64,
     error: Option<String>,
@@ -408,6 +417,11 @@ enum Msg {
     /// The engine's answer to a poll: its binary, the lines it wrote since
     /// the last visit, the live connections, and the stored traffic totals.
     Polled(Box<PollReply>),
+    /// Fresh verdicts and history from a periodic background re-probe.
+    Reprobed {
+        health: HashMap<String, RowHealth>,
+        history: HashMap<String, Vec<HealthHistoryEntry>>,
+    },
     /// The probe batch was asked to stop.
     TestsStopped,
     /// One new config landed, or the store refused it.
@@ -482,6 +496,13 @@ enum RollbackFailure {
     /// The store holds the previous settings, and the engine refused to
     /// start them: the row is as it was, and nothing serves.
     WrittenNotStarted(String),
+}
+
+struct ProbeOutcome {
+    health: HashMap<String, RowHealth>,
+    history: HashMap<String, Vec<HealthHistoryEntry>>,
+    applied: Vec<String>,
+    failed: Vec<(String, String)>,
 }
 
 /// What one import wrote, as the store counted it.
@@ -622,6 +643,8 @@ struct Worker {
     jobs: Option<Sender<Job>>,
     /// Whether the first list's launch restore ran, so it runs once.
     restored: bool,
+    #[cfg(test)]
+    test_prober: Option<Box<dyn manyproxy_core::HealthProber + Send + Sync>>,
     #[cfg(not(test))]
     reaped: bool,
 }
@@ -640,6 +663,8 @@ impl Worker {
             started_at: manyproxy_core::now_unix(),
             jobs: None,
             restored: false,
+            #[cfg(test)]
+            test_prober: None,
             #[cfg(not(test))]
             reaped: false,
         }
@@ -649,6 +674,7 @@ impl Worker {
         match job {
             Job::Load => self.rows(),
             Job::Poll => self.poll(),
+            Job::Reprobe { ids } => self.reprobe(ids),
             Job::StopTests => {
                 self.stop_tests
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -779,6 +805,17 @@ impl Worker {
                     self.engine.active_ids()
                 };
                 let _ = self.snapshot_running(&serving);
+                // The clean-exit mark rides the same job: every engine
+                // stopped, so the session reached an orderly exit. A kill
+                // or crash never gets here, and the next boot reads the
+                // mark dirty. The store's meta carries it — the old
+                // `running.marker` sibling file is gone, and nothing else
+                // writes a file for this.
+                if stopped {
+                    if let Ok(store) = self.store_mut() {
+                        let _ = store.set_last_clean_exit(true);
+                    }
+                }
                 Msg::Quitting { serving }
             }
             Job::SaveLayout { layout } => {
@@ -813,8 +850,15 @@ impl Worker {
                                 .ok()
                                 .flatten()
                                 .map_or_else(|| id.clone(), |row| row.name);
-                            if self.engine.is_running(&id) {
-                                let _ = self.engine.stop_one_result(&id);
+                            // A stop the engine refuses leaves the row
+                            // serving, so it must not be removed: the delete
+                            // names it in `failed` and the row stays intact
+                            // for the user to see the refusal and retry.
+                            if self.engine.is_running(&id)
+                                && self.engine.stop_one_result(&id).1.is_some()
+                            {
+                                failed.push(name);
+                                continue;
                             }
                             match store.remove(&id) {
                                 Ok(true) => {
@@ -1452,88 +1496,22 @@ impl Worker {
                 }
                 (applied, failed)
             }
-            BatchVerb::Test => match open(&mut self.library) {
-                Err(error) => (
-                    Vec::new(),
-                    ids.iter().map(|id| (id.clone(), error.clone())).collect(),
-                ),
-                Ok(rows) => {
-                    let configs: Vec<ProxyConfig> = ids
+            BatchVerb::Test => {
+                let outcome = self.probe_ids(&ids, now);
+                return Msg::Batch {
+                    verb,
+                    applied: outcome.applied,
+                    failed: outcome.failed,
+                    generations,
+                    running: ids
                         .iter()
-                        .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
-                        .collect();
-                    let test_url = self
-                        .store_mut()
-                        .ok()
-                        .and_then(|store| store.test_url())
-                        .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
-                    // A fresh batch clears the flag a last one left, so Stop
-                    // testing stops the batch it was pressed in and none after.
-                    self.stop_tests
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    let prober = manyproxy_core::RealHealthProber::default();
-                    let outcomes = manyproxy_core::test_all_stoppable(
-                        &configs,
-                        &test_url,
-                        &prober,
-                        &self.stop_tests,
-                    );
-                    let mut applied = Vec::new();
-                    let mut failed = Vec::new();
-                    for outcome in &outcomes {
-                        self.health.record_outcome(outcome);
-                        let id = outcome.sample.config_id.clone();
-                        match outcome.success {
-                            Some(_) => applied.push(id),
-                            None => failed.push((
-                                id,
-                                outcome
-                                    .sample
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| t!("notice.probe.no-answer").to_owned()),
-                            )),
-                        }
-                    }
-                    // A store that refuses the history keeps this session's
-                    // verdict: the probe did run, and the inspector may say so.
-                    let snapshots: Vec<HealthSnapshot> = outcomes
-                        .iter()
-                        .map(|outcome| HealthSnapshot {
-                            config_id: outcome.sample.config_id.clone(),
-                            at: outcome.sample.at,
-                            kind: outcome.sample.kind.as_str().to_owned(),
-                            latency_ms: outcome.sample.latency_ms,
-                            error: outcome.sample.error.clone(),
-                        })
-                        .collect();
-                    if let Ok(store) = self.store_mut() {
-                        let _ = store.save_health_snapshots(&snapshots);
-                    }
-                    (applied, failed)
-                }
-            },
-        };
-        let (health, history) = if verb == BatchVerb::Test {
-            let health = ids
-                .iter()
-                .map(|id| (id.clone(), self.health.status(id)))
-                .collect();
-            let since = now.saturating_sub(90 * 86_400);
-            let history = ids
-                .iter()
-                .map(|id| {
-                    let entries = self
-                        .store_mut()
-                        .ok()
-                        .and_then(|store| store.load_health_history(id, Some(since)).ok())
-                        .unwrap_or_default();
-                    (id.clone(), entries)
-                })
-                .collect();
-            (health, history)
-        } else {
-            (HashMap::new(), HashMap::new())
+                        .filter(|id| self.engine.is_running(id))
+                        .cloned()
+                        .collect(),
+                    health: outcome.health,
+                    history: outcome.history,
+                };
+            }
         };
         Msg::Batch {
             verb,
@@ -1545,29 +1523,165 @@ impl Worker {
                 .filter(|id| self.engine.is_running(id))
                 .cloned()
                 .collect(),
+            health: HashMap::new(),
+            history: HashMap::new(),
+        }
+    }
+
+    /// Runs URL-test probes for `ids`, records outcomes in memory and in the
+    /// store, and returns fresh verdicts and history for each requested id.
+    fn probe_ids(&mut self, ids: &[String], now: i64) -> ProbeOutcome {
+        let open = |library: &mut Option<Result<Store, String>>| {
+            library
+                .get_or_insert_with(|| {
+                    Store::open_file(&Store::default_path()).map_err(|error| error.to_string())
+                })
+                .as_mut()
+                .map_err(|error| error.clone())
+                .and_then(|store| store.list().map_err(|error| error.to_string()))
+        };
+        let (applied, failed) = match open(&mut self.library) {
+            Err(error) => (
+                Vec::new(),
+                ids.iter().map(|id| (id.clone(), error.clone())).collect(),
+            ),
+            Ok(rows) => {
+                let configs: Vec<ProxyConfig> = ids
+                    .iter()
+                    .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
+                    .collect();
+                let test_url = self
+                    .store_mut()
+                    .ok()
+                    .and_then(|store| store.test_url())
+                    .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
+                // A fresh batch clears the flag a last one left, so Stop
+                // testing stops the batch it was pressed in and none after.
+                self.stop_tests
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let prober = self.prober();
+                let outcomes = manyproxy_core::test_all_stoppable(
+                    &configs,
+                    &test_url,
+                    prober.as_ref(),
+                    &self.stop_tests,
+                );
+                let mut applied = Vec::new();
+                let mut failed = Vec::new();
+                for outcome in &outcomes {
+                    self.health.record_outcome(outcome);
+                    let id = outcome.sample.config_id.clone();
+                    match outcome.success {
+                        Some(_) => applied.push(id),
+                        None => failed.push((
+                            id,
+                            outcome
+                                .sample
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| t!("notice.probe.no-answer").to_owned()),
+                        )),
+                    }
+                }
+                // A store that refuses the history keeps this session's
+                // verdict: the probe did run, and the inspector may say so.
+                let snapshots: Vec<HealthSnapshot> = outcomes
+                    .iter()
+                    .map(|outcome| HealthSnapshot {
+                        config_id: outcome.sample.config_id.clone(),
+                        at: outcome.sample.at,
+                        kind: outcome.sample.kind.as_str().to_owned(),
+                        latency_ms: outcome.sample.latency_ms,
+                        error: outcome.sample.error.clone(),
+                    })
+                    .collect();
+                if let Ok(store) = self.store_mut() {
+                    let _ = store.save_health_snapshots(&snapshots);
+                }
+                (applied, failed)
+            }
+        };
+        let health = ids
+            .iter()
+            .map(|id| (id.clone(), self.health.status(id)))
+            .collect();
+        let since = now.saturating_sub(90 * 86_400);
+        let history = ids
+            .iter()
+            .map(|id| {
+                let entries = self
+                    .store_mut()
+                    .ok()
+                    .and_then(|store| store.load_health_history(id, Some(since)).ok())
+                    .unwrap_or_default();
+                (id.clone(), entries)
+            })
+            .collect();
+        ProbeOutcome {
             health,
             history,
+            applied,
+            failed,
         }
+    }
+
+    fn reprobe(&mut self, ids: Vec<String>) -> Msg {
+        let now = manyproxy_core::now_unix();
+        let crashed: HashSet<String> = self.engine.ids_on_crashed_shards().into_iter().collect();
+        let live_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.engine.is_running(id) && !crashed.contains(id))
+            .collect();
+        if live_ids.is_empty() {
+            return Msg::Reprobed {
+                health: HashMap::new(),
+                history: HashMap::new(),
+            };
+        }
+        let outcome = self.probe_ids(&live_ids, now);
+        Msg::Reprobed {
+            health: outcome.health,
+            history: outcome.history,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn prober(&self) -> Box<dyn manyproxy_core::HealthProber + Send + Sync> {
+        Box::new(manyproxy_core::RealHealthProber::default())
+    }
+
+    #[cfg(test)]
+    fn prober(&self) -> Box<dyn manyproxy_core::HealthProber + Send + Sync> {
+        self.test_prober
+            .as_ref()
+            .map(|prober| prober.clone_box())
+            .unwrap_or_else(|| Box::new(manyproxy_core::RealHealthProber::default()))
     }
 
     /// Brings back what was serving at the last exit, once, on the first
     /// list. A config comes back only with the app-wide `Restore on launch`
     /// setting on and its own switch on; one bound beyond the machine waits
     /// for its confirm and starts nothing yet. A row the engine refuses is
-    /// named, never counted as started, and never switched.
-    fn restore(&mut self, rows: &[ProxyConfig], settings: &Settings) -> LaunchRestore {
+    /// named, never counted as started, and never switched. Returns too
+    /// how many configs the snapshot still named, for the unclean-exit
+    /// notice: the last exit was not an orderly one, so the snapshot may
+    /// name processes that never stopped.
+    fn restore(&mut self, rows: &[ProxyConfig], settings: &Settings) -> (LaunchRestore, usize) {
         let mut restored = LaunchRestore {
             started: Vec::new(),
             failed: Vec::new(),
             gated: Vec::new(),
         };
-        if !settings.restore_running {
-            return restored;
-        }
+        // The snapshot is read whatever the setting says: the unclean-exit
+        // notice counts what the last exit left marked, restore or not.
         let snapshot = match self.store_mut() {
             Ok(store) => store.load_running_snapshot(),
-            Err(_) => return restored,
+            Err(_) => return (restored, 0),
         };
+        let snapshotted = snapshot.len();
+        if !settings.restore_running {
+            return (restored, snapshotted);
+        }
         let (now, gated) = partition_restore(rows, &snapshot);
         restored.gated = gated;
         for row in now {
@@ -1580,7 +1694,7 @@ impl Worker {
                 restored.failed.push(row.name.clone());
             }
         }
-        restored
+        (restored, snapshotted)
     }
 
     fn rows(&mut self) -> Msg {
@@ -1595,6 +1709,10 @@ impl Worker {
             let rule_sets = store.list_rule_sets().unwrap_or_default();
             let snapshots = store.load_health_snapshots().unwrap_or_default();
             let settings = Settings::read(store);
+            // Read here, where the library is already open: an absent key is
+            // dirty, so a fresh store boots assuming the last exit was not
+            // an orderly one.
+            let clean_exit = store.last_clean_exit();
             store
                 .list()
                 .map(|rows| {
@@ -1621,6 +1739,7 @@ impl Worker {
                         snapshots,
                         settings,
                         history,
+                        clean_exit,
                     )
                 })
                 .map_err(|error| error.to_string())
@@ -1638,6 +1757,7 @@ impl Worker {
                 snapshots,
                 settings,
                 history,
+                clean_exit,
             )) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
@@ -1656,12 +1776,20 @@ impl Worker {
                 }
                 self.ingest_logs(&rows);
                 // Once, on the first list: bring back what was serving at
-                // the last exit, behind both switches.
-                let restored = if self.restored {
-                    None
+                // the last exit, behind both switches. With the exit before
+                // it not clean, the snapshot's count rides the reply for
+                // the boot's one unclean-exit notice.
+                let (restored, snapshotted) = if self.restored {
+                    (None, 0)
                 } else {
                     self.restored = true;
-                    Some(Box::new(self.restore(&rows, &settings)))
+                    let (restored, snapshotted) = self.restore(&rows, &settings);
+                    (Some(Box::new(restored)), snapshotted)
+                };
+                let unclean_exit_snapshot = if restored.is_some() && !clean_exit {
+                    snapshotted
+                } else {
+                    0
                 };
                 let health = rows
                     .iter()
@@ -1702,6 +1830,8 @@ impl Worker {
                     now,
                     error: None,
                     restored,
+                    unclean_exit_snapshot: (unclean_exit_snapshot > 0)
+                        .then_some(unclean_exit_snapshot),
                 }))
             }
             Err(error) => Msg::Rows(Box::new(RowsReply {
@@ -1721,6 +1851,7 @@ impl Worker {
                 now,
                 error: Some(error),
                 restored: None,
+                unclean_exit_snapshot: None,
             })),
         }
     }
@@ -1861,6 +1992,9 @@ pub struct App {
     /// When the next engine poll is due, in seconds since start; `None`
     /// when nothing is scheduled.
     poll_due: Option<f64>,
+    /// When the next periodic serving-row re-probe is due, in seconds since
+    /// start; `None` until polling starts.
+    reprobe_due: Option<f64>,
     /// Whether the app polls the engine at all. `run()` arms it once the
     /// window is ready; a harness or a scene never does, so a test's job
     /// queue holds exactly the jobs the test sent.
@@ -1922,6 +2056,9 @@ pub struct App {
     /// Whether the plate has asked for the keyboard. It asks once, on the
     /// first empty reply, so a later read never pulls it back.
     plate_focus_asked: bool,
+    /// Whether the latest library load failed. Suppresses the first-run plate
+    /// until a subsequent load succeeds so a broken DB never looks empty.
+    load_failed: bool,
     /// The import preview: the intake waiting for its commit, and what it
     /// parses to. `None` when no preview is open.
     pub(crate) preview: Option<forms::import::Preview>,
@@ -2052,6 +2189,7 @@ impl App {
             launched_at: None,
             now: None,
             poll_due: None,
+            reprobe_due: None,
             polling: false,
             banner: None,
             seen_panes: PaneLayout::default(),
@@ -2072,6 +2210,7 @@ impl App {
             plate: first_run::Plate::default(),
             ever_had_configs: false,
             plate_focus_asked: false,
+            load_failed: false,
             preview: None,
             importing: false,
             sub_form: forms::SubForm::blank(),
@@ -2527,6 +2666,40 @@ impl App {
         }
         self.poll_due = Some(now + cadence);
         self.send(Job::Poll);
+        self.poll_reprobe(now, tx);
+        false
+    }
+
+    /// Periodic background re-probe of serving rows on healthy shards. Rides
+    /// the engine poll's visibility and Ready gates; skips while a user probe
+    /// batch is in flight so it never collides with `Stop testing`.
+    pub fn poll_reprobe(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.polling || !tx.window_visible() || self.engine != Engine::Ready {
+            return false;
+        }
+        let cadence = manyproxy_core::REPROBE_TICK_SECS as f64;
+        let due = *self.reprobe_due.get_or_insert(now + cadence);
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        if self.testing {
+            // Re-arm one cadence ahead without firing while a user batch runs.
+            self.reprobe_due = Some(now + cadence);
+            tx.wake_after(Duration::from_secs_f64(cadence));
+            return false;
+        }
+        self.reprobe_due = Some(now + cadence);
+        let ids: Vec<String> = self
+            .running
+            .iter()
+            .filter(|id| !self.crashed.contains(*id))
+            .cloned()
+            .collect();
+        if !ids.is_empty() {
+            self.send(Job::Reprobe { ids });
+        }
+        tx.wake_after(Duration::from_secs_f64(cadence));
         false
     }
 
@@ -3686,7 +3859,27 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 now,
                 error,
                 restored,
+                unclean_exit_snapshot,
             } = *reply;
+            if let Some(error) = error {
+                app.load_failed = true;
+                app.now = Some(now);
+                app.notice = Some(Notice::Error(tf!(
+                    "notice.library.read-failed",
+                    error = error
+                )));
+                _tx.instant();
+                if let Some(count) = unclean_exit_snapshot {
+                    if count > 0 {
+                        app.toast(
+                            ToastSpec::warning(tpf!("notice.quit.unclean-exit", count))
+                                .key("unclean-exit"),
+                        );
+                    }
+                }
+                return true;
+            }
+            app.load_failed = false;
             app.rows = rows;
             app.running = running;
             app.layout = layout;
@@ -3719,12 +3912,6 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.sync();
             // A reply lands whole: the sparkline draws, it never animates.
             _tx.instant();
-            if let Some(error) = error {
-                app.notice = Some(Notice::Error(tf!(
-                    "notice.library.read-failed",
-                    error = error
-                )));
-            }
             // The first list's launch restore: the LAN rows wait for their
             // confirm, which lands with the rows it names. It is the same
             // confirm a Start all opens, and Cancel starts none of them.
@@ -3744,6 +3931,18 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         "notice.restore.failed",
                         names = restored.failed.join(", ")
                     )));
+                }
+            }
+            // The boot's one unclean-exit notice: the previous session did
+            // not reach an orderly exit and its snapshot still names
+            // configs. It rides the first list's reply, so it is per-boot
+            // by construction and nothing persists the having-been-shown.
+            if let Some(count) = unclean_exit_snapshot {
+                if count > 0 {
+                    app.toast(
+                        ToastSpec::warning(tpf!("notice.quit.unclean-exit", count))
+                            .key("unclean-exit"),
+                    );
                 }
             }
             // The kit's set is cleared whole: a removed selected row takes
@@ -4333,6 +4532,17 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.launched_at = Some(started_at);
             // Data arriving changes text and mark in place: a reply lands at
             // once, and no row animates on it.
+            _tx.instant();
+            app.sync();
+            true
+        }
+        Msg::Reprobed { health, history } => {
+            for (id, verdict) in health {
+                app.health.insert(id, verdict);
+            }
+            for (id, entries) in history {
+                app.history.insert(id, entries);
+            }
             _tx.instant();
             app.sync();
             true

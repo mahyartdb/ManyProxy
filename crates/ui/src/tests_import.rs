@@ -345,6 +345,75 @@ fn dialog_footer_ok_commits_import_end_to_end() {
         "{}",
         toast_words(&h.rt)
     );
+    // An import is a write, never a lever: no job after the import starts
+    // or batches anything, and nothing serves.
+    assert!(
+        h.rt.state.running.is_empty(),
+        "an import starts nothing: {:?}",
+        h.rt.state.running
+    );
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "the import sent no follow-up job"
+    );
+    let _ = std::fs::remove_file(&file);
+}
+
+/// Old `import_commit_selects_and_checks_new_rows`, as 12b row 5 decided it:
+/// leave-the-selection-alone. An import commit reloads the library and never
+/// touches the set; the "checked" half of the old name is retired by
+/// contract, and asserts nothing here.
+#[test]
+fn import_commit_leaves_the_selection_alone() {
+    let mut h = empty();
+    let file = std::env::temp_dir().join("manyproxy-import-selection-test.txt");
+    std::fs::write(&file, format!("{LINK_A}\n{LINK_B}")).expect("the fixture writes");
+
+    // The selection the user holds while the import commits: the table is up
+    // once one row exists, so seed one through the worker's own Add path.
+    h.rt.update(|app, _| {
+        app.send(Job::Add {
+            input: NewConfig {
+                name: "Held row".to_owned(),
+                protocol: "vless".to_owned(),
+                params: Secret::new(
+                    r#"{"type":"vless","server":"edge.example.net","server_port":443,"uuid":"3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234"}"#,
+                ),
+                group: "work".to_owned(),
+                bind_ip: "127.0.0.1".to_owned(),
+                port: "10811".to_owned(),
+            },
+        });
+    });
+    drain(&mut h);
+    h.frame();
+    assert_eq!(h.rt.state.rows.len(), 1, "the seed landed");
+    let held = h.rt.state.rows[0].id.clone();
+    let (x, y) = h.rt.find(&format!("row-{held}")).unwrap();
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert_eq!(h.rt.state.selected_ids(), vec![held.clone()]);
+    let selection_before = h.rt.state.selected_ids();
+
+    // The preview opens over the held selection; committing reloads.
+    h.rt.update(|app, _| {
+        app.preview = Some(crate::forms::import::Preview::read(
+            crate::forms::import::Intake::files(vec![file.clone()]),
+        ));
+    });
+    h.frame();
+    assert!(built(&h.rt, "import-dialog-dialog"), "the preview is open");
+    h.click("import-commit");
+    drain(&mut h);
+    assert_eq!(dialogs(&h.rt), 0, "the commit closes the preview");
+    assert_eq!(h.rt.state.rows.len(), 3, "the two links landed");
+    assert_eq!(
+        h.rt.state.selected_ids(),
+        selection_before,
+        "the set is exactly what the user held, untouched by the reload"
+    );
+
     let _ = std::fs::remove_file(&file);
 }
 
@@ -898,4 +967,274 @@ fn duplicate_subscription_url_warns_without_double_row() {
         "{error}"
     );
     assert!(error.contains("No duplicate was added"), "{error}");
+}
+
+/// New: `Edit` on one source prefills, and a save persists all four fields —
+/// label, URL, interval and the auto switch — and the manager's own list
+/// reads back what the store now holds. Shares the body with the old
+/// `commit_subscription_auto_rereads_current`.
+#[test]
+fn edit_subscription_persists_and_refreshes() {
+    let (mut h, free, _) = with_subscriptions();
+    h.click("nav-source-0");
+    h.click("source-manage");
+    settle(&mut h.rt, 120);
+    assert!(
+        built(&h.rt, "subscriptions-dialog-dialog"),
+        "the manager is open"
+    );
+    // The source's own row sits below the draft: a user scrolls its Edit
+    // into view, and the test does too.
+    reveal_sub(
+        &mut h,
+        &format!("sub-edit-{free}"),
+        &format!("sub-edit-{free}"),
+    );
+    h.click(&format!("sub-edit-{free}"));
+    settle(&mut h.rt, 120);
+    assert_eq!(
+        h.rt.state.sub_form.label.text, "Free plan",
+        "the draft reads back from the source"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.url.text,
+        "http://free.example.com/sub.txt"
+    );
+    assert!(
+        !h.rt.state.sub_form.auto_refresh,
+        "the stored switch is read"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.interval_secs, 86_400,
+        "the daily default"
+    );
+
+    h.rt.update(|app, _| {
+        app.sub_form.label.replace_text("Free plan (EU)");
+        app.sub_form
+            .url
+            .replace_text("https://eu.example.com/sub.txt");
+    });
+    h.frame();
+    // The switch flips through its own control, as a user flips it.
+    h.click("sub-auto");
+    assert!(h.rt.state.sub_form.auto_refresh, "the switch is back on");
+    // The interval picker sits below the fold: a user scrolls it into view.
+    reveal_sub(&mut h, "sub-interval-options/segment1", "segment1");
+    h.click("sub-interval-options/segment1");
+    assert_eq!(h.rt.state.sub_form.interval_secs, 3_600, "1h");
+    h.click("sub-commit");
+    drain(&mut h);
+
+    let stored = h
+        .worker
+        .library
+        .as_ref()
+        .and_then(|opened| opened.as_ref().ok())
+        .and_then(|store| store.get_subscription(&free).ok().flatten())
+        .expect("the source is still stored");
+    assert_eq!(stored.label, "Free plan (EU)", "the label persisted");
+    assert_eq!(
+        stored.url.expose(),
+        "https://eu.example.com/sub.txt",
+        "the URL persisted"
+    );
+    assert!(stored.auto_refresh, "the switch persisted");
+    assert_eq!(stored.interval_secs, 3_600, "the interval persisted");
+    assert!(
+        toast_words(&h.rt).contains("\"Free plan (EU)\" saved"),
+        "the save is said: {}",
+        toast_words(&h.rt)
+    );
+    // The manager's list reads the store: the source's own lines carry the
+    // new host, the switch and the interval.
+    let url_line = texts_under(&h.rt, &format!("sub-row-{free}")).join(" ");
+    assert!(
+        url_line.contains("eu.example.com"),
+        "the list shows the new URL: {url_line}"
+    );
+    assert!(
+        url_line.contains("On") || url_line.contains("on"),
+        "and the switch: {url_line}"
+    );
+    assert!(url_line.contains("1h"), "and the interval: {url_line}");
+}
+
+/// Old `tests/engine.rs`: a refresh asked for a source that is not in the
+/// library answers with the gone reason, and never fetches anything.
+#[test]
+fn refresh_unknown_subscription_warns_without_fetch() {
+    let (mut h, _, _) = with_subscriptions();
+    h.rt.update(|app, _| app.refresh_source("no-such-sub"));
+    h.frame();
+    let job = h.jobs.try_recv().expect("the refresh was named");
+    let Job::RefreshSources { ids } = &job else {
+        panic!("refresh sent RefreshSources, got another job")
+    };
+    assert_eq!(ids, &["no-such-sub".to_owned()][..]);
+    let msg = h.worker.exec(job);
+    assert!(matches!(msg, Msg::RefreshesStarted));
+    // No fetch thread can reach the app: the queue is quiet.
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "nothing else was sent for the unknown source"
+    );
+    // The refusal the fetch thread carries lands as the job it sends.
+    let refusal = h.worker.exec(Job::ApplyRefresh {
+        id: "no-such-sub".to_owned(),
+        url: String::new(),
+        fetched: Err("That subscription is no longer in the library.".to_owned()),
+    });
+    h.rt.update_if(|app, tx| apply(app, tx, refusal));
+    h.frame();
+    let words = match &h.rt.state.notice {
+        Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
+        None => panic!("the gone source is named: no notice"),
+    };
+    assert!(
+        words.contains("no longer in the library"),
+        "the notice says what happened: {words}"
+    );
+    assert!(
+        toast_words(&h.rt).contains("no longer in the library"),
+        "and the toast says it: {}",
+        toast_words(&h.rt)
+    );
+    // Nothing was written: the two real sources are exactly as they were.
+    assert_eq!(h.rt.state.subscriptions.len(), 2);
+}
+
+/// New: the store refuses, and every subscription surface says so honestly —
+/// the dialog's save names it on the draft, the removal names it on the
+/// notice and the toast. A query-only store is the one that always refuses.
+#[test]
+fn subscription_store_failures_are_truthful() {
+    let (mut h, free, _) = with_subscriptions();
+    h.worker
+        .library
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .set_query_only_for_test()
+        .expect("the store turns read-only");
+
+    // The dialog's save: the reply's refusal lands on the draft as its
+    // failure, and the dialog stays open with the draft intact.
+    h.rt.update(|app, _| {
+        app.edit_subscription(
+            &app.subscriptions
+                .iter()
+                .find(|sub| sub.id == free)
+                .cloned()
+                .expect("the source"),
+        );
+        app.sub_form.label.replace_text("Free plan (EU)");
+    });
+    h.frame();
+    h.click("sub-commit");
+    drain(&mut h);
+    let failure = texts_under(&h.rt, "sub-failure").join(" ");
+    assert!(
+        failure.contains("was not saved"),
+        "the save names what did not happen: {failure}"
+    );
+    assert!(
+        built(&h.rt, "subscriptions-dialog-dialog"),
+        "the dialog stays open"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.label.text, "Free plan (EU)",
+        "the draft is kept for the retry"
+    );
+
+    // A new source: the add names it on the same draft.
+    h.rt.update(|app, _| {
+        app.sub_form = forms::SubForm::blank();
+        app.sub_form
+            .url
+            .replace_text("https://fresh.example.com/sub.txt");
+    });
+    h.frame();
+    h.click("sub-commit");
+    drain(&mut h);
+    let failure = texts_under(&h.rt, "sub-failure").join(" ");
+    assert!(
+        failure.contains("was not added"),
+        "the add names what did not happen: {failure}"
+    );
+
+    // The removal: the notice and the toast both say it, and nothing went.
+    let before = h.rt.state.subscriptions.len();
+    h.rt.update(|app, _| app.remove_subscription(&free));
+    drain(&mut h);
+    let words = match &h.rt.state.notice {
+        Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
+        None => panic!("the refused removal is named: no notice"),
+    };
+    assert!(
+        words.contains("was not removed"),
+        "the notice is truthful: {words}"
+    );
+    assert!(
+        toast_words(&h.rt).contains("was not removed"),
+        "the toast is truthful: {}",
+        toast_words(&h.rt)
+    );
+    assert_eq!(
+        h.rt.state.subscriptions.len(),
+        before,
+        "nothing was removed"
+    );
+}
+
+/// New: a body landing for a source deleted while the fetch was out says so
+/// — the live message, never a panic, never a corrupt state.
+#[test]
+fn background_refresh_deleted_sub_is_silent() {
+    let (mut h, free, _) = with_subscriptions();
+    // The source is deleted before its body lands.
+    h.worker
+        .library
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .remove_subscription(&free)
+        .expect("the source goes");
+    h.rt.update(|app, _| app.load());
+    drain(&mut h);
+    assert_eq!(h.rt.state.subscriptions.len(), 1, "the source is gone");
+
+    // The body arrives for the since-deleted source, at the URL it was
+    // fetched from.
+    let msg = h.worker.exec(Job::ApplyRefresh {
+        id: free.clone(),
+        url: "http://free.example.com/sub.txt".to_owned(),
+        fetched: Ok(crate::update::Fetched {
+            body: format!("{LINK_A}\n{LINK_B}"),
+            quota: None,
+        }),
+    });
+    h.rt.update_if(|app, tx| apply(app, tx, msg));
+    drain(&mut h);
+
+    let words = match &h.rt.state.notice {
+        Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
+        None => panic!("the dead body is said: no notice"),
+    };
+    assert!(
+        words.contains("no longer in the library"),
+        "the live message: {words}"
+    );
+    // Nothing was applied: no member rows appeared, and the store is whole.
+    assert!(
+        h.rt.state.rows.is_empty(),
+        "no members were written for the gone source"
+    );
+    assert_eq!(
+        h.rt.state.subscriptions.len(),
+        1,
+        "the remaining source is untouched"
+    );
 }

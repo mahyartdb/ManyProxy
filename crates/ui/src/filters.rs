@@ -203,6 +203,12 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .on_edit(|app: &mut App| &mut app.search_edit)
                 .on_change(|app: &mut App, _| app.search_changed())
                 .on_submit(|app: &mut App, _| app.search_changed())
+                // The kit's clear button only raises `on_action` and never
+                // touches the field's text, so the field's owner empties it.
+                .on_action(|app: &mut App, _| {
+                    app.search_edit = rune::TextEdit::default();
+                    app.search_changed();
+                })
                 .build(kit)
                 .key("filter-search"),
         )

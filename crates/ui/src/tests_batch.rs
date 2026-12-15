@@ -1,6 +1,7 @@
 //! R2c: the selection grammar, the batch bar and the hovered row's actions.
 
 use super::*;
+use manyproxy_core::EngineController;
 
 /// The ids of the rows the tree marks selected, in the order the table
 /// shows them.
@@ -832,5 +833,152 @@ fn show_failures_filters_to_the_last_batch_failed_ids() {
         status_text(&h.rt),
         "Delta · Stopped",
         "a selection change drops the result"
+    );
+}
+
+/// The engine refuses a stop while another row's re-gen check is armed to
+/// fail: a bulk delete must keep every row whose stop was refused — in the
+/// store, still serving, named in the reply's `failed` — and remove the row
+/// whose stop went through.
+#[test]
+fn bug07_bulk_delete_keeps_rows_whose_stop_failed() {
+    let (engine, handle) = EngineController::fake();
+    let mut h = Harness::with_engine(startable_library_at(11301), engine);
+    h.load();
+    let (alpha, gamma) = (h.row("Alpha").id, h.row("Gamma").id);
+    // Both rows serve, the way the app records a serving row. Both must be
+    // active: stopping the last active row skips the re-gen check, and the
+    // refusal here lives in that check.
+    for row in [h.row("Alpha"), h.row("Gamma")] {
+        h.worker
+            .engine
+            .start_one_confirmed(&row)
+            .expect("the fake starts");
+    }
+    h.rt.update(|app, _| {
+        app.running.insert(alpha.clone());
+        app.running.insert(gamma.clone());
+    });
+    h.frame();
+
+    // Two selected rows: the bar's Delete confirms, then sends one job.
+    click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
+    click_with(
+        &mut h.rt,
+        &format!("row-{gamma}"),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    settle(&mut h.rt, 120);
+    h.click("batch-delete");
+    h.click("delete-confirm-delete");
+
+    // Armed before the job lands: both stops hit the re-gen check and the
+    // snapshot comes back with both rows still serving.
+    handle.fail_check("re-gen broke");
+    h.run_jobs();
+
+    let stored = |h: &Harness, id: &str| {
+        h.worker
+            .library
+            .as_ref()
+            .and_then(|opened| opened.as_ref().ok())
+            .and_then(|store| store.get(id).ok().flatten())
+    };
+    assert!(
+        stored(&h, &alpha).is_some(),
+        "a refused stop keeps Alpha in the store"
+    );
+    assert!(
+        stored(&h, &gamma).is_some(),
+        "a refused stop keeps Gamma in the store"
+    );
+    assert!(
+        h.worker.engine.is_running(&alpha) && h.worker.engine.is_running(&gamma),
+        "and both rows still serve"
+    );
+    let status = status_text(&h.rt);
+    assert!(
+        status.contains("failed"),
+        "the reply names the refusal: {status}"
+    );
+    assert!(
+        status.contains("Alpha") && status.contains("Gamma"),
+        "the failed rows are named: {status}"
+    );
+    assert!(
+        h.rt.state.rows.iter().any(|row| row.id == alpha)
+            && h.rt.state.rows.iter().any(|row| row.id == gamma),
+        "neither row left the table"
+    );
+
+    // The refusal lifted: Gamma's stop goes through, so its delete removes
+    // it; Alpha is never asked for and stays.
+    handle.clear_failures();
+    h.rt.update(|app, _| app.delete_rows(vec![gamma.clone()]));
+    h.run_jobs();
+    assert!(
+        stored(&h, &gamma).is_none(),
+        "a delete whose stop succeeds removes the row"
+    );
+    assert!(
+        stored(&h, &alpha).is_some(),
+        "the kept row is untouched by the later delete"
+    );
+    assert!(
+        !h.worker.engine.is_running(&gamma) && h.worker.engine.is_running(&alpha),
+        "Gamma stopped, Alpha still serves"
+    );
+}
+
+/// Single-row delete (immediate, no confirm) when the engine refuses the
+/// stop: the row stays in the store, still serving, and the failure is
+/// surfaced instead of a quiet removal. A second row must be active so the
+/// stopped row's re-gen check runs — the refusal lives there.
+#[test]
+fn bug07_prune_keeps_rows_whose_stop_failed() {
+    let (engine, handle) = EngineController::fake();
+    let mut h = Harness::with_engine(startable_library_at(11351), engine);
+    h.load();
+    let (alpha, gamma) = (h.row("Alpha").id, h.row("Gamma").id);
+    for row in [h.row("Alpha"), h.row("Gamma")] {
+        h.worker
+            .engine
+            .start_one_confirmed(&row)
+            .expect("the fake starts");
+    }
+    h.rt.update(|app, _| {
+        app.running.insert(alpha.clone());
+        app.running.insert(gamma.clone());
+    });
+    h.frame();
+
+    handle.fail_check("re-gen broke");
+    h.rt.update(|app, _| app.delete_rows(vec![alpha.clone()]));
+    h.run_jobs();
+
+    let stored = h
+        .worker
+        .library
+        .as_ref()
+        .and_then(|opened| opened.as_ref().ok())
+        .and_then(|store| store.get(&alpha).ok().flatten())
+        .expect("a refused stop keeps the row in the store");
+    assert_eq!(stored.name, "Alpha");
+    assert!(
+        h.worker.engine.is_running(&alpha),
+        "and the row still serves"
+    );
+    assert!(
+        h.rt.state.rows.iter().any(|row| row.id == alpha),
+        "the row stays in the table"
+    );
+    let status = status_text(&h.rt);
+    assert!(
+        status.contains("failed") && status.contains("Alpha"),
+        "the refusal is surfaced: {status}"
     );
 }

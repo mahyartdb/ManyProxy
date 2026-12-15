@@ -4,9 +4,22 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Subscription URLs and the release feed can be `https://`. The fetch transport speaks TLS, and every guard it had is unchanged: redirects are followed by hand with the policy checked at every hop, the body stays capped, and the address dialled is the one the policy validated.
+- If the last exit was not clean, the next launch says so once, naming how many configs were still marked serving.
+- Configs that are serving are re-tested every 60 seconds while the window shows, so their health figures stay current without a press. Rows on a crashed shard are skipped.
+- A panic writes a crash report into the app-data folder before the app goes down.
+
 ### Changed
 
 - The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. Some library-formatting helpers in core still hold their words directly.
+- Deleting a config whose engine refused to stop keeps the config in the library, still serving, and says the delete failed; the row is no longer removed behind a refused stop.
+- The stopped mark's stroke in light mode is a step darker so it meets the 3:1 contrast floor against the paper.
+
+### Fixed
+
+- The search field's clear button empties the search immediately; it was drawn but did nothing.
 
 ### Added
 
