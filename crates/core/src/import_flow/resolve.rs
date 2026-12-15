@@ -60,6 +60,17 @@ pub enum ImportFileRead {
     Refused(&'static str),
 }
 
+impl std::fmt::Debug for ImportFileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The text is file content, so a debug print never echoes it.
+            Self::Text(_) => f.write_str("Text(<content>)"),
+            Self::Unreadable => f.write_str("Unreadable"),
+            Self::Refused(reason) => write!(f, "Refused({reason})"),
+        }
+    }
+}
+
 pub fn read_import_file(path: &std::path::Path) -> ImportFileRead {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -216,5 +227,70 @@ mod tests {
         ];
         let (merged, _, _) = merge_browse_results("one\n\ntwo\n", &files);
         assert_eq!(typed_prefix(&merged, &files), Some("one\n\ntwo\n"));
+    }
+
+    /// Every guard `read_import_file` holds: a missing file is Unreadable,
+    /// image bytes / a NUL byte / non-UTF-8 text are Refused with a reason,
+    /// and a plain UTF-8 file reads as Text. Files live under the system
+    /// temp dir and each case cleans up after itself.
+    #[test]
+    fn t07_read_import_file_guards() {
+        let dir = std::env::temp_dir();
+        let mut paths = Vec::new();
+
+        let missing = dir.join(format!("manyproxy-t07-missing-{}", std::process::id()));
+        paths.push(missing.clone());
+        assert!(
+            matches!(read_import_file(&missing), ImportFileRead::Unreadable),
+            "a file that is not there is Unreadable"
+        );
+
+        let png = dir.join(format!("manyproxy-t07-image-{}", std::process::id()));
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest-of-image").expect("the png bytes write");
+        paths.push(png.clone());
+        match read_import_file(&png) {
+            ImportFileRead::Refused(reason) => assert_eq!(
+                reason,
+                "image file (paste the link text instead — this build has no image/QR scan)"
+            ),
+            other => panic!("an image file is Refused, got {other:?}"),
+        }
+
+        let nul = dir.join(format!("manyproxy-t07-nul-{}", std::process::id()));
+        std::fs::write(&nul, b"valid config\x00with a nul").expect("the nul bytes write");
+        paths.push(nul.clone());
+        match read_import_file(&nul) {
+            ImportFileRead::Refused(reason) => {
+                assert_eq!(reason, "binary file (NUL byte — not config text)")
+            }
+            other => panic!("a NUL byte is Refused, got {other:?}"),
+        }
+
+        let latin1 = dir.join(format!("manyproxy-t07-utf8-{}", std::process::id()));
+        std::fs::write(&latin1, [0xC3, 0x28]).expect("the bytes write");
+        paths.push(latin1.clone());
+        match read_import_file(&latin1) {
+            ImportFileRead::Refused(reason) => assert_eq!(reason, "file is not UTF-8 text"),
+            other => panic!("non-UTF-8 bytes are Refused, got {other:?}"),
+        }
+
+        let text = dir.join(format!("manyproxy-t07-text-{}", std::process::id()));
+        std::fs::write(
+            &text,
+            "vless://11111111-2222-4333-8444-555555555555@example.com:443#edge",
+        )
+        .expect("the text writes");
+        paths.push(text.clone());
+        match read_import_file(&text) {
+            ImportFileRead::Text(content) => assert_eq!(
+                content,
+                "vless://11111111-2222-4333-8444-555555555555@example.com:443#edge"
+            ),
+            other => panic!("a plain text file reads as Text, got {other:?}"),
+        }
+
+        for path in paths {
+            std::fs::remove_file(path).ok();
+        }
     }
 }

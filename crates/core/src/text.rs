@@ -777,15 +777,6 @@ pub fn format_expire(expire_at: i64, now: i64) -> String {
         format!("{}d left", delta / 86_400)
     }
 }
-pub fn update_all_confirm_text(included: usize, skipped: usize) -> String {
-    if skipped == 0 {
-        format!("Update all {included} subscription(s)?")
-    } else {
-        format!(
-            "Update {included} subscription(s)? {skipped} skipped (auto-refresh off for their group)."
-        )
-    }
-}
 pub fn preset_error_message(error: &crate::preset::PresetError) -> String {
     format!("Invalid routing preset: {error}")
 }
@@ -860,4 +851,62 @@ pub fn traffic_stats_summary_text(
         format_bytes(rx),
         format_bytes(tx),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acting_on_label_names_the_row() {
+        let config = ProxyConfig {
+            id: "1".to_string(),
+            name: "Alpha".to_string(),
+            protocol: "vless".to_string(),
+            params: "{}".to_string().into(),
+            group: "work".to_string(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_string(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        assert_eq!(acting_on_label(&config), "Acting on: Alpha");
+    }
+
+    /// Every bucket of `format_expire` at its boundaries: expired, minutes
+    /// under the 90-minute line, hours under the 48-hour line, days beyond.
+    #[test]
+    fn t08_format_expire_buckets() {
+        let now = 10_000_000i64;
+        assert_eq!(format_expire(now, now), "expired");
+        assert_eq!(format_expire(now - 1, now), "expired");
+        assert_eq!(
+            format_expire(now + 1, now),
+            "1m left",
+            "the floor is one minute"
+        );
+        assert_eq!(format_expire(now + 59, now), "1m left");
+        assert_eq!(format_expire(now + 60, now), "1m left");
+        assert_eq!(format_expire(now + 5_399, now), "89m left");
+        assert_eq!(format_expire(now + 5_400, now), "1h left");
+        assert_eq!(format_expire(now + 172_799, now), "47h left");
+        assert_eq!(format_expire(now + 172_800, now), "2d left");
+        assert_eq!(format_expire(now + 7 * 86_400, now), "7d left");
+    }
+
+    /// All four `format_uptime` buckets: only the two largest nonzero units
+    /// are shown, and the seconds bucket stands alone.
+    #[test]
+    fn t10_format_uptime_units() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(60), "1m 0s");
+        assert_eq!(format_uptime(125), "2m 5s");
+        assert_eq!(format_uptime(3_600), "1h 0m");
+        assert_eq!(format_uptime(7_425), "2h 3m");
+        assert_eq!(format_uptime(86_400), "1d 0h");
+        assert_eq!(format_uptime(90_450), "1d 1h");
+    }
 }

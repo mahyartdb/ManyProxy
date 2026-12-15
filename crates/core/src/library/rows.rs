@@ -242,3 +242,63 @@ pub fn library_row_matches_base(row: &ProxyConfig, q: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_with_params(params: &str) -> ProxyConfig {
+        ProxyConfig {
+            id: "1".to_string(),
+            name: "Alpha".to_string(),
+            protocol: "vless".to_string(),
+            params: params.to_string().into(),
+            group: "work".to_string(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_string(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        }
+    }
+
+    /// W1: the phase a row paints. `starting` is layered on top of the
+    /// mirrors, so it must win over a failed or running mirror, and "Start…"
+    /// is Starting's copy alone.
+    #[test]
+    fn w1_row_phase_precedence_and_start_copy() {
+        assert_eq!(RowPhase::of(true, true, true), RowPhase::Starting);
+        assert_eq!(RowPhase::of(true, true, false), RowPhase::Starting);
+        assert_eq!(RowPhase::of(false, true, true), RowPhase::Starting);
+        assert_eq!(RowPhase::of(false, false, true), RowPhase::Failed);
+        assert_eq!(RowPhase::of(true, false, true), RowPhase::Failed);
+        assert_eq!(RowPhase::of(true, false, false), RowPhase::Running);
+        assert_eq!(RowPhase::of(false, false, false), RowPhase::Stopped);
+
+        assert_eq!(RowPhase::Starting.start_label(), "Starting…");
+        for phase in [RowPhase::Stopped, RowPhase::Running, RowPhase::Failed] {
+            assert_eq!(
+                phase.start_label(),
+                "Start",
+                "only Starting says Starting… ({phase:?})"
+            );
+        }
+    }
+
+    /// Half of t47: a poisoned (non-JSON) params blob yields no upstream, so
+    /// the row drops out of host search and the Upstream column without
+    /// panicking.
+    #[test]
+    fn upstream_host_port_yields_none_on_poisoned_params() {
+        assert_eq!(upstream_host_port(&row_with_params("not json")), None);
+        assert_eq!(upstream_host_port(&row_with_params("")), None);
+        assert_eq!(
+            upstream_host_port(&row_with_params(
+                r#"{"server":"203.0.113.7","server_port":8388}"#
+            )),
+            Some("203.0.113.7:8388".to_string()),
+            "a valid row keeps its upstream"
+        );
+    }
+}
