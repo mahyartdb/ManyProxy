@@ -934,6 +934,111 @@ fn bug07_bulk_delete_keeps_rows_whose_stop_failed() {
     );
 }
 
+/// A bulk Stop whose stop the engine refuses: the result counts only the
+/// rows that actually stopped, names every refused one, and a refused row
+/// stays serving with its launch flag untouched. The refusal rides the
+/// re-gen check of the MAIN shard's fake, armed by `fail_check` — and the
+/// arming is sticky (the state's `fail_check` is cloned, never taken), so
+/// while it stands every stop that still leaves main-shard rows applied
+/// refuses. Extra-core rows refuse under the fake outright (its extra
+/// probe resolves nothing), so the deterministic bulk shape here is: arm,
+/// stop three serving rows, none goes through. The flag is the worker's
+/// `set_switch(false)` on a `Job::Stop`; a batch's reply carries no switch
+/// write, so the flag only moves on a clean single stop.
+#[test]
+fn bug04_bulk_stop_counts_only_real_stops_and_keeps_flag() {
+    let (engine, handle) = EngineController::fake();
+    let mut h = Harness::with_engine(startable_library_at(11361), engine);
+    h.load();
+    let (alpha, gamma, delta) = (h.row("Alpha").id, h.row("Gamma").id, h.row("Delta").id);
+    for row in [h.row("Alpha"), h.row("Gamma"), h.row("Delta")] {
+        h.worker
+            .engine
+            .start_one_confirmed(&row)
+            .expect("the fake starts");
+    }
+    // The flag records what the user means to keep serving: Alpha's stays
+    // on, so a refused stop must leave it on as the engine left the row.
+    if let Some(Ok(store)) = h.worker.library.as_mut() {
+        store.set_enabled(&alpha, true).expect("the flag sets");
+    }
+    h.rt.update(|app, _| {
+        app.running.insert(alpha.clone());
+        app.running.insert(gamma.clone());
+        app.running.insert(delta.clone());
+    });
+    h.frame();
+
+    click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
+    click_with(
+        &mut h.rt,
+        &format!("row-{gamma}"),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    click_with(
+        &mut h.rt,
+        &format!("row-{delta}"),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    settle(&mut h.rt, 120);
+    assert!(
+        selected_rows(&h.rt).contains(&alpha)
+            && selected_rows(&h.rt).contains(&gamma)
+            && selected_rows(&h.rt).contains(&delta),
+        "the three are selected: {:?}",
+        selected_rows(&h.rt)
+    );
+    h.click("batch-stop");
+
+    // Armed before the job lands: every stop's apply still leaves two main
+    // rows serving, so each one reads the armed check and is refused with
+    // its membership rolled back.
+    handle.fail_check("re-gen broke");
+    h.run_jobs();
+
+    let stored_flag = |h: &Harness, id: &str| {
+        h.worker
+            .library
+            .as_ref()
+            .and_then(|opened| opened.as_ref().ok())
+            .and_then(|store| store.get(id).ok().flatten())
+            .map(|row| row.enabled)
+    };
+    let status = status_text(&h.rt);
+    assert!(
+        status.contains("Stopped 0 of 3. 3 failed"),
+        "no refused stop is counted as stopped: {status}"
+    );
+    for name in ["Alpha", "Gamma", "Delta"] {
+        assert!(
+            status.contains(name),
+            "every refused row is named: {status}"
+        );
+    }
+    assert!(
+        h.worker.engine.is_running(&alpha)
+            && h.worker.engine.is_running(&gamma)
+            && h.worker.engine.is_running(&delta),
+        "the refused rows still serve"
+    );
+    // The flag is the worker's `set_switch(false)` on a `Job::Stop`; a
+    // batch's reply carries no switch write, so the refused row's flag is
+    // still what the store held before the batch.
+    assert_eq!(
+        stored_flag(&h, &alpha),
+        Some(true),
+        "a refused stop never moves the flag"
+    );
+}
+
 /// Single-row delete (immediate, no confirm) when the engine refuses the
 /// stop: the row stays in the store, still serving, and the failure is
 /// surfaced instead of a quiet removal. A second row must be active so the

@@ -1597,6 +1597,27 @@ fn t08_failed_save_raises_the_banner_instead_of_a_toast() {
     );
 }
 
+/// The window icon `build.rs` embeds (`write_version_resource`) is a real
+/// ICO file: the magic `00 00 01 00` first, and enough bytes to carry
+/// images. A corrupt or empty asset would link into the exe unnoticed.
+#[test]
+fn exe_icon_asset_is_valid_ico() {
+    // build.rs reads the asset from the bin crate's manifest dir; the test
+    // walks the same path from crates/ui.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icon.ico");
+    let bytes = std::fs::read(path).expect("the icon asset reads");
+    assert!(
+        bytes.len() > 1024,
+        "the asset carries real images, {} bytes",
+        bytes.len()
+    );
+    assert_eq!(
+        &bytes[..4],
+        &[0x00, 0x00, 0x01, 0x00],
+        "the file starts with the ICO magic"
+    );
+}
+
 #[path = "tests_batch.rs"]
 mod batch_tests;
 
