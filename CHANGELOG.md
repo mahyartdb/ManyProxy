@@ -10,16 +10,22 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - If the last exit was not clean, the next launch says so once, naming how many configs were still marked serving.
 - Configs that are serving are re-tested every 60 seconds while the window shows, so their health figures stay current without a press. Rows on a crashed shard are skipped.
 - A panic writes a crash report into the app-data folder before the app goes down.
+- The config dialog guides each protocol's fields again: constrained choices for network, TLS and transport, per-protocol blocks with their fields, WireGuard and AmneziaWG key generation and UUID generation, the chain hop picker validating hops exactly as the store does, and a help line on every field. The Advanced JSON editor stays beside it, and edits in either fold into the other.
+- The row menu gains `Move to group`, also in the command palette. Choosing the group the row is already in changes nothing.
 
 ### Changed
 
 - The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. Some library-formatting helpers in core still hold their words directly.
+- The window remembers its size and place between launches. It is saved once it holds still, never while maximised, and comes back clamped to the display.
+- A data folder that refuses a write raises one standing banner naming the folder, until a write succeeds.
+- Pressing a connection's endpoint in the console copies that endpoint.
 - Deleting a config whose engine refused to stop keeps the config in the library, still serving, and says the delete failed; the row is no longer removed behind a refused stop.
 - The stopped mark's stroke in light mode is a step darker so it meets the 3:1 contrast floor against the paper.
 
 ### Fixed
 
 - The search field's clear button empties the search immediately; it was drawn but did nothing.
+- The subscriptions manager keeps what you typed when you close and reopen it; only pasting an address starts the form over.
 
 ### Added
 
