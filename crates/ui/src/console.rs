@@ -469,6 +469,10 @@ impl App {
                 redact_secrets(&conn.dest)
             };
             let dest_value = dest.clone();
+            // The endpoint cell carries the `Copy endpoint` help, so its press
+            // copies that URL; the help's promise is kept on the same copy
+            // path and copied-marker the destination button uses.
+            let endpoint_value = bind.clone();
             let copied = self.console_copied == Some(key);
             let mut line = row()
                 .key(format!("console-conn-{key}"))
@@ -515,7 +519,11 @@ impl App {
                         .font(figures(kit))
                         .color(kit.c.text_base)
                         .shrink()
-                        .help(t!("console.copy-endpoint")),
+                        .help(t!("console.copy-endpoint"))
+                        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                            app.console_copied = Some(key);
+                            tx.copy(endpoint_value.clone());
+                        }),
                 )
                 .child(
                     text(bytes(conn.rx_bytes, conn.tx_bytes))

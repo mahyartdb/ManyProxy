@@ -730,7 +730,7 @@ fn engine_bar_actions_use_the_existing_confirmations() {
     assert_eq!(dialog.label.as_deref(), Some("Stop all endpoints"));
     let description = dialog.description.unwrap_or_default();
     assert!(
-        description.contains("2 running endpoint(s)"),
+        description.contains("2 running endpoints:"),
         "{description}"
     );
     assert_eq!(
@@ -1640,6 +1640,119 @@ fn conn_copy_key() {
             .count(),
         1,
         "one marker, on one row"
+    );
+}
+
+// --- Reduced motion -------------------------------------------------------
+
+/// Reduced motion reaches the console: the dock's slide snaps to its end
+/// state in one frame — no spring, no intermediate position — and the state
+/// change stays perceivable: the dock is open, at its height, on screen.
+#[test]
+fn t09_reduce_motion_state_changes_stay_perceivable() {
+    let mut rt = runtime_at((1100.0, 720.0));
+    rt.set_system_reduced_motion(true);
+    engine_scene(&mut rt);
+    rt.key(ctrl_backtick());
+    // The first frame after the chord: the glide's whole flight lands at once.
+    rt.frame(1.0 / 60.0);
+    let pane = rect(&rt, "console");
+    assert_eq!(
+        pane[3], 240.0,
+        "the dock is fully open on the first frame: {pane:?}"
+    );
+    let content = rect(&rt, "console-content");
+    assert_eq!(content[3], 240.0, "the content stands at the dock's height");
+    // No intermediate position on any frame: the slide is one jump, not a
+    // spring. (A short presence fade may still run; the layout never drifts.)
+    for frame in 1..8 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rect(&rt, "console")[3],
+            240.0,
+            "frame {frame}: the dock is fully open, never mid-flight"
+        );
+        assert_eq!(
+            rect(&rt, "console-content")[3],
+            240.0,
+            "frame {frame}: the content keeps the dock's height"
+        );
+    }
+}
+
+// --- Connections' endpoint copy -------------------------------------------
+
+/// The endpoint cell carries the `Copy endpoint` help, so its press copies
+/// that row's endpoint URL — only it, and nothing else on the row copies.
+#[test]
+fn t74_click_endpoint_copies_endpoint_only() {
+    let mut rt = runtime_at((1100.0, 720.0));
+    console_scene(&mut rt, ConsoleTab::Connections);
+    rt.update(|app, _| {
+        app.console_conns = vec![
+            conn("mihomo", "flow-0", Some("1"), 100, 1),
+            conn("mihomo", "flow-1", Some("3"), 900, 9),
+        ];
+    });
+    rt.frame(1.0 / 60.0);
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    // Press the endpoint cell of the heavier flow, which paints first.
+    let (x, y) = rt.find("console-conn-endpoint").expect("an endpoint");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some("127.0.0.1:10803"),
+        "the clipboard holds that connection's endpoint"
+    );
+    assert_eq!(
+        rt.state.console_copied,
+        Some(console::conn_copy_key("mihomo", "flow-1")),
+        "the copied marker names the connection"
+    );
+    let marked = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("console-conn-copied-dest"))
+        .expect("the marker");
+    assert!(
+        marked.path.contains(&format!(
+            "console-conn-{}",
+            console::conn_copy_key("mihomo", "flow-1")
+        )),
+        "the marker sits on its connection's row: {}",
+        marked.path
+    );
+    // The destination was never copied: only the endpoint the cell shows.
+    assert!(
+        !board
+            .text()
+            .is_some_and(|text| text.contains("flow-1.example.com")),
+        "the destination did not ride along: {:?}",
+        board.text().map(|text| text.to_string())
+    );
+    // A press on the bytes cell copies nothing: plain text stays plain.
+    let bytes = element(&rt, "console-conn-bytes");
+    let (x, y) = (
+        bytes.rect[0] + bytes.rect[2] / 2.0,
+        bytes.rect[1] + bytes.rect[3] / 2.0,
+    );
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some("127.0.0.1:10803"),
+        "a press on the bytes cell copies nothing new"
+    );
+    assert_eq!(
+        rt.state.console_copied,
+        Some(console::conn_copy_key("mihomo", "flow-1")),
+        "and sets no marker of its own"
     );
 }
 
