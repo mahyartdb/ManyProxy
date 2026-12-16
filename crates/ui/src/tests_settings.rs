@@ -1694,6 +1694,7 @@ fn the_palette_is_complete() {
         "Copy HTTP URL",
         "Copy both",
         "Routing preset\u{2026}",
+        "Move to group\u{2026}",
     ];
     assert_eq!(
         menu, expected,
@@ -1705,6 +1706,7 @@ fn the_palette_is_complete() {
         ("Copy HTTP URL", "copy-http"),
         ("Copy both", "copy-both"),
         ("Routing preset\u{2026}", "routing-preset"),
+        ("Move to group\u{2026}", "move-to-group"),
     ];
     for item in &menu {
         // The lever is `start` or `stop` by the row's state; the rest are

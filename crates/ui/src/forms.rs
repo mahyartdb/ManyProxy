@@ -12,6 +12,7 @@ mod failures;
 pub(crate) mod import;
 pub(crate) mod preset;
 pub(crate) mod rules;
+pub(crate) mod sections;
 pub(crate) mod sub;
 mod toasts;
 

@@ -99,6 +99,14 @@ pub const VERBS: &[Verb] = &[
         palette: true,
     },
     Verb {
+        id: "move-to-group",
+        name: tk!("verb.move-to-group.name"),
+        chord: "",
+        needs: tk!("verb.move-to-group.needs"),
+        selection: true,
+        palette: true,
+    },
+    Verb {
         id: "edit-endpoint",
         name: tk!("verb.edit-endpoint.name"),
         chord: "mod+e",
@@ -390,6 +398,7 @@ pub fn run(app: &mut App, verb: &Verb, tx: &mut rune::Tx) -> Ran {
         "copy-http" => app.copy_selection(1, tx),
         "copy-both" => app.copy_selection(2, tx),
         "routing-preset" => app.attach_preset_to_selection(),
+        "move-to-group" => app.move_selection_to_group(),
         "edit-endpoint" => app.open_editor(crate::EditorKind::Endpoint, tx),
         "edit-config" => app.open_editor(crate::EditorKind::Config, tx),
         "delete" => app.confirm_delete(),

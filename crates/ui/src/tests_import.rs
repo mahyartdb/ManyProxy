@@ -902,6 +902,58 @@ fn t08_http_warning_beside_url_field() {
     );
 }
 
+/// New: a draft survives the manager's close and reopen. `close_subscriptions`
+/// keeps the draft (only the commit error is cleared), and the reopen keeps
+/// it too: the first open of a session starts empty, and a close is not an
+/// erase. A paste's address still starts the draft over, pasted text being
+/// what the user means now.
+#[test]
+fn subs_dialog_reopen_preserves_form_text() {
+    let mut h = empty();
+    // First open of a session: the draft starts blank.
+    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    h.frame();
+    assert_eq!(h.rt.state.sub_form.label.text, "", "a first open is blank");
+    h.rt.update(|app, _| app.sub_form.label.replace_text("Half typed"));
+    h.frame();
+    h.click("sub-cancel");
+    assert!(
+        !built(&h.rt, "subscriptions-dialog-dialog"),
+        "the close closes"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.label.text, "Half typed",
+        "the close keeps the draft"
+    );
+
+    // Reopen: the typed label is still there.
+    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    h.frame();
+    assert!(
+        built(&h.rt, "subscriptions-dialog-dialog"),
+        "the reopen opens"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.label.text, "Half typed",
+        "the reopen preserves the typed label"
+    );
+
+    // A pasted address starts the draft over: the paste is the newest wish.
+    h.rt.update(|app, tx| {
+        app.close_subscriptions();
+        app.open_subscriptions(Some("http://fresh.example.com/sub.txt".to_owned()), tx)
+    });
+    h.frame();
+    assert_eq!(
+        h.rt.state.sub_form.label.text, "",
+        "a pasted address blanks the label"
+    );
+    assert_eq!(
+        h.rt.state.sub_form.url.text, "http://fresh.example.com/sub.txt",
+        "and carries the address"
+    );
+}
+
 /// New: a subscription address pasted on the plate opens the manager with the
 /// address filled in, and Add writes it and fetches it once.
 #[test]

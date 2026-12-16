@@ -1454,6 +1454,149 @@ fn reload_after_root_delivers_the_store_error_in_the_same_turn() {
     );
 }
 
+// --- The folder's standing banner -------------------------------------------
+
+/// Turns the harness's store query-only, the one refusal a store cannot
+/// talk its way out of: every write answers an error, every read stands.
+fn refuse_writes(h: &mut Harness) {
+    h.worker
+        .library
+        .as_mut()
+        .expect("the library is open")
+        .as_mut()
+        .expect("the store opens")
+        .set_query_only_for_test()
+        .expect("the store turns read-only");
+}
+
+/// The banner's words, as the tree shows them this frame.
+fn banner_words(rt: &Runtime<App>) -> String {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("banner"))
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Old `t08_refused_write_raises_the_banner_naming_the_folder`: one standing
+/// banner of 36pt when the data folder refuses a write, naming the folder —
+/// here, the geometry save, the one write every launch makes. A later
+/// successful write clears it.
+#[test]
+fn t08_refused_write_raises_the_banner_naming_the_folder() {
+    let mut h = Harness::new(library());
+    h.load();
+    refuse_writes(&mut h);
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::GeometrySaved {
+                error: Some("attempt to write a readonly database".to_owned()),
+            },
+        )
+    });
+    h.frame();
+    let words = banner_words(&h.rt);
+    assert!(
+        words.contains("data folder"),
+        "the banner names the folder: {words}"
+    );
+    settle(&mut h.rt, 120);
+    let banner =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("banner") && !e.exiting)
+            .expect("the banner stands");
+    assert_eq!(
+        banner.rect[3],
+        shell::BANNER,
+        "the banner stands at its 36pt height"
+    );
+    // A later successful write clears it: the folder writes again.
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::GeometrySaved { error: None }));
+    h.frame();
+    assert_eq!(
+        banner_words(&h.rt),
+        "",
+        "a landed write takes the banner down"
+    );
+}
+
+/// Old `t08_writable_folder_shows_no_banner`: a folder that writes raises
+/// nothing. The whole load, and a settled save behind it, leave the banner
+/// slot empty.
+#[test]
+fn t08_writable_folder_shows_no_banner() {
+    let mut h = Harness::new(library());
+    h.load();
+    assert_eq!(banner_words(&h.rt), "", "a healthy folder is quiet");
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::PanesSaved {
+                error: Some("attempt to write a readonly database".to_owned()),
+            },
+        )
+    });
+    h.frame();
+    assert!(
+        !banner_words(&h.rt).is_empty(),
+        "the panes refusal still stands its banner"
+    );
+    h.rt.update_if(|app, tx| apply(app, tx, Msg::PanesSaved { error: None }));
+    h.frame();
+    assert_eq!(banner_words(&h.rt), "", "and its success clears it");
+}
+
+/// Old `t08_failed_save_raises_the_banner_instead_of_a_toast`: a refused row
+/// save raises the folder's banner; the dialog's field still names the
+/// failure where the user is looking. Pinned as the code stands: the field
+/// message is the dialog's own words, and the banner is additive — no toast
+/// fires on this path.
+#[test]
+fn t08_failed_save_raises_the_banner_instead_of_a_toast() {
+    let mut h = Harness::new(library());
+    h.load();
+    let tokyo = h.row("Alpha");
+    h.rt.update(|app, tx| app.open_editor_for(&tokyo.id, forms::EditorKind::Config, tx));
+    h.frame();
+    refuse_writes(&mut h);
+    h.rt.update_if(|app, tx| {
+        apply(
+            app,
+            tx,
+            Msg::Updated {
+                id: tokyo.id.clone(),
+                result: Err(StoreError::Schema(
+                    "attempt to write a readonly database".to_owned(),
+                )),
+                restart: Restart::NotServing,
+            },
+        )
+    });
+    h.frame();
+    let words = banner_words(&h.rt);
+    assert!(
+        words.contains("data folder"),
+        "the save's refusal raises the folder's banner: {words}"
+    );
+    assert!(
+        h.rt.state
+            .form
+            .commit_error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("was not saved")),
+        "the dialog's field still names the failure"
+    );
+    assert!(
+        h.rt.state.toasts.is_empty(),
+        "no toast rides the refused save"
+    );
+}
+
 #[path = "tests_batch.rs"]
 mod batch_tests;
 

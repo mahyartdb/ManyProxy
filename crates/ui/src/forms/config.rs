@@ -141,6 +141,14 @@ pub struct ConfigForm {
     pub baseline: Option<ProxyConfig>,
     /// The failure the last commit's reply carried, kept until a field changes.
     pub commit_error: Option<FormError>,
+    /// The guided protocol fields: a draft per field, synced with the JSON
+    /// editor both ways. See `crate::forms::sections`.
+    pub sections: crate::forms::sections::Sections,
+    /// The library the chain hop picker picks from, as the dialog opened.
+    /// A draft's own row is excluded: a chain cannot hop through itself.
+    pub(crate) rows_snapshot: Vec<ProxyConfig>,
+    /// Why the last chain hop edit was refused, shown under the picker.
+    pub chain_error: Option<String>,
 }
 
 impl Default for ConfigForm {
@@ -183,12 +191,19 @@ impl ConfigForm {
             identity: TextEdit::new(""),
             bind: TextEdit::new(DEFAULT_BIND),
             port: TextEdit::new(""),
-            params: TextEdit::new(params),
+            params: TextEdit::new(params.clone()),
             advanced: false,
             touched: std::collections::BTreeSet::new(),
             reveal_secret: false,
             baseline: None,
             commit_error: None,
+            sections: {
+                let mut sections = crate::forms::sections::Sections::new();
+                sections.sync(DEFAULT_PROTOCOL, &params);
+                sections
+            },
+            rows_snapshot: Vec::new(),
+            chain_error: None,
         }
     }
 
@@ -222,6 +237,13 @@ impl ConfigForm {
             reveal_secret: false,
             baseline: Some(config.clone()),
             commit_error: None,
+            sections: {
+                let mut sections = crate::forms::sections::Sections::new();
+                sections.sync(&config.protocol, config.params.expose());
+                sections
+            },
+            rows_snapshot: Vec::new(),
+            chain_error: None,
         }
     }
 
@@ -262,6 +284,7 @@ impl ConfigForm {
                 .replace_text(template_server_port(canonical));
         }
         self.commit_error = None;
+        self.sections.sync(canonical, &self.params.text);
     }
 
     /// A field changed: the failure the last reply carried is stale, and the
@@ -269,6 +292,193 @@ impl ConfigForm {
     pub fn touch(&mut self, field: &'static str) {
         self.commit_error = None;
         self.touched.insert(field);
+    }
+
+    /// One guided section field changed: fold the whole section into the
+    /// JSON editor and re-read the fields, so both agree. The JSON editor
+    /// stays the source of truth; a hand edit there is re-read by the next
+    /// sync.
+    pub fn section_edited(&mut self, key: &'static str) {
+        self.commit_error = None;
+        let protocol = self.protocol.clone();
+        let folded = self.sections.edited(&protocol, &self.params.text, key);
+        self.params.replace_text(folded);
+    }
+
+    /// One guided section switch flipped.
+    pub fn section_flagged(&mut self, key: &'static str) {
+        self.commit_error = None;
+        let protocol = self.protocol.clone();
+        let on = !self.sections.flag(key);
+        let folded = self.sections.flagged(&protocol, &self.params.text, key, on);
+        self.params.replace_text(folded);
+    }
+
+    /// One guided section select chose a value.
+    pub fn section_chose(&mut self, key: &'static str, value: &str) {
+        self.commit_error = None;
+        let protocol = self.protocol.clone();
+        let folded = self
+            .sections
+            .chose(&protocol, &self.params.text, key, value);
+        self.params.replace_text(folded);
+    }
+
+    /// The guided fields re-read the JSON editor's text: a hand edit in
+    /// Advanced is the source of truth for everything the fields show.
+    pub fn sync_sections(&mut self) {
+        let protocol = self.protocol.clone();
+        self.sections.sync(&protocol, &self.params.text);
+    }
+
+    /// A section field set whole (a test or the fold's own re-read): the
+    /// text lands in the field, then the fold runs as a typed edit does.
+    pub fn section_edited_text(&mut self, key: &'static str, value: &str) {
+        if let Some(edit) = self.sections.fields.get_mut(key) {
+            edit.replace_text(value);
+        }
+        self.section_edited(key);
+    }
+
+    /// A section switch set on or off (a test): the fold runs as a press
+    /// does, to the state `on`.
+    pub fn section_flagged_switch(&mut self, key: &'static str) {
+        let on = !self.sections.flag(key);
+        let protocol = self.protocol.clone();
+        let folded = self.sections.flagged(&protocol, &self.params.text, key, on);
+        self.params.replace_text(folded);
+    }
+
+    /// The guided surface is rendered by the sections module.
+    pub fn sections_element(
+        &self,
+        kit: &'static Kit,
+        layer: &mut Vec<rune::El>,
+    ) -> Option<rune::El> {
+        crate::forms::sections::element(self, kit, layer)
+    }
+
+    /// The chain's hop picker added the picked row. The store's own rules
+    /// decide: an invalid hop is refused and stays out of the nodes, with
+    /// the refusal in `chain_error` for the field to show.
+    pub fn chain_hop_added(&mut self) {
+        let picked = self.sections.hop_pick().to_owned();
+        let Some(candidate) = self
+            .rows_snapshot
+            .iter()
+            .find(|row| row.id == picked)
+            .cloned()
+        else {
+            self.chain_error = Some(t!("form.config.guided.chain-pick-first").to_owned());
+            return;
+        };
+        self.chain_hop_put(candidate, self.chain_nodes().len(), false);
+    }
+
+    /// The picker replaced one hop.
+    pub fn chain_hop_replaced(&mut self, index: usize) {
+        let picked = self.sections.hop_pick().to_owned();
+        let Some(candidate) = self
+            .rows_snapshot
+            .iter()
+            .find(|row| row.id == picked)
+            .cloned()
+        else {
+            self.chain_error = Some(t!("form.config.guided.chain-pick-first").to_owned());
+            return;
+        };
+        self.chain_hop_put(candidate, index, true);
+    }
+
+    /// One hop removed.
+    pub fn chain_hop_removed(&mut self, index: usize) {
+        let mut nodes = self.chain_nodes();
+        if index >= nodes.len() {
+            return;
+        }
+        nodes.remove(index);
+        self.chain_hop_landed(nodes, None);
+    }
+
+    /// Writes `candidate` into the chain at `index`, after the store's own
+    /// rule for the position says the hop may stand there.
+    fn chain_hop_put(&mut self, candidate: ProxyConfig, index: usize, replacing: bool) {
+        let existing = self.chain_rules();
+        let candidate_rule = manyproxy_core::chain_hop_rule(&candidate);
+        if let Some(refusal) =
+            manyproxy_core::chain_hop_rejection(&existing, candidate_rule, index, replacing)
+        {
+            self.chain_error = Some(refusal);
+            return;
+        }
+        let mut nodes = self.chain_nodes();
+        if replacing {
+            if index >= nodes.len() {
+                self.chain_error = Some(t!("form.config.guided.chain-out-of-range").to_owned());
+                return;
+            }
+            nodes[index] = serde_json::Value::String(candidate.id.clone());
+        } else {
+            nodes.push(serde_json::Value::String(candidate.id.clone()));
+        }
+        self.chain_hop_landed(nodes, None);
+    }
+
+    /// The chain's nodes as they stand now.
+    pub fn chain_nodes(&self) -> Vec<serde_json::Value> {
+        manyproxy_core::chain_nodes_of(&self.params.text)
+    }
+
+    /// The rows the hop picker offers: every snapshot row whose rule lets it
+    /// stand as a hop at all. A chain, a row outside the main engine, and a
+    /// protocol no engine serves are not offered, so the picker can never
+    /// offer a hop Start refuses.
+    pub fn hop_candidates(&self) -> Vec<ProxyConfig> {
+        self.rows_snapshot
+            .iter()
+            .filter(|row| manyproxy_core::chain_hop_rule(row).is_ok())
+            .cloned()
+            .collect()
+    }
+
+    /// The rule each standing hop falls under, by its row or its inline
+    /// shape.
+    fn chain_rules(&self) -> Vec<manyproxy_core::ChainHopRule> {
+        self.chain_nodes()
+            .iter()
+            .map(|node| match node {
+                serde_json::Value::String(id) => self
+                    .rows_snapshot
+                    .iter()
+                    .find(|row| row.id == id.trim())
+                    .ok_or_else(|| "the hop's row is not in the library".to_owned())
+                    .and_then(manyproxy_core::chain_hop_rule),
+                serde_json::Value::Object(map) => manyproxy_core::chain_inline_hop_rule(map),
+                _ => Err("that hop is not a row reference or an inline outbound".to_owned()),
+            })
+            .filter_map(|rule| rule.ok())
+            .collect()
+    }
+
+    /// A settled hop list: folded into the JSON and the picker spent.
+    fn chain_hop_landed(&mut self, nodes: Vec<serde_json::Value>, error: Option<String>) {
+        let folded = self.sections.fold_chain_nodes(&self.params.text, &nodes);
+        self.params.replace_text(folded);
+        self.chain_error = error;
+    }
+
+    /// Generate filled the identity with a fresh UUIDv4.
+    pub fn generate_uuid_identity(&mut self) {
+        let generated = manyproxy_core::generate_uuid_v4();
+        self.identity.replace_text(generated);
+        self.touch("uuid");
+    }
+
+    /// Generate filled the identity with a fresh WireGuard private key.
+    pub fn generate_wireguard_identity(&mut self) {
+        let generated = manyproxy_core::generate_wireguard_key();
+        self.identity.replace_text(generated);
+        self.touch("uuid");
     }
 
     /// Whether a field's live error may show. Validation is live — it reacts
@@ -729,6 +939,11 @@ impl ConfigForm {
                 )),
         );
 
+        // The guided protocol fields: the protocol's own block, then the
+        // shared stream/TLS/mux/dial details. Nothing here for a protocol
+        // the sections do not name, as before.
+        let guided = self.sections_element(kit, layer);
+
         // The port field is marked the moment its port collides, and says
         // which row it collides with once it has the keyboard: the message
         // waits for a reader, the mark does not.
@@ -810,7 +1025,13 @@ impl ConfigForm {
                         .max_height(180.0)
                         .invalid(invalid("params"))
                         .on_edit(|app: &mut crate::App| &mut app.form.params)
-                        .on_change(|app: &mut crate::App, _| app.form.touch("params"))
+                        .on_change(|app: &mut crate::App, _| {
+                            // A hand edit in the Advanced JSON is the source
+                            // of truth: the guided fields re-read it before
+                            // the next fold, so a hand edit is never lost.
+                            app.form.touch("params");
+                            app.form.sync_sections();
+                        })
                         .build(kit),
                 ),
             ))
@@ -826,6 +1047,13 @@ impl ConfigForm {
             .build(kit)
             .key("config-section-advanced");
 
+        let mut ordered = vec![identity, protocol, endpoint, advanced];
+        if let Some(guided) = guided {
+            // The guided fields stand between Protocol and Endpoint: the
+            // protocol's own rows above them, the endpoint and Advanced
+            // below.
+            ordered.insert(2, guided);
+        }
         let body = col()
             .key(self.draft_key())
             .w_full()
@@ -833,9 +1061,9 @@ impl ConfigForm {
             // fixed 368pt, so every point above the fold is a field the user
             // can reach without scrolling.
             .gap(12.0)
-            // The four sections in the contract's order, read from the one
-            // table so a section can never be built out of order.
-            .children(vec![identity, protocol, endpoint, advanced]);
+            // The sections in the contract's order, with the guided fields
+            // slotted where the old per-protocol panels sat.
+            .children(ordered);
         // The failure that belongs to no field stands between the scroll and
         // the footer, pinned: it is the answer to the button beside it, and a
         // message at the bottom of a scrolled body is a message nobody reads.

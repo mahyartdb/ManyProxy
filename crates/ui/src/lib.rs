@@ -253,6 +253,18 @@ enum Job {
     SaveSetting {
         setting: Setting,
     },
+    /// Write the window's settled shape to the store's meta, so the next
+    /// launch opens at it. Sent from the frame's poll once the placement has
+    /// held still, never per move.
+    SaveGeometry {
+        geometry: WindowGeometry,
+    },
+    /// Move one row to the group the Move-to-group picker chose. The reply
+    /// carries the row as the store holds it.
+    MoveToGroup {
+        id: String,
+        group: String,
+    },
     /// Move one row to a free port and start it there: `Use <port> instead`
     /// on a toast. One job, so the write and the Start land or fail together.
     UsePort {
@@ -459,8 +471,23 @@ enum Msg {
     /// The quit's job is done: every endpoint the worker could stop is
     /// stopped. `serving` holds any the engine refused to stop, which stay
     /// recorded in the snapshot and shown serving until the app ends.
+    /// `snapshot_refused` is the store's refusal of the snapshot write, when
+    /// it refused: the last thing the session says, and the folder's banner.
     Quitting {
         serving: Vec<String>,
+        snapshot_refused: Option<String>,
+    },
+    /// The window's settled shape was written to the store's meta, or the
+    /// store refused it. A refusal raises the folder's standing banner: the
+    /// geometry is the one write every launch makes, so a folder that has
+    /// turned read-only says so here first.
+    GeometrySaved {
+        error: Option<String>,
+    },
+    /// One row moved to a group, or the store refused it.
+    RowMoved {
+        id: String,
+        result: Result<ProxyConfig, StoreError>,
     },
 }
 
@@ -804,7 +831,7 @@ impl Worker {
                 } else {
                     self.engine.active_ids()
                 };
-                let _ = self.snapshot_running(&serving);
+                let snapshot = self.snapshot_running(&serving);
                 // The clean-exit mark rides the same job: every engine
                 // stopped, so the session reached an orderly exit. A kill
                 // or crash never gets here, and the next boot reads the
@@ -816,7 +843,10 @@ impl Worker {
                         let _ = store.set_last_clean_exit(true);
                     }
                 }
-                Msg::Quitting { serving }
+                Msg::Quitting {
+                    serving,
+                    snapshot_refused: snapshot.err().map(|error| error.to_string()),
+                }
             }
             Job::SaveLayout { layout } => {
                 let saved = self.store_mut().and_then(|store| {
@@ -833,6 +863,28 @@ impl Worker {
                         .map_err(|error| error.to_string())
                 });
                 Msg::PanesSaved { error: saved.err() }
+            }
+            Job::SaveGeometry { geometry } => {
+                let saved = self.store_mut().and_then(|store| {
+                    store
+                        .set_window_geometry(geometry)
+                        .map_err(|error| error.to_string())
+                });
+                Msg::GeometrySaved { error: saved.err() }
+            }
+            Job::MoveToGroup { id, group } => {
+                let result = self
+                    .store_typed()
+                    .and_then(|store| store.move_to_group(std::slice::from_ref(&id), &group))
+                    .and_then(|_| {
+                        // The row as the store holds it now. A move that wrote
+                        // nothing (the row's own group) reads the row back all
+                        // the same: the reply's shape does not branch.
+                        self.store_typed()
+                            .and_then(|store| store.get(&id))
+                            .and_then(|row| row.ok_or_else(|| StoreError::NotFound(id.clone())))
+                    });
+                Msg::RowMoved { id, result }
             }
             Job::Delete { ids } => {
                 let mut removed_ids = Vec::new();
@@ -2086,6 +2138,8 @@ pub struct App {
     /// The attach dialog: the config it attaches a preset to. `None` when it
     /// is closed.
     pub(crate) attaching: Option<String>,
+    /// The Move-to-group picker: the row it moves. `None` when it is closed.
+    pub(crate) moving: Option<String>,
     /// Each source's share of the batch in flight, until the last one lands
     /// and the batch is said in one toast.
     pub(crate) refresh_results: Vec<forms::sub::RefreshResult>,
@@ -2112,6 +2166,17 @@ pub struct App {
     /// a handler or a poll holds none, and the kit's `Tx` cannot show a
     /// hidden window.
     window: Option<rune::WindowHandle>,
+    /// The window placement last seen by [`App::poll_geometry`], so a move
+    /// or a resize arms the settle deadline once and a drag that keeps
+    /// moving re-arms it, while the frames between moves leave it running
+    /// down.
+    seen_placement: Option<rune::WindowPlacement>,
+    /// When the unsettled window placement is due to be saved, in seconds
+    /// since start; `None` when nothing is pending.
+    geometry_due: Option<f64>,
+    /// The geometry last sent to the worker, so a settled shape is saved
+    /// once and the idle frames after it send nothing.
+    saved_geometry: Option<WindowGeometry>,
     /// Set when a handler asked for the window to come forward; the frame's
     /// poll calls the handle and clears it.
     show_window: bool,
@@ -2222,6 +2287,7 @@ impl App {
             rule_editor: false,
             preset_committing: false,
             attaching: None,
+            moving: None,
             refresh_results: Vec::new(),
             refreshing: HashSet::new(),
             due_check_at: None,
@@ -2231,6 +2297,9 @@ impl App {
             tray_sent: None,
             taskbar_sent: None,
             window: None,
+            seen_placement: None,
+            geometry_due: None,
+            saved_geometry: None,
             show_window: false,
             dark: true,
             tray_missing: None,
@@ -2515,6 +2584,19 @@ impl App {
         self.saved_panes = self.seen_panes;
     }
 
+    /// Raises the data folder's one standing banner. The second refusal
+    /// replaces the first's words: one banner stands, saying what is wrong
+    /// now. Lands at once, as every banner arrival does.
+    fn raise_banner(&mut self, words: String) {
+        self.banner = Some(words);
+    }
+
+    /// Clears the standing banner: a store write landed, so the folder
+    /// writes again. The panes banner's own clear path rides the same field.
+    fn clear_banner(&mut self) {
+        self.banner = None;
+    }
+
     /// `Test all`: one batch over the rows in the current scope that are
     /// serving, since a probe through a stopped row has nothing to answer.
     /// A scope with no serving row says so and sends nothing.
@@ -2594,6 +2676,50 @@ impl App {
         }
         self.saved_panes = current;
         self.send(Job::SavePanes { panes: current });
+        false
+    }
+
+    /// The frame's poll: save the window's shape once it has held still since
+    /// the last move for `PANE_SETTLE`. A drag changes a placement many times
+    /// a second; each change re-arms one deadline, and one job is sent when
+    /// it passes, so a settled shape is saved once and never per pixel. The
+    /// placement arrives on the frame thread from `App::on_placement`, which
+    /// is why the poll and not the hook sends the job.
+    pub fn poll_geometry(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(placement) = self.seen_placement else {
+            return false;
+        };
+        if placement.maximized || placement.minimized || placement.full_screen {
+            // A maximized or hidden window's frame is not the shape the user
+            // chose: writing the frame would shrink the next launch to it.
+            // The restore rect is the system's own record and not ours to
+            // second-guess.
+            return false;
+        }
+        let Some(scale) =
+            (placement.scale > 0.0 && placement.scale.is_finite()).then_some(placement.scale)
+        else {
+            return false;
+        };
+        let geometry = WindowGeometry {
+            x: placement.position.0 as f32 / scale as f32,
+            y: placement.position.1 as f32 / scale as f32,
+            width: placement.content_size.0 as f32 / scale as f32,
+            height: placement.content_size.1 as f32 / scale as f32,
+        };
+        if self.saved_geometry == Some(geometry) {
+            return false;
+        }
+        let due = *self
+            .geometry_due
+            .get_or_insert(now + PANE_SETTLE.as_secs_f64());
+        if now < due {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        self.geometry_due = None;
+        self.saved_geometry = Some(geometry);
+        self.send(Job::SaveGeometry { geometry });
         false
     }
 
@@ -2747,6 +2873,7 @@ impl App {
     /// Opens the editor on a blank draft: Add, whatever is selected.
     pub fn open_editor_for_new(&mut self, kind: forms::EditorKind, tx: &mut Tx) {
         self.form = forms::ConfigForm::blank();
+        self.form.rows_snapshot = self.rows.clone();
         self.editor = Some(kind);
         self.committing = false;
         self.row_menu = None;
@@ -2760,6 +2887,16 @@ impl App {
             return;
         };
         self.form = forms::ConfigForm::prefilled(&row);
+        // The hop picker's candidates are the rows the library held when the
+        // dialog opened, less the draft's own: a chain cannot hop through
+        // itself. A stale snapshot is the same trade the editor already
+        // makes with `baseline`.
+        self.form.rows_snapshot = self
+            .rows
+            .iter()
+            .filter(|candidate| candidate.id != row.id)
+            .cloned()
+            .collect();
         self.editor = Some(kind);
         self.committing = false;
         self.row_menu = None;
@@ -2781,6 +2918,7 @@ impl App {
             || self.sheet
             || self.presets_open
             || self.attaching.is_some()
+            || self.moving.is_some()
     }
 
     /// Whether a key the app binds must be left alone: a modal is open and
@@ -3160,6 +3298,17 @@ impl App {
         }
     }
 
+    /// Move-to-group from the palette or the keyboard: the picker on the one
+    /// selected row, the same surface the row's More menu opens. A multi
+    /// selection has no picker yet: the picker names one row, so nothing is
+    /// sent and nothing pretends.
+    pub fn move_selection_to_group(&mut self) {
+        if let Some(row) = self.single_selected() {
+            let id = row.id.clone();
+            self.open_move(&id);
+        }
+    }
+
     /// Clear the whole selection: the set, the anchor and the focus, as
     /// Escape does with the table focused.
     pub fn clear_selection(&mut self) {
@@ -3270,11 +3419,16 @@ impl App {
         self.send_import(intake);
     }
 
-    /// The subscription manager: a blank draft, or one over `sub`. With a
-    /// `url`, the draft starts on that address, as a paste of one asks.
+    /// The subscription manager: the draft as it stands, or a blank one on
+    /// the first open of a session; with a `url`, the draft starts on that
+    /// address, as a paste of one asks. A close keeps the draft (only the
+    /// commit error is cleared), so a reopen puts the user back where they
+    /// were.
     pub fn open_subscriptions(&mut self, url: Option<String>, tx: &mut Tx) {
-        self.sub_form = forms::SubForm::blank();
         if let Some(url) = url {
+            // An address was pasted in: the draft starts on it, whatever a
+            // previous draft held.
+            self.sub_form = forms::SubForm::blank();
             self.sub_form.url.replace_text(url);
             // The address came from the user's paste, so it is theirs to see
             // judged: a URL the policy refuses says so at once, not after a
@@ -3575,6 +3729,38 @@ impl App {
         };
         self.send(Job::AttachPreset { config, preset });
     }
+
+    /// Opens the Move-to-group picker on one row. The row joins nothing: the
+    /// picker only names it, and the group chosen acts on it alone.
+    pub fn open_move(&mut self, id: &str) {
+        if self.row(id).is_none() {
+            return;
+        }
+        self.moving = Some(id.to_owned());
+        self.row_menu = None;
+        self.inspector_more = false;
+    }
+
+    pub fn close_move(&mut self) {
+        self.moving = None;
+    }
+
+    /// A group chosen in the picker: the row moves through the store's
+    /// `move_to_group`, and the picker stays open until the reply lands. The
+    /// row's own group is a no-op here: nothing is sent, so the store never
+    /// writes and nothing is said.
+    pub fn move_to_group(&mut self, group: &str) {
+        let Some(id) = self.moving.clone() else {
+            return;
+        };
+        if self.row(&id).is_some_and(|row| row.group == group) {
+            return;
+        }
+        self.send(Job::MoveToGroup {
+            id,
+            group: group.to_owned(),
+        });
+    }
 }
 
 /// Core's sentence without its trailing full stop, so the caller's sentence
@@ -3642,12 +3828,13 @@ fn spawn_worker(deliver: impl Fn(Msg) + Send + 'static) -> Sender<Job> {
 fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let panes = app.poll_panes(now, tx);
     let columns = app.poll_columns(now, tx);
+    let geometry = app.poll_geometry(now, tx);
     let engine = app.poll_engine(now, tx);
     let subscriptions = app.poll_subscriptions(now, tx);
     let settings = app.poll_settings(now, tx);
     let toasts = app.poll_toasts(now, tx);
     app.poll_lifetime(tx);
-    panes || columns || engine || subscriptions || settings || toasts
+    panes || columns || geometry || engine || subscriptions || settings || toasts
 }
 
 /// Keys the focused control did not take. Every chord is the verb table's:
@@ -3711,6 +3898,16 @@ pub fn clamped_minimum_height(work_area_height: f32) -> f32 {
     WindowGeometry::MIN_HEIGHT.min(work_area_height.max(1.0))
 }
 
+/// The shape the window opens at, from the store's meta: the stored
+/// rectangle clamped to core's minimums, or `None` when there is none, when
+/// it cannot be read, or when it cannot be made sane — each of which keeps
+/// the spec's own default. `meta` is read before the store opens
+/// (`Store::peek_meta_readonly`), so a corrupt or locked library never
+/// blocks the launch.
+pub fn seed_geometry(meta: Option<String>) -> Option<WindowGeometry> {
+    meta.and_then(|raw| WindowGeometry::from_json(&raw))
+}
+
 /// The smallest window the user can resize to on a display whose work area
 /// is `work_area` physical pixels tall at `scale` pixels a point: core's
 /// width, and core's height clamped to the work area.
@@ -3748,7 +3945,31 @@ pub fn run() {
         return;
     }
     let spec = spec();
-    let app = rune::App::new(spec);
+    // The stored shape, read before the store opens: a locked or corrupt
+    // library reads as none, and the spec's own default stands. The seed
+    // rides the App-level placement so it re-applies across window
+    // recreation, the way `window_placement` is meant to be set.
+    let seed = seed_geometry(Store::peek_meta_readonly(
+        &Store::default_path(),
+        Store::META_GEOMETRY,
+    ))
+    .map(|geometry| rune::WindowPlacement {
+        // Physical desktop pixels at the primary scale is what winit
+        // converts logical points with on Windows; core stores the rectangle
+        // in points, so the seed assumes scale 1 and lets the runtime clamp
+        // what lands.
+        position: (geometry.x.round() as i32, geometry.y.round() as i32),
+        content_size: (
+            geometry.width.round() as u32,
+            geometry.height.round() as u32,
+        ),
+        scale: 1.0,
+        ..rune::WindowPlacement::default()
+    });
+    let mut app = rune::App::new(spec);
+    if let Some(placement) = seed {
+        app = app.window_placement(placement);
+    }
     let handle = app.handle();
     let jobs = {
         let handle = handle.clone();
@@ -3772,6 +3993,15 @@ pub fn run() {
         app.tray_tx = Some(tray);
         app
     })
+    .on_placement(
+        move |app: &mut App, placement: rune::WindowPlacement, _tx: &mut Tx| {
+            // The placement rides into state for the frame's poll to settle and
+            // save; the hook itself runs per event-loop turn and sends nothing.
+            let changed = app.seen_placement != Some(placement);
+            app.seen_placement = Some(placement);
+            changed
+        },
+    )
     .on_window(move |window| {
         clamp_to_display(window);
         let window = window.clone();
@@ -3868,6 +4098,10 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     "notice.library.read-failed",
                     error = error
                 )));
+                // The folder-level refusal names the folder: one standing
+                // banner, beside the notice, saying the library cannot be
+                // read until the folder lets it.
+                app.raise_banner(t!("notice.library.banner").to_owned());
                 _tx.instant();
                 if let Some(count) = unclean_exit_snapshot {
                     if count > 0 {
@@ -3881,6 +4115,10 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             app.load_failed = false;
             app.rows = rows;
+            // A load that lands means the folder reads; a refused write may
+            // still stand, but a refused read that has healed clears the
+            // folder's banner with it.
+            app.clear_banner();
             app.running = running;
             app.layout = layout;
             app.groups = groups;
@@ -4100,23 +4338,56 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             true
         }
         Msg::LayoutSaved { error } => {
-            if let Some(error) = error {
-                app.notice = Some(Notice::Error(tf!(
-                    "notice.layout.save-failed",
-                    error = error
-                )));
+            match error {
+                Some(error) => {
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.layout.save-failed",
+                        error = error
+                    )));
+                    // The layout lives in the same folder as everything else:
+                    // the refusal is the folder's, so the standing banner
+                    // says it once and stays.
+                    app.raise_banner(tf!("notice.store.write-failed", error = error));
+                }
+                None => app.clear_banner(),
             }
             true
         }
         Msg::PanesSaved { error } => {
-            if let Some(error) = error {
-                app.banner = Some(tf!("notice.panes.save-failed", error = error));
-                // A banner lands at once: an animated one keeps its old
-                // height a few frames, and the slot under it overlaps.
-                _tx.instant();
+            match error {
+                Some(error) => {
+                    app.raise_banner(tf!("notice.panes.save-failed", error = error));
+                    // A banner lands at once: an animated one keeps its old
+                    // height a few frames, and the slot under it overlaps.
+                    _tx.instant();
+                }
+                None => app.clear_banner(),
             }
             true
         }
+        Msg::GeometrySaved { error } => {
+            match error {
+                Some(error) => {
+                    app.raise_banner(tf!("notice.store.write-failed", error = error));
+                }
+                None => app.clear_banner(),
+            }
+            true
+        }
+        Msg::RowMoved { id, result } => match result {
+            Ok(row) => {
+                if let Some(slot) = app.rows.iter_mut().find(|other| other.id == id) {
+                    *slot = row;
+                }
+                app.sync();
+                true
+            }
+            Err(error) => {
+                let words = store_words(&error);
+                app.notice = Some(Notice::Error(tf!("notice.row.move-failed", error = words)));
+                false
+            }
+        },
         Msg::Deleted {
             removed_ids,
             removed_names,
@@ -4573,12 +4844,16 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 }
                 Err(error) => {
                     // The dialog stays open with the failure on its field.
+                    let words = store_words(&error);
                     app.form.commit_error = Some(forms::FormError {
                         field: field_of(&error),
-                        message: tf!("notice.config.add-failed", error = store_words(&error)),
+                        message: tf!("notice.config.add-failed", error = words),
                         engine_words: Some(error.to_string()),
                         revealed: false,
                     });
+                    // A store refusal is the folder's, whatever the draft's
+                    // field says: the banner names it and stands.
+                    app.raise_banner(tf!("notice.store.write-failed", error = words));
                     true
                 }
             }
@@ -4701,12 +4976,16 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     let name = app
                         .row(&id)
                         .map_or_else(|| "The config".to_owned(), |row| row.name.clone());
+                    let words = store_words(&error);
                     app.form.commit_error = Some(forms::FormError {
                         field: field_of(&error),
-                        message: format!("{name} was not saved: {}.", store_words(&error)),
+                        message: format!("{name} was not saved: {words}."),
                         engine_words: Some(error.to_string()),
                         revealed: false,
                     });
+                    // The save lives in the folder: its refusal raises the
+                    // folder's banner beside the field's own words.
+                    app.raise_banner(tf!("notice.store.write-failed", error = words));
                     true
                 }
             }
@@ -4787,7 +5066,10 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
-        Msg::Quitting { serving } => {
+        Msg::Quitting {
+            serving,
+            snapshot_refused,
+        } => {
             // The quit's job is done. The app ends here; the worker wrote
             // the snapshot in the same job, holding anything it could not
             // stop, as a killed process leaves it. What still serves is
@@ -4796,6 +5078,12 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.running.retain(|id| kept.contains(id));
             app.started_at.retain(|id, _| kept.contains(id));
             app.sync();
+            if let Some(error) = snapshot_refused {
+                // The window is about to go; the banner is what the tray's
+                // reopen reads on the next boot's stale state. Raise it all
+                // the same: the contract is one banner per refused write.
+                app.raise_banner(tf!("notice.store.write-failed", error = error));
+            }
             _tx.quit();
             true
         }

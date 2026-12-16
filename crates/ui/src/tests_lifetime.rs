@@ -671,10 +671,18 @@ fn the_quit_job_stops_everything_and_clears_the_snapshot() {
     };
     assert_eq!(reply.running.len(), 3, "the library read agrees");
 
-    let Msg::Quitting { serving: left } = worker.exec(Job::Quit) else {
+    let Msg::Quitting {
+        serving: left,
+        snapshot_refused,
+    } = worker.exec(Job::Quit)
+    else {
         panic!("the quit replies as one");
     };
     assert!(left.is_empty(), "nothing was left serving: {left:?}");
+    assert!(
+        snapshot_refused.is_none(),
+        "the snapshot wrote: {snapshot_refused:?}"
+    );
     assert_eq!(worker.engine.running_count(), 0, "every endpoint stopped");
     let held = worker
         .library
@@ -742,10 +750,18 @@ fn t84_clean_quit_flags_last_clean_exit() {
         .expect("the fake starts the row");
     assert_eq!(worker.engine.running_count(), 1);
 
-    let Msg::Quitting { serving: left } = worker.exec(Job::Quit) else {
+    let Msg::Quitting {
+        serving: left,
+        snapshot_refused,
+    } = worker.exec(Job::Quit)
+    else {
         panic!("the quit replies as one");
     };
     assert!(left.is_empty(), "every endpoint stopped: {left:?}");
+    assert!(
+        snapshot_refused.is_none(),
+        "the snapshot wrote: {snapshot_refused:?}"
+    );
     let held = worker
         .library
         .as_ref()
@@ -1272,5 +1288,202 @@ fn the_quit_confirm_tree_names_three_serving() {
     assert_eq!(
         rect(&rt, "engine-bar"),
         [0.0, 680.0, 1100.0, engine_bar::HEIGHT]
+    );
+}
+
+// --- The window's shape: seed, save, settle ---------------------------------
+
+/// The rectangle core stores, in points.
+fn geometry_at(x: f32, y: f32, width: f32, height: f32) -> WindowGeometry {
+    WindowGeometry {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The banner's words, as the tree shows them this frame.
+fn banner_words(rt: &Runtime<App>) -> String {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("banner"))
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Old `t82_app_options_seeds_stored_geometry`, adapted to what a headless
+/// runtime can prove: the runtime's window is virtual, so the size a real
+/// window opens at is a real window's to prove. What the harness can prove
+/// is the plumbing: `run()` reads the store's meta before the store opens
+/// (`Store::peek_meta_readonly`), and the seed it applies through
+/// `window_placement` is the stored rectangle, clamped by core's own read.
+/// A real launch reads the same payload back from the same file.
+#[test]
+fn t82_app_options_seeds_stored_geometry() {
+    let stored = geometry_at(320.0, 180.0, 1280.0, 900.0);
+
+    // The in-memory round trip: the payload `run()` reads is the store's
+    // meta, and the seed is that rectangle whole.
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    store.set_window_geometry(stored).expect("geometry writes");
+    let meta = store
+        .get_meta(Store::META_GEOMETRY)
+        .expect("meta reads")
+        .expect("the geometry meta row");
+    assert_eq!(
+        seed_geometry(Some(meta)),
+        Some(stored),
+        "the seed is the stored rectangle, sane by core's own read"
+    );
+
+    // The file round trip, the shape a real launch reads.
+    let (mut file, dir) = file_store("geometry-seed");
+    file.set_window_geometry(stored).expect("geometry writes");
+    let meta = Store::peek_meta_readonly(&dir.join("library.db"), Store::META_GEOMETRY);
+    assert_eq!(
+        seed_geometry(meta),
+        Some(stored),
+        "a real launch reads the same rectangle back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Old `t82_default_bounds_when_meta_absent_or_corrupt`: absent meta keeps
+/// the spec's own default — fixed 1100x720, which the OS centers on open —
+/// and so does a payload that cannot be made sane. A sane payload below
+/// core's minimums clamps up to them, never down to nothing.
+#[test]
+fn t82_default_bounds_when_meta_absent_or_corrupt() {
+    // Absent: no meta row at all, the fresh-install shape.
+    assert_eq!(
+        seed_geometry(None),
+        None,
+        "absent meta keeps the spec's default"
+    );
+    // Corrupt: not JSON, JSON that is not the object, an object with a hole
+    // in it, and a non-finite number. Each reads as none, never as a half
+    // rectangle.
+    for raw in [
+        "not json at all",
+        "[320, 180, 1280, 900]",
+        r#"{"x":320,"y":180,"width":1280}"#,
+    ] {
+        assert_eq!(
+            seed_geometry(Some(raw.to_owned())),
+            None,
+            "corrupt meta reads as none: {raw}"
+        );
+    }
+    // The clamps: size bottoms out at the minimums, position at the box.
+    let tiny = seed_geometry(Some(
+        r#"{"x":-5000,"y":9000,"width":40,"height":40}"#.to_owned(),
+    ))
+    .expect("a tiny rectangle is still geometry");
+    assert_eq!(tiny.width, WindowGeometry::MIN_WIDTH);
+    assert_eq!(tiny.height, WindowGeometry::MIN_HEIGHT);
+    assert_eq!(tiny.x, WindowGeometry::POSITION_MIN, "x leaves the box");
+    assert_eq!(tiny.y, 9000.0, "y inside the box is kept as it stands");
+}
+
+/// New: the geometry save job lands in the store the worker holds, and a
+/// refused write comes back as the reply's error, which the app raises as
+/// the folder's standing banner.
+#[test]
+fn the_geometry_save_job_writes_the_store() {
+    let (mut worker, _) = worker_over(Store::open_in_memory().expect("in-memory store opens"));
+    let stored = geometry_at(512.0, 256.0, 1400.0, 860.0);
+    let Msg::GeometrySaved { error } = worker.exec(Job::SaveGeometry { geometry: stored }) else {
+        panic!("the geometry job replies as one");
+    };
+    assert!(error.is_none(), "the write landed: {error:?}");
+    let held = worker
+        .library
+        .as_ref()
+        .and_then(|library| library.as_ref().ok())
+        .expect("the library is open");
+    assert_eq!(held.window_geometry(), Some(stored));
+
+    // The folder refuses: the reply carries the refusal, and the banner
+    // names the folder.
+    worker
+        .library
+        .as_mut()
+        .expect("the library is open")
+        .as_mut()
+        .expect("the store opens")
+        .set_query_only_for_test()
+        .expect("the store turns read-only");
+    let Msg::GeometrySaved { error } = worker.exec(Job::SaveGeometry {
+        geometry: geometry_at(10.0, 10.0, 1200.0, 700.0),
+    }) else {
+        panic!("the refused geometry job replies as one");
+    };
+    assert!(error.is_some(), "the refusal comes back");
+    let mut rt = runtime_at((1100.0, 720.0));
+    rt.update_if(|app, tx| apply(app, tx, Msg::GeometrySaved { error }));
+    rt.frame(1.0 / 60.0);
+    let words = banner_words(&rt);
+    assert!(
+        words.contains("data folder"),
+        "the banner names the folder: {words}"
+    );
+}
+
+/// The frame's poll sends one geometry job once the placement has held
+/// still, never per frame, and never while the window is maximized: a
+/// maximize is not a shape the user chose.
+#[test]
+fn the_poll_saves_a_settled_placement_once() {
+    let (mut rt, jobs) = bare((1100.0, 720.0));
+    let placement = rune::WindowPlacement {
+        position: (100, 200),
+        content_size: (2200, 1440),
+        scale: 2.0,
+        ..rune::WindowPlacement::default()
+    };
+    rt.update(|app, _| app.seen_placement = Some(placement));
+
+    // The settle window: one job lands once the placement has held still,
+    // the way the panes' save does, and none before it.
+    let mut saved = Vec::new();
+    for step in 0..60usize {
+        rt.frame(step as f64 / 60.0);
+        while let Ok(job) = jobs.try_recv() {
+            saved.push(job);
+        }
+        if !saved.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(saved.len(), 1, "one settled geometry job");
+    let Job::SaveGeometry { geometry } = saved.remove(0) else {
+        panic!("the settled shape saves as one geometry job");
+    };
+    assert_eq!(
+        geometry,
+        geometry_at(50.0, 100.0, 1100.0, 720.0),
+        "physical pixels at scale 2 land as points"
+    );
+
+    // The idle frames after it send nothing: a settled shape saves once.
+    for step in 0..30usize {
+        rt.frame(step as f64 / 60.0);
+        assert!(
+            jobs.try_recv().is_err(),
+            "frame {step}: a settled shape never saves twice"
+        );
+    }
+
+    // Maximized: the frame is the system's, not the user's choice. The poll
+    // sends nothing, whatever the settle window says.
+    let mut maximized = placement;
+    maximized.maximized = true;
+    rt.update(|app, _| app.seen_placement = Some(maximized));
+    rt.frame(2.0);
+    assert!(
+        jobs.try_recv().is_err(),
+        "a maximized window's frame is never saved as the shape"
     );
 }

@@ -347,6 +347,15 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
                 app.open_attach(&id);
             })
     };
+    let move_to_group = {
+        let id = id.to_owned();
+        MenuItem::new(t!("batch.row.move-to-group"))
+            .key(format!("row-menu-{id}-move"))
+            .on_select(move |app: &mut App| {
+                app.row_menu = None;
+                app.open_move(&id);
+            })
+    };
     let item = |verb: BatchVerb| {
         let id = id.to_owned();
         MenuItem::new(verb.word())
@@ -363,6 +372,7 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
         .item(copy("HTTP", 1))
         .item(both)
         .item(preset)
+        .item(move_to_group)
         .open(true)
         .at(point.x, point.y)
         .on_close(|app: &mut App| app.row_menu = None)

@@ -1034,6 +1034,79 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     );
 }
 
+/// The Move-to-group picker, from the row's More menu: one row per group the
+/// library already has, the row's own marked. Choosing one moves the row
+/// there; choosing its own group is a no-op the store makes cheap. With no
+/// other group in the library it says where groups come from. Groups are not
+/// created here: a group exists because a config names it.
+fn move_to_group(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
+    let Some(config) = app.moving.as_deref().and_then(|id| app.row(id)) else {
+        return;
+    };
+    let mut list = col().key("move-group-list").w_full().gap(8.0);
+    if app.groups.len() <= 1 {
+        list = list.child(
+            text(t!("dialog.move-group.empty"))
+                .key("move-group-empty")
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+    }
+    for (group, _) in &app.groups {
+        let own = *group == config.group;
+        let name = group.clone();
+        list = list.child(
+            row()
+                .key(format!("move-group-row-{group}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(group.clone())
+                        .key("move-group-name")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(if own {
+                    text(t!("dialog.move-group.here"))
+                        .key("move-group-here")
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_muted)
+                } else {
+                    Button::new(t!("dialog.move-group.move"))
+                        .control_size(ControlSize::Small)
+                        .on_press(move |app: &mut App| app.move_to_group(&name))
+                        .build(kit)
+                        .key(format!("move-group-to-{group}"))
+                }),
+        );
+    }
+    dialog(
+        Dialog::new(
+            "move-group-dialog",
+            tf!("dialog.move-group.title", name = config.name),
+        )
+        .open(true)
+        .description(t!("dialog.move-group.description"))
+        .width(480.0)
+        .on_close(|app: &mut App| app.close_move())
+        .child(
+            list.w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(crate::forms::config::DIALOG_BODY_PADDING)
+                .scroll(Default::default()),
+        ),
+        kit,
+        layer,
+    );
+}
+
 /// The Remove preset confirm: the preset's name, how many configs still use
 /// it, with Cancel on the safe answer. Nothing is removed until the answer.
 fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec<El>) {
@@ -1128,6 +1201,9 @@ pub fn overlays(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     }
     if app.attaching.is_some() {
         preset_attach(app, kit, layer);
+    }
+    if app.moving.is_some() {
+        move_to_group(app, kit, layer);
     }
     match &app.confirm {
         Some(Confirm::Delete { ids, names }) => delete_confirm(ids, names, kit, layer),

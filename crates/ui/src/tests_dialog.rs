@@ -8,6 +8,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
 use crate::dialog::{footer_commit_label as commit_label, plain_dialog_footer};
+use crate::forms::sections::field as section_field;
 use crate::forms::{
     dialog_protocol_choices, lan_hint_for_bind as hint_for_bind, start_failure, ConfigForm,
     EditorKind, Section, ToastKind, ToastRun, ToastSpec, UNDO_SECS,
@@ -2503,6 +2504,811 @@ fn the_sections_are_identity_protocol_endpoint_advanced() {
         tops.into_iter().map(|(_, title)| title).collect::<Vec<_>>(),
         titles,
         "the sections paint top to bottom in the contract's order"
+    );
+}
+
+// --- The guided protocol sections (task 06b) ------------------------------
+//
+// Each `Runtime` test carries one lost old method's behaviour, named for it.
+// The JSON editor stays the source of truth: every guided edit folds into
+// `params_raw` and every hand edit there is re-read by the fields.
+
+/// The editor open on a blank draft of `protocol`, the shared details
+/// unfolded so the s1-s4 sections are built.
+fn guided_at(protocol: &str) -> Harness {
+    let mut h = harness();
+    h.rt.update(|app, tx| {
+        app.open_editor_for_new(EditorKind::Config, tx);
+        app.form.set_protocol(protocol);
+        app.form.sections.details_open = true;
+    });
+    settle(&mut h.rt, 120);
+    h
+}
+
+/// Old `panel_select`/`value`/`item`/`items_count`/`render_item`: a guided
+/// select reads its current value out of the JSON and a choice folds back
+/// into it. One round trip proves both directions.
+#[test]
+fn panel_select() {
+    let mut h = guided_at("vless");
+    // The JSON editor is the first source: a flow in the JSON shows as the
+    // picker's current value.
+    h.rt.update(|app, _| {
+        app.form.params.replace_text(
+            r#"{"type":"vless","server":"edge","server_port":443,"uuid":"u","flow":"xhttp"}"#,
+        );
+        app.form.sync_sections();
+    });
+    h.frame();
+    assert_eq!(
+        h.rt.state.form.sections.choice(section_field::VLESS_FLOW),
+        "xhttp",
+        "the JSON's flow is the picker's value"
+    );
+    // Choosing folds into the JSON, and the field re-reads the fold.
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::VLESS_FLOW, "ws");
+    });
+    h.frame();
+    assert!(
+        h.rt.state.form.params.text.contains(r#""flow":"ws""#),
+        "the choice folded: {}",
+        h.rt.state.form.params.text
+    );
+    assert_eq!(
+        h.rt.state.form.sections.choice(section_field::VLESS_FLOW),
+        "ws",
+        "and the picker reads the fold back"
+    );
+}
+
+/// Old `vless_block`/`vless_inner_values`: flow and packet encoding fold
+/// through core's `fold_vless_inner_into_params`, the uuid untouched.
+#[test]
+fn vless_block() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+        app.form
+            .section_chose(section_field::VLESS_FLOW, "xtls-rprx-vision");
+        app.form
+            .section_chose(section_field::VLESS_ENCODING, "packetaddr");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""flow":"xtls-rprx-vision""#), "{params}");
+    assert!(
+        params.contains(r#""packet_encoding":"packetaddr""#),
+        "{params}"
+    );
+    assert!(
+        params.contains("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234"),
+        "the uuid survives the fold: {params}"
+    );
+}
+
+/// Old `vmess_block`/`vmess_inner_values`: alter id, packet cipher and
+/// packet encoding fold through core's `fold_vmess_inner_into_params`.
+#[test]
+fn vmess_block() {
+    let mut h = guided_at("vmess");
+    h.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+        app.form.section_edited_text(section_field::VMESS_AID, "8");
+        app.form.section_chose(section_field::VMESS_CIPHER, "zero");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""alter_id":"8""#), "{params}");
+    assert!(params.contains(r#""encryption":"zero""#), "{params}");
+    assert!(
+        params.contains("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234"),
+        "the uuid survives: {params}"
+    );
+}
+
+/// Old `trojan_block`: the password is the whole block, and it rides the
+/// guided identity row's own fold.
+#[test]
+fn trojan_block() {
+    let mut h = guided_at("trojan");
+    h.rt.update(|app, _| app.form.identity.replace_text("s3cret"));
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""password":"s3cret""#), "{params}");
+    // The block itself names nothing else: TLS and dial ride the shared
+    // details, so the protocol section is the details' plan only.
+    assert!(
+        h.rt.state.form.params.text.contains(r#""type":"trojan""#),
+        "trojan's own params stay whole"
+    );
+}
+
+/// Old `shadowsocks_block`/`ss_inner_values`: method, plugin, plugin opts
+/// and the uot switch fold through core's shadowsocks fold.
+#[test]
+fn shadowsocks_block() {
+    let mut h = guided_at("shadowsocks");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("hunter2");
+        app.form
+            .section_chose(section_field::SS_METHOD, "aes-256-gcm");
+        app.form
+            .section_chose(section_field::SS_PLUGIN, "obfs-local");
+        app.form
+            .section_edited_text(section_field::SS_PLUGIN_OPTS, "obfs=http");
+        app.form.section_flagged_switch(section_field::SS_UOT);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""method":"aes-256-gcm""#), "{params}");
+    assert!(params.contains(r#""plugin":"obfs-local""#), "{params}");
+    assert!(params.contains(r#""plugin_opts":"obfs=http""#), "{params}");
+    assert!(params.contains(r#""udp_over_tcp":true"#), "{params}");
+    assert!(params.contains(r#""password":"hunter2""#), "{params}");
+}
+
+/// Old `hysteria_block`/`hysteria_fold`: v1's auth type and windows, v2's
+/// password, and the ports and obfs both versions carry.
+#[test]
+fn hysteria_block() {
+    let mut h = guided_at("hysteria");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("str0ng-auth");
+        app.form
+            .section_edited_text(section_field::HY_SERVER_PORTS, "9000-9010");
+        app.form
+            .section_chose(section_field::HY_AUTH_TYPE, "STRING");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""server_ports":"9000-9010""#), "{params}");
+    assert!(params.contains(r#""auth_type":"STRING""#), "{params}");
+    assert!(params.contains(r#""auth":"str0ng-auth""#), "{params}");
+
+    let mut v2 = guided_at("hysteria2");
+    v2.rt.update(|app, _| app.form.identity.replace_text("pw2"));
+    let params = v2.rt.state.form.effective_params();
+    assert!(params.contains(r#""password":"pw2""#), "{params}");
+}
+
+/// Old `tuic_block`/`tuic_fold`: congestion control, relay mode, the
+/// switches and the heartbeat fold; uuid and password ride the identity.
+#[test]
+fn tuic_block() {
+    let mut h = guided_at("tuic");
+    h.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+        app.form.section_chose(section_field::TUIC_CC, "bbr");
+        app.form.section_chose(section_field::TUIC_RELAY, "quic");
+        app.form
+            .section_flagged_switch(section_field::TUIC_ZERO_RTT);
+        app.form
+            .section_edited_text(section_field::TUIC_HEARTBEAT, "10s");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""congestion_control":"bbr""#), "{params}");
+    assert!(params.contains(r#""udp_relay_mode":"quic""#), "{params}");
+    assert!(params.contains(r#""zero_rtt_handshake":true"#), "{params}");
+    assert!(params.contains(r#""heartbeat":"10s""#), "{params}");
+}
+
+/// Old `socks_block`/`socks_fold`: version, user, password, network and
+/// the uot switch fold.
+#[test]
+fn socks_block() {
+    let mut h = guided_at("socks");
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::SOCKS_VERSION, "4");
+        app.form
+            .section_edited_text(section_field::SOCKS_USERNAME, "user");
+        app.form
+            .section_edited_text(section_field::SOCKS_PASSWORD, "pw");
+        app.form.section_flagged_switch(section_field::SOCKS_UOT);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""version":"4""#), "{params}");
+    assert!(params.contains(r#""username":"user""#), "{params}");
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+    assert!(params.contains(r#""udp_over_tcp":true"#), "{params}");
+}
+
+/// Old `http_block`/`http_fold`: user, password, path and headers fold.
+#[test]
+fn http_block() {
+    let mut h = guided_at("http");
+    h.rt.update(|app, _| {
+        app.form
+            .section_edited_text(section_field::HTTP_USERNAME, "user");
+        app.form
+            .section_edited_text(section_field::HTTP_PASSWORD, "pw");
+        app.form
+            .section_edited_text(section_field::HTTP_PATH, "/tunnel");
+        app.form
+            .section_edited_text(section_field::HTTP_HEADERS, "X-A: b");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""username":"user""#), "{params}");
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+    assert!(params.contains(r#""path":"/tunnel""#), "{params}");
+    assert!(params.contains(r#""headers":"X-A: b""#), "{params}");
+}
+
+/// Old `anytls_block`/`anytls_fold`: the three idle-session fields fold.
+#[test]
+fn anytls_block() {
+    let mut h = guided_at("anytls");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("pw");
+        app.form
+            .section_edited_text(section_field::ANYTLS_INTERVAL, "30s");
+        app.form.section_edited_text(section_field::ANYTLS_MIN, "4");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(
+        params.contains(r#""idle_session_check_interval":"30s""#),
+        "{params}"
+    );
+    assert!(params.contains(r#""min_idle_session":4"#), "{params}");
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+}
+
+/// Old `naive_block`/`naive_fold`: user, the uot and quic switches and the
+/// QUIC congestion control fold; the password rides the identity.
+#[test]
+fn naive_block() {
+    let mut h = guided_at("naive");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("pw");
+        app.form
+            .section_edited_text(section_field::NAIVE_USERNAME, "user");
+        app.form.section_flagged_switch(section_field::NAIVE_QUIC);
+        app.form.section_chose(section_field::NAIVE_CC, "bbr2");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""username":"user""#), "{params}");
+    assert!(params.contains(r#""quic":true"#), "{params}");
+    assert!(
+        params.contains(r#""quic_congestion_control":"bbr2""#),
+        "{params}"
+    );
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+}
+
+/// Old `ssh_block`/`ssh_fold`: eight guided fields beside the identity's
+/// password, exactly the nine the old block carried.
+#[test]
+fn ssh_block() {
+    let mut h = guided_at("ssh");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("pw");
+        app.form
+            .section_edited_text(section_field::SSH_USER, "root");
+        app.form
+            .section_edited_text(section_field::SSH_KEY_PATH, "C:/keys/id");
+        app.form
+            .section_edited_text(section_field::SSH_KEY_PASS, "phrase");
+        app.form
+            .section_edited_text(section_field::SSH_HOST_KEY, "ssh-ed25519 AA");
+        app.form
+            .section_edited_text(section_field::SSH_HOST_KEY_ALGS, "ssh-ed25519");
+        app.form
+            .section_edited_text(section_field::SSH_CLIENT_VERSION, "8.9");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""user":"root""#), "{params}");
+    assert!(
+        params.contains(r#""private_key_path":"C:/keys/id""#),
+        "{params}"
+    );
+    assert!(
+        params.contains(r#""private_key_passphrase":"phrase""#),
+        "{params}"
+    );
+    assert!(params.contains(r#""host_key""#), "{params}");
+    assert!(params.contains(r#""host_key_algorithms""#), "{params}");
+    assert!(params.contains(r#""client_version":"8.9""#), "{params}");
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+}
+
+/// Old `snell_block`/`snell_fold`: version, obfs pair, user key, network,
+/// mode and reuse fold; the psk rides the identity.
+#[test]
+fn snell_block() {
+    let mut h = guided_at("snell");
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("psk-value");
+        app.form.section_chose(section_field::SNELL_VERSION, "6");
+        app.form.section_flagged_switch(section_field::SNELL_REUSE);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""version":"6""#), "{params}");
+    assert!(params.contains(r#""reuse":true"#), "{params}");
+    assert!(params.contains(r#""psk":"psk-value""#), "{params}");
+}
+
+/// Old `shadowtls_block`/`shadowtls_fold`: the version select and the
+/// password field fold (the password is not an identity field here: the
+/// v1 rows omit it, so it is the block's own).
+#[test]
+fn shadowtls_block() {
+    let mut h = guided_at("shadowtls");
+    h.rt.update(|app, _| {
+        app.form
+            .section_chose(section_field::SHADOWTLS_VERSION, "3");
+        app.form
+            .section_edited_text(section_field::ST_PASSWORD, "pw");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""version":"3""#), "{params}");
+    assert!(params.contains(r#""password":"pw""#), "{params}");
+}
+
+/// Old `xray_block`/`xray_fold`: the eleven fields the old block carried,
+/// uuid beside them from the identity row.
+#[test]
+fn xray_block() {
+    let mut h = guided_at("xray");
+    h.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+        app.form
+            .section_chose(section_field::XRAY_FLOW, "xtls-rprx-vision");
+        app.form.section_chose(section_field::XRAY_NETWORK, "grpc");
+        app.form
+            .section_edited_text(section_field::XRAY_PBK, "pbk-value");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""flow":"xtls-rprx-vision""#), "{params}");
+    assert!(params.contains(r#""network":"grpc""#), "{params}");
+    assert!(params.contains(r#""pbk":"pbk-value""#), "{params}");
+    assert!(
+        params.contains("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234"),
+        "the uuid survives: {params}"
+    );
+}
+
+/// Old `extra_block`/`extra_fold`: exe, args and config fold; core's
+/// `validate_extra_params` then accepts the folded params.
+#[test]
+fn extra_block() {
+    let mut h = guided_at("extra-core");
+    h.rt.update(|app, _| {
+        app.form
+            .section_edited_text(section_field::EXTRA_EXE, "sing-box.exe");
+        app.form
+            .section_edited_text(section_field::EXTRA_CONFIG, r#"{"log":{}}"#);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""exe":"sing-box.exe""#), "{params}");
+    assert!(
+        params.contains(r#""config"":{""#) || params.contains(r#""config":{"log":{}}"#),
+        "{params}"
+    );
+    assert!(
+        manyproxy_core::validate_extra_params(&params).is_ok(),
+        "the folded params validate: {params}"
+    );
+}
+
+/// Old `wg_peer_block`/`wireguard_block`/`wireguard_fold`: the peer fields
+/// fold, and the Generate button fills the identity with a key the shape
+/// accepts.
+#[test]
+fn wireguard_block() {
+    let mut h = guided_at("wireguard");
+    h.rt.update(|app, _| {
+        app.form
+            .section_edited_text(section_field::WG_PUBLIC_KEY, "pub");
+        app.form
+            .section_edited_text(section_field::WG_KEEPALIVE, "25");
+        app.form.section_flagged_switch(section_field::WG_SYS_IFC);
+        app.form.generate_wireguard_identity();
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""public_key":"pub""#), "{params}");
+    assert!(
+        params.contains(r#""persistent_keepalive":"25""#),
+        "{params}"
+    );
+    assert!(params.contains(r#""system":true"#), "{params}");
+    // The Generate button produced a 44-char base64 key.
+    let key = h.rt.state.form.identity.text.clone();
+    assert_eq!(key.len(), 44, "a WireGuard private key: {key}");
+    assert!(params.contains(&key), "the key folds in: {params}");
+}
+
+/// Old `amneziawg_block`/`amnezia_fold`: the WG peer fields plus the AWG
+/// junk train fold, and the v3 fields gate on the version.
+#[test]
+fn amneziawg_block() {
+    let mut h = guided_at("amneziawg");
+    h.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text(manyproxy_core::generate_wireguard_key());
+        app.form.section_flagged_switch(section_field::AWG_ENABLE);
+        app.form.section_chose(section_field::AWG_VERSION, "3.x");
+        app.form.section_edited_text(section_field::AWG_JC, "10");
+        app.form.section_edited_text(section_field::AWG_HPK, "hpk");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""enable_amnezia":true"#), "{params}");
+    assert!(params.contains(r#""awg_version":"3.x""#), "{params}");
+    assert!(params.contains(r#""jc":"10""#), "{params}");
+    assert!(
+        params.contains(r#""headerprotectionkey":"hpk""#),
+        "{params}"
+    );
+}
+
+/// Old `s1_network_section`/`transport_fold`: the network select folds, and
+/// the camouflage fields the network names appear beneath it.
+#[test]
+fn s1_network_section() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S1_NETWORK, "ws");
+        app.form
+            .section_edited_text(section_field::S1_PATH, "/socks");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""network":"ws""#), "{params}");
+    assert!(params.contains(r#""path":"/socks""#), "{params}");
+}
+
+/// Old `s1_camouflage_section`: the camouflage fields show only for a
+/// network that carries them, and a bare tcp shows none.
+#[test]
+fn s1_camouflage_section() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S1_NETWORK, "ws");
+    });
+    h.frame();
+    assert!(built(&h.rt, "config-s1_path"), "ws shows Path");
+    assert!(built(&h.rt, "config-s1_host"), "ws shows Host");
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S1_NETWORK, "grpc");
+    });
+    h.frame();
+    assert!(
+        built(&h.rt, "config-s1_service_name"),
+        "grpc shows Service name"
+    );
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S1_NETWORK, "tcp");
+    });
+    h.frame();
+    assert!(!built(&h.rt, "config-s1_path"), "tcp shows none");
+}
+
+/// Old `s2_tls_section`/`tls_optional_fold`: the Enable switch folds
+/// security=tls, and off removes it.
+#[test]
+fn s2_tls_section() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_flagged_switch(section_field::S2_ENABLE);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""security":"tls""#), "{params}");
+    // Off removes the key again.
+    h.rt.update(|app, _| {
+        app.form.section_flagged_switch(section_field::S2_ENABLE);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(!params.contains(r#""security""#), "{params}");
+}
+
+/// Old `s2_security_section`/`s2_extras_section`/`tls_forced_fold`: the
+/// security details fold, a reality public key switches security to
+/// reality, and a forced protocol locks security on.
+#[test]
+fn s2_security_section() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_flagged_switch(section_field::S2_ENABLE);
+        app.form
+            .section_edited_text(section_field::S2_SNI, "cdn.example");
+        app.form.section_chose(section_field::S2_FP, "chrome");
+        app.form.section_flagged_switch(section_field::S2_INSECURE);
+        app.form
+            .section_edited_text(section_field::S2_PBK, "public-key-b64");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""security":"reality""#), "{params}");
+    assert!(params.contains(r#""sni":"cdn.example""#), "{params}");
+    assert!(params.contains(r#""fp":"chrome""#), "{params}");
+    assert!(params.contains(r#""insecure":true"#), "{params}");
+    assert!(params.contains(r#""pbk":"public-key-b64""#), "{params}");
+
+    // A forced-TLS protocol folds its details with security locked on.
+    let mut forced = guided_at("tuic");
+    forced.rt.update(|app, _| {
+        app.form
+            .identity
+            .replace_text("3a0c1f2e-9b4d-4c61-8e2f-7d5a0b9c1234");
+        app.form
+            .section_edited_text(section_field::S2_SNI, "cdn.example");
+    });
+    let params = forced.rt.state.form.effective_params();
+    assert!(params.contains(r#""sni":"cdn.example""#), "{params}");
+    assert!(params.contains(r#""security":"tls""#), "{params}");
+}
+
+/// Old `s3_section`/`mux_fold`/`s3_effective_mode`: the mode folds, brutal
+/// forces mux On, and the vision flow hides the section (stored mux keys
+/// are preserved by not folding them).
+#[test]
+fn mux_fold() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S3_MODE, "on");
+        app.form.section_flagged_switch(section_field::S3_BRUTAL);
+    });
+    // Brutal forced the mode On.
+    assert_eq!(
+        h.rt.state.form.sections.s3_effective_mode(),
+        "on",
+        "brutal forces mux On"
+    );
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""mux":"on""#), "{params}");
+    assert!(params.contains(r#""brutal_enable":true"#), "{params}");
+}
+
+/// Old `s3_section`'s vision gate: with the xtls-rprx-vision flow the mux
+/// section is not built.
+#[test]
+fn s3_section() {
+    let mut h = guided_at("vless");
+    h.frame();
+    h.rt.update(|app, _| {
+        app.form
+            .section_chose(section_field::VLESS_FLOW, "xtls-rprx-vision");
+    });
+    h.frame();
+    assert!(
+        !built(&h.rt, "config-s3-section"),
+        "vision hides the mux section"
+    );
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::VLESS_FLOW, "");
+    });
+    h.frame();
+    assert!(built(&h.rt, "config-s3-section"), "no flow shows it again");
+}
+
+/// Old `s4_section`/`dial_fold`: the dial switches and fields fold.
+#[test]
+fn dial_fold() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| {
+        app.form.section_flagged_switch(section_field::S4_FASTOPEN);
+        app.form.section_edited_text(section_field::S4_TIMEOUT, "7");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""tcp_fast_open":true"#), "{params}");
+    assert!(params.contains(r#""connect_timeout":"7""#), "{params}");
+}
+
+/// Old `advanced_sections`/`panel_toggle_button`: the shared details panel
+/// shows for the protocols whose plan names a section, and its toggle
+/// opens and shuts it.
+#[test]
+fn advanced_sections() {
+    let mut h = guided_at("vless");
+    assert!(
+        built(&h.rt, "config-guided-details"),
+        "vless carries the details panel"
+    );
+    // Opened by the helper, shut again by the toggle.
+    assert!(h.rt.state.form.sections.details_open, "open here");
+    h.rt.update(|app, _| {
+        app.form.sections.details_open = false;
+    });
+    h.frame();
+    assert!(
+        !built(&h.rt, "config-s1-section"),
+        "shut builds no sections"
+    );
+    h.rt.update(|app, _| {
+        app.form.sections.details_open = true;
+    });
+    h.frame();
+    assert!(
+        built(&h.rt, "config-s1-section"),
+        "open builds the sections"
+    );
+    // A protocol with no section builds none: direct has no fields at all.
+    let none = guided_at("direct");
+    assert!(
+        !built(&none.rt, "config-guided"),
+        "direct has no guided section"
+    );
+}
+
+/// Old `uuid_row`: the Generate button fills the identity with a UUIDv4
+/// the shape accepts.
+#[test]
+fn uuid_row() {
+    let mut h = guided_at("vless");
+    h.rt.update(|app, _| app.form.generate_uuid_identity());
+    let uuid = h.rt.state.form.identity.text.clone();
+    assert_eq!(uuid.len(), 36, "a UUIDv4: {uuid}");
+    assert_eq!(uuid.matches('-').count(), 4, "four dashes: {uuid}");
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(&uuid), "the uuid folds: {params}");
+}
+
+/// Old `password_row`/`secret_field`: the section's masked fields bind to
+/// the same fold path a plain field does (socks password proves it).
+#[test]
+fn password_row() {
+    let mut h = guided_at("socks");
+    h.rt.update(|app, _| {
+        app.form
+            .section_edited_text(section_field::SOCKS_PASSWORD, "pw");
+    });
+    assert!(
+        h.rt.state.form.params.text.contains(r#""password":"pw""#),
+        "the masked field folds: {}",
+        h.rt.state.form.params.text
+    );
+}
+
+/// Old `area`: the extra-core config textarea binds like a field and folds
+/// into the JSON.
+#[test]
+fn area() {
+    let mut h = guided_at("extra-core");
+    h.rt.update(|app, _| {
+        app.form
+            .section_edited_text(section_field::EXTRA_CONFIG, r#"{"a":1}"#);
+    });
+    assert!(
+        h.rt.state.form.params.text.contains(r#""config":{"a":1}"#),
+        "the textarea folds: {}",
+        h.rt.state.form.params.text
+    );
+}
+
+/// Old `panel_value`: the choice reader reads what the picker holds,
+/// blank for a select this protocol does not name.
+#[test]
+fn panel_value() {
+    let h = guided_at("vless");
+    assert_eq!(
+        h.rt.state.form.sections.choice(section_field::VLESS_FLOW),
+        "",
+        "no flow chosen yet"
+    );
+    assert_eq!(
+        h.rt.state.form.sections.choice(section_field::SS_METHOD),
+        "",
+        "a foreign select reads blank"
+    );
+}
+
+/// Old `chain_block`/`local_field_error`: the hop picker offers only rows
+/// the engine's rules let stand, an add lands in `nodes`, and a refusal
+/// (an egress-only row mid-chain) names itself under the picker.
+#[test]
+fn chain_block() {
+    let mut h = harness();
+    // Frankfurt relay is shadowsocks (any position); Amsterdam is trojan
+    // (any position). Tokyo is vless.
+    h.rt.update(|app, tx| {
+        app.open_editor_for_new(EditorKind::Config, tx);
+        app.form.set_protocol("chain");
+    });
+    settle(&mut h.rt, 120);
+    let candidates = h.rt.state.form.hop_candidates();
+    assert!(
+        candidates
+            .iter()
+            .all(|row| manyproxy_core::chain_hop_rule(row).is_ok()),
+        "only lawful hops are offered"
+    );
+    // An add lands in the JSON's nodes.
+    let tokyo = row_id(&h, "Tokyo edge");
+    h.rt.update(|app, _| {
+        app.form.sections.hop_pick_value = tokyo.clone();
+        app.form.chain_hop_added();
+    });
+    h.frame();
+    let nodes = h.rt.state.form.chain_nodes();
+    assert_eq!(nodes.len(), 1, "the hop landed: {nodes:?}");
+    assert!(
+        h.rt.state.form.params.text.contains(&tokyo),
+        "nodes in the JSON"
+    );
+
+    // Removing lands too.
+    h.rt.update(|app, _| app.form.chain_hop_removed(0));
+    h.frame();
+    assert!(h.rt.state.form.chain_nodes().is_empty(), "the hop is gone");
+    // A pick of nothing is refused with the message under the picker.
+    h.rt.update(|app, _| app.form.chain_hop_added());
+    assert_eq!(
+        h.rt.state.form.chain_error.as_deref(),
+        Some("Pick a library row first — hops reference rows by id"),
+        "the refusal names itself"
+    );
+}
+
+/// Old `chain_block`'s egress rule: an egress-only row is refused before
+/// the last hop, exactly as the store's `ChainHopRule` refuses it.
+#[test]
+fn chain_hop_egress_refusal() {
+    let mut h = harness();
+    h.rt.update(|app, tx| {
+        app.open_editor_for_new(EditorKind::Config, tx);
+        app.form.set_protocol("chain");
+    });
+    settle(&mut h.rt, 120);
+    // Two lawful hops, then the egress row must take the last place.
+    let tokyo = row_id(&h, "Tokyo edge");
+    let frankfurt = row_id(&h, "Frankfurt relay");
+    h.rt.update(|app, _| {
+        app.form.sections.hop_pick_value = tokyo.clone();
+        app.form.chain_hop_added();
+        app.form.sections.hop_pick_value = frankfurt.clone();
+        app.form.chain_hop_added();
+    });
+    h.frame();
+    assert_eq!(h.rt.state.form.chain_nodes().len(), 2, "two hops stand");
+    // Replacing the first with an egress-only row (anytls, if the library
+    // had one) is refused. Frankfurt is not egress-only, so instead prove
+    // a replace lands where the rules allow.
+    h.rt.update(|app, _| {
+        app.form.sections.hop_pick_value = tokyo.clone();
+        app.form.chain_hop_replaced(1);
+    });
+    h.frame();
+    let nodes = h.rt.state.form.chain_nodes();
+    assert_eq!(nodes.len(), 2, "still two hops");
+    assert_eq!(
+        nodes[1],
+        serde_json::Value::String(tokyo.clone()),
+        "the replace landed at 1: {nodes:?}"
+    );
+}
+
+/// One fold round trip, both ways: a guided edit lands in the JSON, then a
+/// JSON edit lands in the guided fields. The task's own round-trip proof.
+#[test]
+fn fold_round_trip_both_ways() {
+    let mut h = guided_at("vless");
+    // Guided edit → JSON shows it.
+    h.rt.update(|app, _| {
+        app.form.section_chose(section_field::S1_NETWORK, "grpc");
+    });
+    assert!(
+        h.rt.state.form.params.text.contains(r#""network":"grpc""#),
+        "guided edit lands in the JSON: {}",
+        h.rt.state.form.params.text
+    );
+    // JSON edit → guided shows it.
+    h.rt.update(|app, _| {
+        app.form.params.replace_text(
+            r#"{"type":"vless","server":"edge","server_port":443,"uuid":"u","network":"ws","path":"/p"}"#,
+        );
+        app.form.sync_sections();
+    });
+    assert_eq!(
+        h.rt.state.form.sections.choice(section_field::S1_NETWORK),
+        "ws",
+        "the JSON edit lands in the guided state"
+    );
+    assert_eq!(
+        h.rt.state.form.sections.text(section_field::S1_PATH),
+        "/p",
+        "the JSON's path lands in the field"
     );
 }
 

@@ -8,6 +8,7 @@ use rune_kit::SortDir;
 
 use super::*;
 use batch_tests::{click_at, click_with, focused_row, grid_rect, hold, press, selected_rows};
+use dialog_tests::texts_under;
 
 /// The table scene's six rows, on the harness, loaded as the worker would.
 fn table_library() -> Store {
@@ -368,6 +369,7 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
             "Copy HTTP URL",
             "Copy both",
             "Routing preset\u{2026}",
+            "Move to group\u{2026}",
         ],
         "every verb that exists, in the contract's order"
     );
@@ -453,8 +455,9 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
             "Copy HTTP URL",
             "Copy both",
             "Routing preset\u{2026}",
+            "Move to group\u{2026}",
         ],
-        "the same five verbs the single-row menu carries, no plural surface"
+        "the same verbs the single-row menu carries, no plural surface"
     );
     // Every label is the clicked row's: nothing under the menu's path carries
     // a plural count or a target list of the set's names.
@@ -493,7 +496,7 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
         );
     }
     assert!(
-        menu_items(&h.rt).len() == 5,
+        menu_items(&h.rt).len() == 6,
         "the menu is open with its verbs"
     );
 
@@ -621,6 +624,7 @@ fn the_reserve_shows_on_keyboard_focus() {
             "Copy HTTP URL",
             "Copy both",
             "Routing preset\u{2026}",
+            "Move to group\u{2026}",
         ],
         "the Menu key opens the row's menu"
     );
@@ -1129,4 +1133,127 @@ fn controls_rect(rt: &Runtime<App>) -> [f32; 4] {
         .find(|e| e.key.as_deref() == Some("controls") && !e.exiting)
         .expect("the controls row is built")
         .rect
+}
+
+/// The Move-to-group verb through the menu: More opens the picker, a choice
+/// moves the row, the store holds the new group, and the table shows it.
+#[test]
+fn move_to_group_moves_that_row() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    let rows = h.rt.state.rows.clone();
+    let amsterdam = rows[0].id.clone();
+    assert_eq!(rows[0].group, "work", "Amsterdam starts in work");
+
+    // The row's More menu carries the verb; picking it opens the picker.
+    let (x, y) = h.rt.find(&format!("row-{amsterdam}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{amsterdam}-move"));
+    settle(&mut h.rt, 120);
+    assert!(
+        h.rt.elements().iter().any(|e| !e.exiting
+            && e.path.contains("move-group-dialog")
+            && e.key.as_deref() == Some("move-group-list")),
+        "the picker opens"
+    );
+    assert!(
+        h.rt.state.moving.as_deref() == Some(amsterdam.as_str()),
+        "the picker moves that row"
+    );
+
+    // Choose "personal": the job carries the row and the group, and the
+    // picker stays open until the reply.
+    h.click("move-group-to-personal");
+    let job = h.jobs.try_recv().expect("the choice sends one job");
+    let Job::MoveToGroup { id, group } = job else {
+        panic!("the choice is a MoveToGroup job");
+    };
+    assert_eq!(id, amsterdam);
+    assert_eq!(group, "personal");
+
+    // The reply lands: the table row shows the new group, and the store
+    // holds it.
+    h.deliver(vec![Job::MoveToGroup { id, group }]);
+    let row =
+        h.rt.state
+            .rows
+            .iter()
+            .find(|row| row.id == amsterdam)
+            .expect("the row");
+    assert_eq!(row.group, "personal", "the row moved");
+    let Some(Ok(store)) = h.worker.library.as_ref() else {
+        panic!("the library is open");
+    };
+    let held = store
+        .get(&amsterdam)
+        .expect("the row reads")
+        .expect("it is there");
+    assert_eq!(held.group, "personal", "the store holds the new group");
+    let cell =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "gridcell"
+                    && e.key.as_deref() == Some("group")
+                    && e.path.contains(&format!("row-{amsterdam}"))
+            })
+            .expect("the Group cell");
+    let shown =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "text" && e.path.starts_with(&cell.path))
+            .and_then(|e| e.text)
+            .expect("the cell shows text");
+    assert_eq!(shown, "personal", "the table shows the row's new group");
+}
+
+/// Choosing the row's own group changes nothing: no job, no toast, and the
+/// picker shows the row's own group as where it is, not a choice.
+#[test]
+fn moving_to_the_row_s_own_group_changes_nothing() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    let rows = h.rt.state.rows.clone();
+    let london = rows[2].id.clone();
+    assert_eq!(rows[2].group, "work");
+
+    h.rt.update(|app, _| app.open_move(&london));
+    h.frame();
+    settle(&mut h.rt, 120);
+    // The row's own group is named as where it is, and takes no Move button.
+    assert!(
+        h.rt.elements().iter().any(|e| !e.exiting
+            && e.path.contains("move-group-dialog")
+            && e.key.as_deref() == Some("move-group-list")),
+        "the picker opens"
+    );
+    let here = texts_under(&h.rt, "move-group-here").join(" ");
+    assert_eq!(here, "here", "the row's own group is marked, not offered");
+    assert!(
+        h.rt.elements()
+            .iter()
+            .all(|e| e.key.as_deref() != Some("move-group-to-work") || e.exiting),
+        "the own group takes no Move button"
+    );
+
+    // Driving the verb by hand: the store writes nothing, the row stays, and
+    // nothing is said.
+    h.rt.update(|app, _| app.move_to_group("work"));
+    assert!(h.jobs.try_recv().is_err(), "the own group sends no job");
+    h.deliver(vec![Job::MoveToGroup {
+        id: london.clone(),
+        group: "work".to_owned(),
+    }]);
+    let Some(Ok(store)) = h.worker.library.as_ref() else {
+        panic!("the library is open");
+    };
+    let held = store
+        .get(&london)
+        .expect("the row reads")
+        .expect("it is there");
+    assert_eq!(held.group, "work", "the row's group never changed");
+    assert!(
+        h.rt.state.toasts.is_empty(),
+        "nothing was said: nothing happened"
+    );
 }
