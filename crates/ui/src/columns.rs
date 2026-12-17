@@ -15,28 +15,78 @@ use std::collections::HashMap;
 
 use manyproxy_core::{
     compare_library_rows, endpoint_display, endpoint_full, failure_label, format_bytes, proxy_urls,
-    requires_lan_confirm, upstream_host_port, url_test_sparkline, ColumnId, ColumnLayout,
+    requires_lan_confirm, upstream_host_port, url_test_sparkline, ColumnId, ColumnLayout, Density,
     HealthHistoryEntry, ProxyConfig, RowHealth, RowState, SortContext,
 };
-use rune::{col, el, row, text, El};
+use rune::{col, el, row, text, Align, El, TextStyle};
 use rune_kit::{
-    glyphs, Cell, IconButton, IconButtonVariant, Kit, SortDir, TableColumn, TableState,
+    Badge, BadgeVariant, Cell, IconButton, IconButtonVariant, Kit, SortDir, TableColumn, TableState,
 };
 
 use crate::palette;
 use crate::{t, tf};
 
-/// The endpoint chip: one control, this tall and at least this wide, so it
-/// clears the 24pt pointer floor with room in both densities. Its caption line
-/// and its port line share the height: 11 and 17.
-pub const CHIP_HEIGHT: f32 = 28.0;
-/// The narrowest the chip may be. The Endpoint column's floor leaves this much
-/// inside the kit's cell padding.
+/// Base `kit.ty.ui.size` at 100% text scale (`Kit::from_palette`), used to
+/// scale line heights with `TextSize` without locking the kit cache per row.
+const BASE_UI_SIZE: f32 = 13.0;
+
+/// The horizontal cell padding configured on `table_style`.
+const CELL_PAD: f32 = 8.0;
+
+/// The endpoint chip's height in `density` at `kit`'s text size: 31pt in the
+/// comfortable two-line pitch (inside a 36pt row) and 24pt single-line in
+/// compact (inside a 30pt row), scaling with `TextSize`.
+pub fn chip_height(kit: &Kit, density: Density) -> f32 {
+    let scale = text_scale(kit);
+    if density == Density::Compact {
+        (24.0 * scale).round()
+    } else {
+        let scheme_lh = (12.0 * scale * 2.0).round() / 2.0;
+        let addr_lh = (15.0 * scale * 2.0).round() / 2.0;
+        (scheme_lh + addr_lh + 4.0).round()
+    }
+}
+/// The narrowest the chip may be in the comfortable pitch. The Endpoint
+/// column's floor leaves this much inside the kit's cell padding.
 pub const CHIP_MIN_WIDTH: f32 = 96.0;
 
-/// The trailing reserve's width: always mounted, so the row's grid never
-/// shifts when its actions paint in. Three 24pt squares and two 4pt gaps.
-pub const RESERVE: f32 = 80.0;
+/// The trailing reserve column's id. Not a `ColumnId`: the user never hides,
+/// moves or resizes it.
+pub const RESERVE: &str = "reserve";
+
+/// The trailing reserve's inner content width: three 24pt `IconButton::Regular`
+/// squares and two 4pt gaps.
+const RESERVE_CONTENT: f32 = 80.0;
+
+/// The trailing reserve column's width, including the table's `cell_pad` on
+/// both sides (`80 + 2 * 8 = 96pt`), so no action clips on the right edge.
+pub const RESERVE_WIDTH: f32 = RESERVE_CONTENT + 2.0 * CELL_PAD;
+
+/// Horizontal chrome `Badge::build` adds (`px(4.0)` on each side).
+const BADGE_CHROME: f32 = 8.0;
+
+fn text_scale(kit: &Kit) -> f32 {
+    kit.ty.ui.size / BASE_UI_SIZE
+}
+
+fn name_style(kit: &Kit) -> TextStyle {
+    // 14pt medium on a 17pt line (21pt at 125%) so name (17) + caption (13) =
+    // 30pt fits the 36pt comfortable row with 3pt breathing room top and bottom.
+    let lh = (17.0 * text_scale(kit) * 2.0).round() / 2.0;
+    kit.ty.body_medium.lh(lh)
+}
+
+fn caption_style(kit: &Kit) -> TextStyle {
+    let lh = (13.0 * text_scale(kit) * 2.0).round() / 2.0;
+    kit.ty.small.lh(lh)
+}
+
+fn badge_font(kit: &Kit) -> TextStyle {
+    TextStyle {
+        line_height: 11.0,
+        ..kit.ty.small_medium
+    }
+}
 
 /// The kit's `Glyphs` has no stop shape, and its `MINUS` reads as the Health
 /// cell's dash beside it, so Stop is the mark's own thrown square. Missing kit
@@ -69,19 +119,42 @@ pub struct RowFacts<'a> {
     pub serving: bool,
 }
 
-/// What a row's cell shows in `column`. Health takes the worker's verdict
-/// and history; Upstream is `RowPhase::upstream_host_port`, or a chain's
-/// exit hop; Traffic is the row's stored totals, empty on a stopped row.
-pub fn cell(row: &ProxyConfig, column: ColumnId, kit: &'static Kit, facts: RowFacts<'_>) -> Cell {
+/// What a row's cell shows in `column` at `density`. Health takes the worker's
+/// verdict and history; Upstream is `RowPhase::upstream_host_port`, or a
+/// chain's exit hop; Traffic is the row's stored totals, empty on a stopped
+/// row; Endpoint collapses to a single 24pt line in compact density.
+pub fn cell_for_density(
+    row: &ProxyConfig,
+    column: ColumnId,
+    kit: &'static Kit,
+    density: Density,
+    facts: RowFacts<'_>,
+) -> Cell {
     match column {
         ColumnId::Name => Cell::el(nameplate(row, kit, facts.fold, facts.via)),
-        ColumnId::Endpoint => Cell::el(chip(row, kit)),
+        ColumnId::Endpoint => Cell::el(chip(row, kit, density)),
         ColumnId::Health => Cell::el(health_cell(facts.health, facts.history, kit)),
         ColumnId::Upstream => Cell::el(upstream_cell(facts.upstream, kit)),
         ColumnId::Traffic => Cell::el(traffic_cell(facts.traffic, facts.serving, kit)),
         ColumnId::Group => Cell::text(row.group.as_str()),
-        ColumnId::Protocol => Cell::text(row.protocol.as_str()),
+        ColumnId::Protocol => Cell::el(protocol_cell(row, kit)),
     }
+}
+
+/// The protocol cell: a kit `Badge` so protocol names sit as quiet metadata
+/// instead of competing with row names.
+fn protocol_cell(row: &ProxyConfig, kit: &'static Kit) -> El {
+    let label = row.protocol.as_str();
+    el().key("protocol-cell")
+        .w_full()
+        .h_full()
+        .center_y()
+        .child(
+            Badge::new(label)
+                .variant(BadgeVariant::Neutral)
+                .build(kit)
+                .key("protocol-badge"),
+        )
 }
 
 /// The upstream cell: `server:port` in the mono face. A chain has no single
@@ -102,15 +175,15 @@ fn upstream_cell(upstream: Option<&str>, kit: &'static Kit) -> El {
         )
 }
 
-/// The traffic cell: `↑ tx · ↓ rx`, muted and right-aligned. Empty on a
-/// stopped row; never a dash.
+/// The traffic cell: `↑ tx · ↓ rx`, muted and right-aligned via the column's
+/// `Align::End`. Empty on a stopped row; never a dash.
 fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -> El {
     let cell = el().key("traffic-cell").w_full().h_full().center_y();
     if !serving {
         return cell.child(text("").key("traffic-text").a11y_hidden());
     }
     let (rx, tx) = traffic.unwrap_or((0, 0));
-    cell.justify_end().child(
+    cell.child(
         text(tf!(
             "columns.traffic",
             up = format_bytes(tx),
@@ -118,8 +191,11 @@ fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -
         ))
         .key("traffic-text")
         .font(kit.ty.mono.features("'tnum' 1"))
+        .align(Align::End)
         .color(kit.c.text_muted)
-        .truncate(),
+        .truncate()
+        .shrink()
+        .min_w(0.0),
     )
 }
 
@@ -160,22 +236,27 @@ fn health_cell(
     let latencies = history
         .map(|history| url_test_sparkline(history, 24))
         .unwrap_or_default();
+    let has_spark = latencies.len() >= 2;
     let mut cell = el().key("health-cell").w_full().h_full().center_y();
-    if latencies.len() >= 2 {
+    if has_spark {
+        // Taffy ignores auto margins on absolute children, so wrapping the
+        // 12pt sparkline in a full-height flex box centres it vertically at
+        // every density and text scale instead of hardcoding a top offset.
         cell = cell.child(
-            crate::inspector::sparkline(&latencies, kit)
-                .w(24.0)
-                .h(12.0)
-                .absolute(0.0, 6.0),
+            el().absolute(0.0, 0.0)
+                .h_full()
+                .center_y()
+                .a11y_hidden()
+                .child(crate::inspector::sparkline(&latencies, kit).w(24.0).h(12.0)),
         );
     }
     cell.child(
         text(word)
             .key("health-text")
-            .font(kit.ty.small)
+            .font(kit.ty.text_xsmall)
             .color(color)
             .truncate()
-            .ml(if latencies.len() >= 2 { 28.0 } else { 0.0 }),
+            .ml(if has_spark { 28.0 } else { 0.0 }),
     )
 }
 
@@ -221,15 +302,17 @@ impl Fold {
     }
 }
 
-/// The name in `ui` at 500 weight, and under it one caption line, `group ·
-/// protocol`, muted: the row's only two-line cell. The name truncates and
-/// keeps its whole text as a tooltip, as a text cell does.
+/// The name in `body_medium` (14pt at 500 weight on a 17pt line), and under it
+/// one caption line, `group · protocol`, muted (11pt on a 13pt line): together
+/// 30pt inside the 36pt comfortable row with 3pt breathing room top and bottom.
+/// The name truncates and keeps its whole text as a tooltip, as a text cell
+/// does.
 fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str>) -> El {
     let caption = fold.caption(row, via);
     let mut plate = col().key("nameplate").gap(0.0).min_w(0.0).shrink().child(
         text(row.name.as_str())
             .key("name")
-            .font(kit.ty.ui_medium)
+            .font(name_style(kit))
             .color(kit.c.text_base)
             .truncate()
             .shrink()
@@ -243,7 +326,7 @@ fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str
         plate = plate.child(
             text(caption.unwrap_or_default())
                 .key("caption")
-                .font(kit.ty.small)
+                .font(caption_style(kit))
                 .color(kit.c.text_muted)
                 .truncate()
                 .shrink()
@@ -253,67 +336,104 @@ fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str
     plate
 }
 
-/// The endpoint chip: the schemes (or the LAN warning) over a port-first
-/// address in mono, one control. A press copies the SOCKS URL; resting on it
-/// shows both. Missing kit feature: a two-line chip button, so this is a
-/// custom `El` and not a `Button`.
+/// The endpoint chip: at the comfortable pitch, the schemes (or the LAN
+/// warning) over a port-first address in mono, with hover/press fill only (no
+/// resting border); at the compact pitch, a single 24pt mono line so the 30pt
+/// row keeps breathing room. A press copies the SOCKS URL; resting on it shows
+/// both. Missing kit feature: a two-line chip button, so this is a custom `El`
+/// and not a `Button`.
 ///
 /// Not a Tab stop: the table is one focus stop, and a control in every row
 /// would multiply the stops by the mounted rows. The verb has two keyboard
 /// paths without it, `Ctrl+E` and the inspector's Edit.
-fn chip(row: &ProxyConfig, kit: &'static Kit) -> El {
+fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
     let (socks, http) = proxy_urls(&row.bind_ip, row.port);
     let lan = requires_lan_confirm(&row.bind_ip);
-    let (caption, caption_color) = if lan {
-        (
-            tf!("columns.lan", bind = row.bind_ip.trim()),
-            palette::tones(kit.dark).advisory_text[0],
-        )
-    } else {
-        (t!("columns.schemes").to_owned(), kit.c.text_muted)
-    };
     let label = tf!("columns.copy-socks-for", name = row.name);
-    let chip = col()
-        .key("endpoint-chip")
-        .role("button")
-        .label(label)
-        .description(tf!("columns.copies", socks = socks))
-        .focusable(false)
-        .cursor(rune::Cursor::Pointer)
-        // The chip fills its cell's inner width, which the Endpoint floor
-        // keeps at or above the contract's minimum; the minimum is its own
-        // floor, so no layout can take it below.
-        .w_full()
-        .min_w(CHIP_MIN_WIDTH)
-        .h(CHIP_HEIGHT)
-        .px(6.0)
-        .radius(kit.radius.sm)
-        .border(1.0, kit.c.border_muted)
-        .help(socks.clone())
-        .help_row(http.clone())
-        .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
-        .child(
-            text(caption)
-                .key("scheme")
-                .font(kit.ty.small.lh(11.0))
-                .color(caption_color)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(endpoint_display(&row.bind_ip, row.port))
-                .key("address")
-                .font(kit.ty.mono.features("'tnum' 1").lh(17.0))
-                .color(kit.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        );
+    let address = endpoint_display(&row.bind_ip, row.port);
+    let scale = text_scale(kit);
+    let base = if density == Density::Compact {
+        let addr_lh = (16.0 * scale * 2.0).round() / 2.0;
+        rune::row()
+            .key("endpoint-chip")
+            .role("button")
+            .label(label)
+            .description(tf!("columns.copies", socks = socks))
+            .focusable(false)
+            .cursor(rune::Cursor::Pointer)
+            .w_full()
+            .min_w(CHIP_MIN_WIDTH)
+            .h(chip_height(kit, Density::Compact))
+            .px(6.0)
+            .center_y()
+            .radius(kit.radius.sm)
+            .help(socks.clone())
+            .help_row(http.clone())
+            .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
+            .child(
+                text(address)
+                    .key("address")
+                    .font(kit.ty.mono.features("'tnum' 1").lh(addr_lh))
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+    } else {
+        let (caption, caption_color) = if lan {
+            (
+                tf!("columns.lan", bind = row.bind_ip.trim()),
+                palette::tones(kit.dark).advisory_text[0],
+            )
+        } else {
+            (t!("columns.schemes").to_owned(), kit.c.text_muted)
+        };
+        // 11/12 caption + 12/15 mono + py(2.0)*2 = 31pt (38pt at 125%) inside a
+        // 36pt (45pt at 125%) row; no resting border so strokes never clip glyphs.
+        let scheme_lh = (12.0 * scale * 2.0).round() / 2.0;
+        let addr_lh = (15.0 * scale * 2.0).round() / 2.0;
+        col()
+            .key("endpoint-chip")
+            .role("button")
+            .label(label)
+            .description(tf!("columns.copies", socks = socks))
+            .focusable(false)
+            .cursor(rune::Cursor::Pointer)
+            // The chip fills its cell's inner width, which the Endpoint floor
+            // keeps at or above the contract's minimum; the minimum is its own
+            // floor, so no layout can take it below.
+            .w_full()
+            .min_w(CHIP_MIN_WIDTH)
+            .py(2.0)
+            .px(6.0)
+            .gap(0.0)
+            .radius(kit.radius.sm)
+            .help(socks.clone())
+            .help_row(http.clone())
+            .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
+            .child(
+                text(caption)
+                    .key("scheme")
+                    .font(kit.ty.small.lh(scheme_lh))
+                    .color(caption_color)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                text(address)
+                    .key("address")
+                    .font(kit.ty.mono.features("'tnum' 1").lh(addr_lh))
+                    .color(kit.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+    };
 
     // The kit's own hover and press look, so the chip answers the pointer as
     // every kit button does.
-    kit.interactive(chip)
+    kit.interactive(base)
 }
 
 /// Whether a row in `phase` keeps its reserve in view at rest. A row that is
@@ -326,8 +446,34 @@ pub fn keeps_actions(phase: manyproxy_core::RowPhase) -> bool {
     )
 }
 
+/// The trailing reserve column: fixed at `RESERVE_WIDTH`, empty header, not
+/// sortable or resizable, always last so horizontal scrolling never drags row
+/// actions off-screen.
+pub fn reserve_column() -> TableColumn {
+    TableColumn::new(RESERVE, "")
+        .width(RESERVE_WIDTH)
+        .min(RESERVE_WIDTH)
+        .max(RESERVE_WIDTH)
+        .resizable(false)
+}
+
+/// The trailing reserve cell for `id`, ready to mount as a `TableColumn` cell.
+pub fn reserve_cell(
+    id: Option<&str>,
+    kit: &'static Kit,
+    running: bool,
+    name: &str,
+    shown: bool,
+) -> Cell {
+    Cell::el(match id {
+        Some(id) => reserve(id, kit, running, name, shown),
+        None => empty_reserve(),
+    })
+}
+
 /// The Start or Stop of a row's reserve, its Edit pencil and its More: each a
-/// 24pt square, so the three clear the pointer floor inside the 56pt reserve.
+/// 24pt square (`IconButtonVariant::GhostMuted`), filling the 80pt inner slot
+/// inside the 96pt `RESERVE_WIDTH` column (`80 + 2 * 8pt cell_pad`).
 /// `shown` keeps a row that is not stopped or serving with its verbs in view;
 /// every other row's are paint, revealed by the row's hover group. Each is a
 /// control inside the row, so a press on it never reaches the row's own
@@ -340,11 +486,15 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
     } else {
         (crate::BatchVerb::Start, "start")
     };
-    let glyph: &rune::Icon = if running { &STOP } else { &glyphs::CARET_RIGHT };
+    let glyph: &rune::Icon = if running {
+        &STOP
+    } else {
+        kit.glyph.triangle_right
+    };
     let (press_id, more_id, edit_id) = (id.to_owned(), id.to_owned(), id.to_owned());
     row()
-        .key("actions")
-        .w(RESERVE)
+        .key(format!("row-{id}/actions"))
+        .w(RESERVE_CONTENT)
         .h_full()
         .shrink()
         .gap(4.0)
@@ -352,7 +502,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         .center_y()
         .child(paint(
             IconButton::new(glyph)
-                .variant(IconButtonVariant::Ghost)
+                .variant(IconButtonVariant::GhostMuted)
                 .label(tf!("columns.reserve.verb", verb = verb.word(), name = name))
                 .on_press(move |app: &mut crate::App| app.row_action(press_id.clone(), verb))
                 .build(kit)
@@ -360,7 +510,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         ))
         .child(paint(
             IconButton::new(&PENCIL)
-                .variant(IconButtonVariant::Ghost)
+                .variant(IconButtonVariant::GhostMuted)
                 .label(tf!("columns.reserve.edit", name = name))
                 .on_press_tx(move |app: &mut crate::App, tx| {
                     app.open_editor_for(&edit_id, crate::EditorKind::Endpoint, tx)
@@ -370,7 +520,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
         ))
         .child(paint(
             IconButton::new(kit.glyph.chevron_down)
-                .variant(IconButtonVariant::Ghost)
+                .variant(IconButtonVariant::GhostMuted)
                 .label(tf!("columns.reserve.more", name = name))
                 .on_press_tx(move |app: &mut crate::App, tx| {
                     let point = tx
@@ -387,7 +537,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
 /// The trailing reserve of a row the table has no config for: the same width,
 /// empty, so the grid holds still.
 pub fn empty_reserve() -> El {
-    el().key("actions").w(RESERVE).h(0.0)
+    el().key("actions").w(RESERVE_CONTENT).h(0.0)
 }
 
 /// Each chain row's first hop as the nameplate names it, keyed by row id: the
@@ -467,9 +617,12 @@ pub fn upstreams(rows: &[ProxyConfig]) -> HashMap<String, String> {
 /// features the kit's table paints cells with. Fit reads this; the frame loop
 /// never does.
 pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
+    if column == ColumnId::Protocol {
+        return rune::text::advance(row.protocol.as_str(), badge_font(kit)) + BADGE_CHROME;
+    }
     let (style, lines): (rune::TextStyle, Vec<Cow<'_, str>>) = match column {
         ColumnId::Name => (
-            kit.ty.ui_medium,
+            kit.ty.body_medium,
             vec![
                 Cow::Borrowed(row.name.as_str()),
                 Cow::Borrowed(row.group.as_str()),
@@ -483,8 +636,8 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
                 Cow::Borrowed("SOCKS5 \u{b7} HTTP"),
             ],
         ),
-        ColumnId::Health => (kit.ty.text_small, vec![Cow::Borrowed("Not tested")]),
-        // The widest address a cell can show: `203.0.113.7:65535`.
+        ColumnId::Health => (kit.ty.text_xsmall, vec![Cow::Borrowed("Not tested")]),
+        // The widest address a cell can show: `255.255.255.255:65535`.
         ColumnId::Upstream => (
             kit.ty.mono.features("'tnum' 1"),
             vec![Cow::Borrowed("255.255.255.255:65535")],
@@ -494,10 +647,7 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
             vec![Cow::Borrowed("\u{2191} 999.9 MB \u{b7} \u{2193} 999.9 MB")],
         ),
         ColumnId::Group => (kit.ty.text_small, vec![Cow::Borrowed(row.group.as_str())]),
-        ColumnId::Protocol => (
-            kit.ty.text_small,
-            vec![Cow::Borrowed(row.protocol.as_str())],
-        ),
+        ColumnId::Protocol => unreachable!(),
     };
     lines
         .iter()
@@ -531,10 +681,13 @@ pub fn table_columns(layout: &ColumnLayout) -> Vec<TableColumn> {
             } else {
                 column.min_width()
             };
-            let sized = TableColumn::new(column.id(), column.label())
+            let mut sized = TableColumn::new(column.id(), column.label())
                 .min(min)
                 .max(ColumnId::MAX_WIDTH)
                 .sortable();
+            if *column == ColumnId::Traffic {
+                sized = sized.align(Align::End);
+            }
             if *column == ColumnId::Name && !layout.is_custom(ColumnId::Name) {
                 sized.flex(1.0)
             } else {
@@ -649,6 +802,8 @@ pub fn sort_rows(rows: &mut [ProxyConfig], column: ColumnId, direction: SortDir)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manyproxy_core::RowMetrics;
+    use rune::Runtime;
 
     #[test]
     fn only_a_width_the_layout_would_store_differently_counts_as_dragged() {
@@ -844,5 +999,284 @@ mod tests {
             None,
             "the compact pitch has no caption"
         );
+    }
+
+    #[test]
+    fn table_columns_aligns_traffic_end_and_pins_reserve_column() {
+        let mut layout = ColumnLayout::default();
+        layout.set_hidden(ColumnId::Protocol, false);
+        layout.set_hidden(ColumnId::Upstream, false);
+        layout.set_hidden(ColumnId::Traffic, false);
+        let cols = table_columns(&layout);
+        let traffic = cols
+            .iter()
+            .find(|c| c.id() == ColumnId::Traffic.id())
+            .expect("Traffic column");
+        assert_eq!(traffic.alignment(), Align::End);
+        assert_eq!(traffic.fixed_width(), Some(RowMetrics::TRAFFIC));
+
+        let reserve = reserve_column();
+        assert_eq!(reserve.id(), RESERVE);
+        assert_eq!(reserve.title(), "");
+        assert_eq!(reserve.fixed_width(), Some(RESERVE_WIDTH));
+        assert_eq!(reserve.min_width(), RESERVE_WIDTH);
+        assert_eq!(reserve.max_width(), RESERVE_WIDTH);
+        assert!(!reserve.is_sortable());
+        assert!(!reserve.is_resizable());
+        assert_eq!(RESERVE_WIDTH, 96.0);
+    }
+
+    #[test]
+    fn measure_accounts_for_protocol_badge_chrome_and_scaled_fonts() {
+        let kit = crate::base_kit(true);
+        let row = ProxyConfig {
+            id: "1".to_owned(),
+            name: "Alpha".to_owned(),
+            protocol: "shadowsocks".to_owned(),
+            params: manyproxy_core::Secret::default(),
+            group: "work".to_owned(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_owned(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        let raw = rune::text::advance("shadowsocks", badge_font(kit));
+        let measured = measure(&row, ColumnId::Protocol, kit);
+        assert_eq!(measured, raw + BADGE_CHROME);
+        assert!(
+            measured > raw,
+            "Protocol measure must include badge padding: {measured} vs {raw}"
+        );
+    }
+
+    #[test]
+    fn cell_for_density_renders_compact_chip_and_protocol_badge() {
+        use rune_kit::{Table, TableStyle};
+
+        struct Scene {
+            state: TableState,
+            cols: Vec<TableColumn>,
+            row: ProxyConfig,
+            layout: ColumnLayout,
+            density: Density,
+        }
+
+        fn view(s: &Scene, _: &mut rune::Cx<Scene>) -> El {
+            let kit = crate::base_kit(true);
+            let mut tbl = Table::new(
+                |s: &Scene| &s.state,
+                |s: &mut Scene| &mut s.state,
+                |_| 1,
+                |_, _| "row-1".into(),
+            )
+            .style(TableStyle {
+                cell_pad: CELL_PAD,
+                ..crate::table_style(s.density, kit)
+            });
+            for c in &s.cols {
+                tbl = tbl.column(c.clone());
+            }
+            let row = s.row.clone();
+            let fold = Fold::of(&s.layout, s.density);
+            let density = s.density;
+            tbl.cell(move |_, _, col_id| {
+                let Some(column) = ColumnId::from_id(col_id) else {
+                    return Cell::text("");
+                };
+                cell_for_density(
+                    &row,
+                    column,
+                    kit,
+                    density,
+                    RowFacts {
+                        fold: &fold,
+                        via: None,
+                        health: None,
+                        history: None,
+                        upstream: None,
+                        traffic: Some((1024 * 1024, 2048 * 1024)),
+                        serving: true,
+                    },
+                )
+            })
+            .build(s, kit)
+        }
+
+        let row = ProxyConfig {
+            id: "1".to_owned(),
+            name: "Alpha".to_owned(),
+            protocol: "shadowsocks".to_owned(),
+            params: manyproxy_core::Secret::default(),
+            group: "work".to_owned(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_owned(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        let mut layout = ColumnLayout::default();
+        layout.set_hidden(ColumnId::Protocol, false);
+        layout.set_hidden(ColumnId::Traffic, false);
+        let cols = table_columns(&layout);
+
+        let render = |density: Density| {
+            let scene = Scene {
+                state: TableState::new(),
+                cols: cols.clone(),
+                row: row.clone(),
+                layout,
+                density,
+            };
+            let mut rt = Runtime::new(scene, view, (700.0, 120.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.elements()
+        };
+
+        let comp = render(Density::Comfortable);
+        let comp_row = comp
+            .iter()
+            .find(|e| e.role == "row" && e.key.as_deref() == Some("row-1"))
+            .expect("comfortable row")
+            .rect;
+        let chip_el = comp
+            .iter()
+            .find(|e| e.key.as_deref() == Some("endpoint-chip"))
+            .expect("comfortable chip");
+        assert_eq!(chip_el.role, "button");
+        let expected = chip_height(crate::base_kit(true), Density::Comfortable);
+        assert!((chip_el.rect[3] - expected).abs() <= 1.0);
+        assert!(chip_el.rect[3] <= comp_row[3] - 4.0);
+        assert!(chip_el.rect[2] >= CHIP_MIN_WIDTH);
+        assert_eq!(chip_el.border_color, None);
+        assert!(comp.iter().any(|e| e.key.as_deref() == Some("scheme")));
+        assert!(comp.iter().any(|e| e.key.as_deref() == Some("address")));
+        let name_el = comp
+            .iter()
+            .find(|e| e.role == "text" && e.key.as_deref() == Some("name"))
+            .expect("name");
+        let cap_el = comp
+            .iter()
+            .find(|e| e.role == "text" && e.key.as_deref() == Some("caption"))
+            .expect("caption");
+        assert_eq!(name_el.text_style.as_ref().map(|s| s.size), Some(14.0));
+        assert_eq!(name_el.text_style.as_ref().map(|s| s.weight), Some(500.0));
+        assert_eq!(name_el.rect[3], 17.0);
+        assert_eq!(cap_el.rect[3], 13.0);
+        assert!(
+            name_el.rect[3] + cap_el.rect[3] <= comp_row[3],
+            "2-line nameplate ({} + {}) must fit comfortable row ({})",
+            name_el.rect[3],
+            cap_el.rect[3],
+            comp_row[3]
+        );
+        let badge = comp
+            .iter()
+            .find(|e| e.key.as_deref() == Some("protocol-badge"))
+            .expect("protocol badge");
+        assert_eq!(badge.role, "status");
+        assert_eq!(badge.rect[3], 16.0);
+        let proto_text = comp
+            .iter()
+            .find(|e| e.role == "text" && e.text.as_deref() == Some("shadowsocks"))
+            .expect("protocol text");
+        let proto_cell = comp
+            .iter()
+            .find(|e| e.role == "gridcell" && e.key.as_deref() == Some("protocol"))
+            .expect("protocol gridcell");
+        assert!(
+            !proto_text.text_cut
+                && badge.rect[2] <= RowMetrics::PROTOCOL - 2.0 * CELL_PAD
+                && badge.rect[0] + badge.rect[2] <= proto_cell.rect[0] + proto_cell.rect[2],
+            "shadowsocks badge ({}pt, right={}, text_cut={}) must fit inside protocol cell ({}pt, right={})",
+            badge.rect[2],
+            badge.rect[0] + badge.rect[2],
+            proto_text.text_cut,
+            proto_cell.rect[2],
+            proto_cell.rect[0] + proto_cell.rect[2],
+        );
+
+        let compact = render(Density::Compact);
+        let chip_el = compact
+            .iter()
+            .find(|e| e.key.as_deref() == Some("endpoint-chip"))
+            .expect("compact chip");
+        assert_eq!(chip_el.role, "button");
+        assert_eq!(chip_el.rect[3], 24.0);
+        assert_eq!(chip_el.border_color, None);
+        assert!(!compact.iter().any(|e| e.key.as_deref() == Some("scheme")));
+        assert!(compact.iter().any(|e| e.key.as_deref() == Some("address")));
+    }
+
+    #[test]
+    fn sparkline_centers_vertically_across_densities_and_scales() {
+        struct SparkScene {
+            row_h: f32,
+            kit: &'static Kit,
+            history: Vec<HealthHistoryEntry>,
+        }
+        fn view(s: &SparkScene, _: &mut rune::Cx<SparkScene>) -> El {
+            el().size(120.0, s.row_h)
+                .child(health_cell(None, Some(&s.history), s.kit))
+        }
+
+        for (density, scale) in [
+            (Density::Comfortable, 1.0f32),
+            (Density::Compact, 1.0f32),
+            (Density::Comfortable, 1.25f32),
+        ] {
+            let size = if scale > 1.0 {
+                manyproxy_core::TextSize::LARGE
+            } else {
+                manyproxy_core::TextSize::DEFAULT
+            };
+            let kit = crate::scaled_kit(true, size);
+            let row_h = crate::table_style(density, kit).row_height;
+            let history = vec![
+                HealthHistoryEntry {
+                    config_id: "1".to_owned(),
+                    at: 1,
+                    kind: "url_test".to_owned(),
+                    latency_ms: Some(40),
+                    error: None,
+                },
+                HealthHistoryEntry {
+                    config_id: "1".to_owned(),
+                    at: 2,
+                    kind: "url_test".to_owned(),
+                    latency_ms: Some(80),
+                    error: None,
+                },
+            ];
+            let mut rt = Runtime::new(
+                SparkScene {
+                    row_h,
+                    kit,
+                    history,
+                },
+                view,
+                (120.0, row_h),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let cell = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("health-cell"))
+                .expect("health cell");
+            let spark = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("sparkline"))
+                .expect("sparkline");
+            let cell_mid = cell.rect[1] + cell.rect[3] * 0.5;
+            let spark_mid = spark.rect[1] + spark.rect[3] * 0.5;
+            assert!(
+                (spark_mid - cell_mid).abs() <= 0.5,
+                "{density:?} @ {:.0}%: spark mid {spark_mid} != cell mid {cell_mid}",
+                scale * 100.0
+            );
+        }
     }
 }

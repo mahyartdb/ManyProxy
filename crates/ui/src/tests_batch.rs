@@ -616,7 +616,7 @@ fn a_hovered_row_shows_its_actions_and_they_act_on_that_row_alone() {
     // row's hover group lights only its own.
     let actions_under = |rt: &Runtime<App>, id: &str| {
         rt.elements().into_iter().find(|e| {
-            e.key.as_deref() == Some("actions")
+            e.key.as_deref() == Some(format!("row-{id}/actions").as_str())
                 && !e.exiting
                 && e.path.contains(&format!("/row-{id}/"))
         })
@@ -653,7 +653,8 @@ fn a_hovered_row_shows_its_actions_and_they_act_on_that_row_alone() {
     let actions = actions_under(&h.rt, &alpha)
         .unwrap_or_else(|| panic!("the hovered row's actions are built"));
     assert!(
-        actions.path.contains(&format!("/row-{alpha}/actions")),
+        actions.path.contains(&format!("/row-{alpha}/reserve/"))
+            && actions.key.as_deref() == Some(format!("row-{alpha}/actions").as_str()),
         "{}",
         actions.path
     );
@@ -708,7 +709,7 @@ fn a_hovered_row_shows_its_actions_and_they_act_on_that_row_alone() {
         h.rt.elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("stop")
-                && e.path.contains(&format!("/row-{alpha}/actions/"))),
+                && e.path.contains(&format!("/row-{alpha}/reserve/"))),
         "a running row offers Stop instead"
     );
 }

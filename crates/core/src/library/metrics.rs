@@ -109,12 +109,12 @@ impl RowMetrics {
     /// The trailing reserve that holds Start/Stop and More on hover.
     pub const ACTIONS: f32 = 56.;
     pub const NAME_MIN: f32 = 160.;
-    pub const GROUP: f32 = 100.;
-    pub const PROTOCOL: f32 = 90.;
-    pub const UPSTREAM: f32 = 140.;
+    pub const GROUP: f32 = 84.;
+    pub const PROTOCOL: f32 = 100.;
+    pub const UPSTREAM: f32 = 160.;
     pub const ENDPOINT: f32 = 120.;
-    pub const HEALTH: f32 = 110.;
-    pub const TRAFFIC: f32 = 120.;
+    pub const HEALTH: f32 = 96.;
+    pub const TRAFFIC: f32 = 132.;
 
     /// The table never falls under this width: below the drawer's window
     /// width the inspector stops taking space from the list.

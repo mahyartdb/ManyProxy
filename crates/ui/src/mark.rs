@@ -6,7 +6,7 @@
 use manyproxy_core::RowPhase;
 use rune::{el, Color, El};
 use rune_i18n::Key;
-use rune_kit::{Cell, Kit, TableStyle};
+use rune_kit::{Cell, Kit};
 
 use crate::palette;
 use crate::tk;
@@ -128,13 +128,13 @@ pub fn lamp(phase: RowPhase, kit: &'static Kit) -> El {
 /// The lead gutter's mark for `phase`: the lamp, not a button. `role("img")`
 /// with the phase as its label; never focusable, never a press target.
 ///
-/// The kit wraps every cell in its own padding (`TableStyle::cell_pad`,
-/// 10pt a side) and clips at the cell's edge. A 20pt gutter has no room
-/// left inside that padding, so the mark takes it back with matching
-/// negative margins: the gutter is the whole cell, and the lamp lands
-/// centred in it instead of overflowing past its clipped right edge.
+/// The kit wraps every cell in `TableStyle::cell_pad` on each side and clips at
+/// the cell's edge. A 20pt gutter has no room left inside that padding, so the
+/// mark takes it back with matching negative margins: the gutter is the whole
+/// cell, and the lamp lands centred in it instead of overflowing past its
+/// clipped right edge.
 pub fn lead(phase: RowPhase, kit: &'static Kit) -> Cell {
-    let pad = -TableStyle::from_kit(kit).cell_pad;
+    let pad = -crate::table_style(manyproxy_core::Density::Comfortable, kit).cell_pad;
     Cell::el(
         el().key("mark")
             .role("img")

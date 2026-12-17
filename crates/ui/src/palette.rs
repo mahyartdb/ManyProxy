@@ -144,6 +144,7 @@ pub fn kit(dark: bool, accent: Accent) -> Kit {
     kit.c.success = state(t.serving_text[0], t.serving_fill);
     kit.c.warning = state(t.advisory_text[0], t.advisory_ring);
     kit.c.danger = state(t.failed_text[0], t.failed_fill);
+    kit.c.pressed = t.wash;
     kit.c.border_focus = color(if dark { DARK_FOCUS } else { LIGHT_PRIMARY });
     // The primary button: the accent's fill and the label on it.
     kit.c.bg_icon_button_contrast = kit.c.bg_accent;

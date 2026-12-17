@@ -381,7 +381,11 @@ fn header_titles(rt: &Runtime<App>) -> Vec<String> {
     let mut headers: Vec<(f32, String)> = rt
         .elements()
         .into_iter()
-        .filter(|e| e.role == "columnheader" && !e.exiting && e.key.as_deref() != Some("lead"))
+        .filter(|e| {
+            e.role == "columnheader"
+                && !e.exiting
+                && !matches!(e.key.as_deref(), Some("lead" | "reserve"))
+        })
         .map(|e| (e.rect[0], e.label.clone().unwrap_or_default()))
         .collect();
     headers.sort_by(|a, b| a.0.total_cmp(&b.0));

@@ -546,6 +546,7 @@ fn scene_filters(app: &mut App) {
         .insert(manyproxy_core::StatusFacet::Running);
     app.query.protocols.insert("vless".to_owned());
     app.search_edit.text = "relay".to_owned();
+    app.settings.appearance = crate::appearance::Appearance::System;
     app.sync();
 }
 

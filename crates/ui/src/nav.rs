@@ -11,13 +11,22 @@ use manyproxy_core::{
     format_bytes, format_expire, format_last_refresh, LibraryScope, Subscription, DEFAULT_GROUP,
 };
 use rune::{col, el, row, text, El, Tx};
-use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
+use rune_kit::{glyphs, Button, ButtonVariant, Kit};
 
 use crate::{t, tf, tk, tpf, App, Job, Notice};
 
+#[path = "nav_rows.rs"]
+pub mod nav_rows;
+
+/// Overrides whether the `All configs` row reads as active for the current
+/// shell view pass.
+pub fn active_scope(active: bool) {
+    nav_rows::set_active_scope(active);
+}
+
 /// The footer's destinations. `Routing presets` opens the presets manager;
-/// `Settings` opens nothing yet. Each is keyed and selectable, so the row
+/// `Settings` opens the Settings page. Each is keyed and selectable, so the row
 /// exists before the surface it will open does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
@@ -48,95 +57,190 @@ pub enum NavSelection {
     Destination(Destination),
 }
 
-/// The nav's content: `All configs` carrying the library total, every group
-/// with its count, every source with a freshness dot, and the footer's two
-/// destinations. The list's accessible name is "Scopes".
-pub fn sidebar(app: &App, kit: &'static Kit) -> El {
-    let all = SidebarRow::new(t!("nav.all"))
-        .detail(app.rows.len().to_string())
-        .selected(app.scope == LibraryScope::All)
-        .on_select(|app: &mut App, _| app.set_scope(LibraryScope::All))
-        .build(kit)
-        .key("nav-all");
+/// Collapsible fold state for the nav's `Groups` and `Sources` sections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavFold {
+    pub groups_collapsed: bool,
+    pub sources_collapsed: bool,
+}
 
-    let mut groups = SidebarSection::new(t!("nav.groups")).count(app.groups.len());
-    let mut named: Vec<&(String, usize)> = app
-        .groups
-        .iter()
-        .filter(|(name, _)| name != DEFAULT_GROUP)
-        .collect();
-    named.sort_by(|a, b| a.0.cmp(&b.0));
-    for (group_index, (name, count)) in named.into_iter().enumerate() {
-        let scope = LibraryScope::Group(name.clone());
-        groups = groups.row(
-            SidebarRow::new(name.clone())
-                .detail(count.to_string())
-                .selected(app.scope == scope)
-                .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
-                .build(kit)
-                .key(format!("nav-group-{group_index}")),
-        );
-    }
-    if let Some((_, count)) = app.groups.iter().find(|(name, _)| name == DEFAULT_GROUP) {
-        groups = groups.row(
-            SidebarRow::new(t!("nav.ungrouped"))
-                .detail(count.to_string())
-                .selected(app.scope == LibraryScope::Ungrouped)
-                .on_select(|app: &mut App, _| app.set_scope(LibraryScope::Ungrouped))
-                .build(kit)
-                .key("nav-ungrouped"),
-        );
-    }
+/// The nav's content: `All configs` carrying the library total, collapsible
+/// `Groups` and `Sources` sections with indented child rows, and a visually
+/// separated footer holding `Routing presets` and `Settings`. The list's
+/// accessible name is "Scopes".
+pub fn sidebar_with_fold(app: &App, fold: NavFold, kit: &'static Kit) -> El {
+    let all_selected = match (
+        nav_rows::all_scope_override(),
+        app.nav == NavSelection::Scope(LibraryScope::All),
+    ) {
+        (Some(explicit), true) => explicit,
+        (None, true) => app.scope == LibraryScope::All,
+        _ => false,
+    };
+    let all = nav_rows::style_row(
+        SidebarRow::new(t!("nav.all"))
+            .icon(&nav_rows::CONFIGS_ICON)
+            .title_style(kit.ty.ui_medium)
+            .detail(app.rows.len().to_string())
+            .selected(all_selected)
+            .on_select(|app: &mut App, _| app.set_scope(LibraryScope::All))
+            .build(kit)
+            .key("nav-all"),
+        all_selected,
+        kit,
+    );
 
     let mut sidebar = Sidebar::new()
         .label(t!("nav.scopes"))
-        .section(SidebarSection::new(t!("nav.library")).row(all));
-    if !app.groups.is_empty() {
+        .row_gap(2.0)
+        .child(all);
+
+    let named: Vec<&(String, usize)> = app
+        .groups
+        .iter()
+        .filter(|(name, count)| name != DEFAULT_GROUP && *count > 0)
+        .collect();
+    let ungrouped = app
+        .groups
+        .iter()
+        .find(|(name, count)| name == DEFAULT_GROUP && *count > 0);
+
+    if !named.is_empty() || ungrouped.is_some() {
+        let mut sorted = named;
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut groups = SidebarSection::new(t!("nav.groups"))
+            .key("nav-groups-header")
+            .collapsed(fold.groups_collapsed)
+            .on_toggle(|app: &mut App, _| {
+                app.nav_fold.groups_collapsed = !app.nav_fold.groups_collapsed;
+            })
+            .action(nav_rows::section_add_button(
+                &glyphs::PLUS,
+                t!("dialog.config.add"),
+                "nav-groups-add",
+                |app: &mut App, tx: &mut Tx| {
+                    app.open_editor_for_new(crate::EditorKind::Config, tx);
+                },
+                kit,
+            ));
+        if let Some(count) = nav_rows::groups_section_count(&app.groups) {
+            groups = groups.count(count);
+        }
+        for (group_index, (name, count)) in sorted.into_iter().enumerate() {
+            let scope = LibraryScope::Group(name.clone());
+            let selected = app.scope == scope;
+            groups = groups.row(nav_rows::style_row(
+                SidebarRow::new(name.clone())
+                    .icon(nav_rows::group_icon(selected))
+                    .depth(1)
+                    .detail(count.to_string())
+                    .selected(selected)
+                    .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
+                    .build(kit)
+                    .key(format!("nav-group-{group_index}")),
+                selected,
+                kit,
+            ));
+        }
+        if let Some((_, count)) = ungrouped {
+            let selected = app.scope == LibraryScope::Ungrouped;
+            groups = groups.row(nav_rows::style_row(
+                SidebarRow::new(t!("nav.ungrouped"))
+                    .icon(&nav_rows::UNGROUPED_ICON)
+                    .depth(1)
+                    .detail(count.to_string())
+                    .selected(selected)
+                    .on_select(|app: &mut App, _| app.set_scope(LibraryScope::Ungrouped))
+                    .build(kit)
+                    .key("nav-ungrouped"),
+                selected,
+                kit,
+            ));
+        }
         sidebar = sidebar.section(groups);
     }
+
     if !app.subscriptions.is_empty() {
-        let mut sources = SidebarSection::new(t!("nav.sources")).count(app.subscriptions.len());
+        let mut sources = SidebarSection::new(t!("nav.sources"))
+            .key("nav-sources-header")
+            .count(app.subscriptions.len())
+            .collapsed(fold.sources_collapsed)
+            .on_toggle(|app: &mut App, _| {
+                app.nav_fold.sources_collapsed = !app.nav_fold.sources_collapsed;
+            })
+            .action(nav_rows::section_add_button(
+                &glyphs::PLUS,
+                t!("dialog.sub.add"),
+                "nav-sources-add",
+                |app: &mut App, tx: &mut Tx| {
+                    app.open_subscriptions(None, tx);
+                },
+                kit,
+            ));
         for (index, sub) in app.subscriptions.iter().enumerate() {
             let scope = LibraryScope::Source(sub.id.clone());
+            let selected = app.scope == scope;
             let count = app
                 .rows
                 .iter()
                 .filter(|row| row.subscription_id.as_deref() == Some(sub.id.as_str()))
                 .count();
-            sources = sources.row(
+            sources = sources.row(nav_rows::style_row(
                 SidebarRow::new(sub.label.clone())
+                    .icon(nav_rows::source_icon(selected))
+                    .depth(1)
                     .detail(count.to_string())
-                    .status(RowStatus::Other(source_freshness(sub, kit)))
-                    .selected(app.scope == scope)
+                    .status(nav_rows::source_status(
+                        app.refreshing.contains(&sub.id),
+                        sub,
+                        kit,
+                    ))
+                    .selected(selected)
                     .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
                     .build(kit)
                     .key(format!("nav-source-{index}")),
-            );
+                selected,
+                kit,
+            ));
         }
         sidebar = sidebar.section(sources);
     }
-    if let Some(strip) = source_strip(app, kit) {
-        sidebar = sidebar.child(strip);
+
+    if !fold.sources_collapsed {
+        if let Some(strip) = source_strip(app, kit) {
+            sidebar = sidebar.child(strip);
+        }
     }
+
     sidebar
-        .footer(destination(Destination::Presets, app, kit))
-        .footer(destination(Destination::Settings, app, kit))
+        .footer(nav_rows::footer_group(
+            destination(Destination::Presets, app, kit),
+            destination(Destination::Settings, app, kit),
+            kit,
+        ))
         .build(kit)
 }
 
 fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
-    let row = SidebarRow::new(crate::i18n::text(destination.name()))
-        .selected(app.nav == NavSelection::Destination(destination));
-    let row = match destination {
-        Destination::Presets => row.on_select(|app: &mut App, tx: &mut Tx| {
+    let selected = !nav_rows::all_scope_override().unwrap_or(false)
+        && app.nav == NavSelection::Destination(destination);
+    let (glyph, action): (&'static rune::Icon, fn(&mut App, &mut Tx)) = match destination {
+        Destination::Presets => (&nav_rows::SLIDERS_ICON, |app: &mut App, tx: &mut Tx| {
             app.nav = NavSelection::Destination(Destination::Presets);
             app.open_presets(tx);
         }),
-        Destination::Settings => row.on_select(|app: &mut App, tx: &mut Tx| {
+        Destination::Settings => (&nav_rows::GEAR_ICON, |app: &mut App, tx: &mut Tx| {
             app.open_settings(crate::settings::Section::Appearance, "appearance", tx);
         }),
     };
-    row.build(kit).key(destination.key())
+    let row = SidebarRow::new(crate::i18n::text(destination.name()))
+        .icon(glyph)
+        .title_style(kit.ty.ui_medium)
+        .selected(selected)
+        .on_select(action)
+        .build(kit)
+        .key(destination.key());
+    nav_rows::style_row(row, selected, kit)
 }
 
 /// A source's freshness as a dot: red after a failed refresh, amber when it

@@ -190,8 +190,8 @@ fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
         Some(format!("[::1]:{}", port(0)))
     );
 
-    // One control, 28pt tall and at least 96pt wide, with both URLs on hover
-    // and the SOCKS one on a press.
+    // One control, 31pt tall in comfortable pitch and at least 96pt wide, with
+    // both URLs on hover and the SOCKS one on a press.
     let chip = keyed_under(
         &h.rt,
         &path_of(&h.rt, &format!("row-{}", rows[1].id)).unwrap(),
@@ -199,7 +199,8 @@ fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
     )
     .expect("the chip is built");
     assert_eq!(chip.role, "button");
-    assert_eq!(chip.rect[3], columns::CHIP_HEIGHT);
+    let expected_h = columns::chip_height(crate::base_kit(h.rt.state.dark), Density::Comfortable);
+    assert!((chip.rect[3] - expected_h).abs() <= 1.0);
     assert!(
         chip.rect[2] >= columns::CHIP_MIN_WIDTH,
         "the chip is {} wide",
@@ -769,14 +770,15 @@ fn compact_pitch_is_30_and_never_shrinks_a_target_below_24() {
         row_text(&h.rt, &first, "name", "name").as_deref(),
         Some("Amsterdam edge")
     );
-    // The chip keeps its height, and so its floor, in both pitches.
+    // Compact density collapses the chip to a single 24pt line inside the 30pt row.
     let chip = keyed_under(
         &h.rt,
         &path_of(&h.rt, &format!("row-{first}")).unwrap(),
         "endpoint-chip",
     )
     .unwrap();
-    assert_eq!(chip.rect[3], columns::CHIP_HEIGHT);
+    let expected_h = columns::chip_height(crate::base_kit(h.rt.state.dark), Density::Compact);
+    assert!((chip.rect[3] - expected_h).abs() <= 1.0);
 }
 
 #[test]

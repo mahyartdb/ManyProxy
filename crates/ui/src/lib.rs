@@ -112,6 +112,7 @@ pub fn table_style(density: Density, kit: &Kit) -> TableStyle {
     TableStyle {
         row_height: (density.pitch() * scale).round(),
         header_height: (density.header_height() * scale).round(),
+        cell_pad: 8.0,
         ..TableStyle::from_kit(kit)
     }
 }
@@ -2005,6 +2006,8 @@ pub struct App {
     inspector: PaneState,
     /// What the nav has selected.
     nav: NavSelection,
+    /// Collapsible state of the sidebar's Groups and Sources sections.
+    nav_fold: nav::NavFold,
     /// Whether the console stands open, and how tall.
     console_open: bool,
     console_height: f32,
@@ -2236,6 +2239,7 @@ impl App {
             nav_pane: PaneState::new(220.0).range(176.0, 320.0),
             inspector: PaneState::new(300.0).range(260.0, 420.0).collapsed(),
             nav: NavSelection::Scope(LibraryScope::All),
+            nav_fold: nav::NavFold::default(),
             console_open: false,
             console_height: 240.0,
             console_span: None,
@@ -4041,6 +4045,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         Some(&app.settings.locale),
         cx.system_languages(),
     ));
+    nav::active_scope(app.nav == NavSelection::Scope(LibraryScope::All));
     let dark = cx.system_dark();
     let kit = app.kit_now(dark);
     let mut overlays: Vec<El> = Vec::new();
@@ -5177,6 +5182,7 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     for column in columns::table_columns(&app.layout) {
         table = table.column(column);
     }
+    table = table.column(columns::reserve_column());
     // The row's More menu opens at the point it was asked for, so it is built
     // here, where the overlay layer is in reach; the row hook has none.
     if let Some((id, point)) = &app.row_menu {
@@ -5185,22 +5191,6 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     table
         .row(move |app: &App, i, row| {
             let id = app.visible.get(i).cloned();
-            // The trailing reserve is always mounted, so the actions that
-            // paint into it never shift the grid. The row is the hover group:
-            // the pointer on it, or the keyboard inside it, lights the reserve.
-            let reserve = match id.as_deref().and_then(|id| app.row(id)) {
-                Some(row) => {
-                    let running = app.running.contains(&row.id);
-                    columns::reserve(
-                        &row.id,
-                        kit,
-                        running,
-                        &row.name,
-                        columns::keeps_actions(app.phase(&row.id)),
-                    )
-                }
-                None => columns::empty_reserve(),
-            };
             // A selected row wears the contract's rim inside its own edge. The
             // kit mixes its hover from the selection colour, which here is an
             // opaque wash, so the row takes the kit's own hover token instead:
@@ -5214,7 +5204,6 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                 row
             };
             row.hover(kit.c.hover)
-                .child(reserve)
                 .hover_group()
                 // The second path to every row verb: the right-click opens the
                 // full menu, and takes the row into the set only when it is
@@ -5239,14 +5228,24 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
                     None => Cell::text(""),
                 };
             }
+            if column == columns::RESERVE {
+                return columns::reserve_cell(
+                    row.map(|r| r.id.as_str()),
+                    kit,
+                    row.is_some_and(|r| app.running.contains(&r.id)),
+                    row.map_or("", |r| r.name.as_str()),
+                    row.is_some_and(|r| columns::keeps_actions(app.phase(&r.id))),
+                );
+            }
             let Some(column) = ColumnId::from_id(column) else {
                 return Cell::text("");
             };
             match row {
-                Some(row) => columns::cell(
+                Some(row) => columns::cell_for_density(
                     row,
                     column,
                     kit,
+                    app.density,
                     columns::RowFacts {
                         fold: &columns::Fold::of(&app.layout, app.density),
                         via: app.via(&row.id),

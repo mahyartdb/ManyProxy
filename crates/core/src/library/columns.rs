@@ -228,9 +228,9 @@ impl ColumnId {
             ColumnId::Name => RowMetrics::NAME_MIN,
             ColumnId::Endpoint => 96.,
             ColumnId::Health => 84.,
-            ColumnId::Group => 64.,
+            ColumnId::Group => 56.,
             ColumnId::Protocol => 72.,
-            ColumnId::Upstream => 90.,
+            ColumnId::Upstream => 120.,
             ColumnId::Traffic => 84.,
         }
     }
@@ -692,6 +692,22 @@ mod tests {
         assert!(ColumnId::Name.locked());
         assert!(ColumnId::Endpoint.locked());
         assert!(!ColumnId::Health.locked());
+    }
+
+    #[test]
+    fn column_default_and_min_widths_match_measured_proportions() {
+        assert_eq!(ColumnId::Group.default_width(), RowMetrics::GROUP);
+        assert_eq!(RowMetrics::GROUP, 84.);
+        assert_eq!(ColumnId::Group.min_width(), 56.);
+        assert_eq!(ColumnId::Health.default_width(), RowMetrics::HEALTH);
+        assert_eq!(RowMetrics::HEALTH, 96.);
+        assert_eq!(ColumnId::Protocol.default_width(), RowMetrics::PROTOCOL);
+        assert_eq!(RowMetrics::PROTOCOL, 100.);
+        assert_eq!(ColumnId::Upstream.default_width(), RowMetrics::UPSTREAM);
+        assert_eq!(RowMetrics::UPSTREAM, 160.);
+        assert_eq!(ColumnId::Upstream.min_width(), 120.);
+        assert_eq!(ColumnId::Traffic.default_width(), RowMetrics::TRAFFIC);
+        assert_eq!(RowMetrics::TRAFFIC, 132.);
     }
 
     #[test]

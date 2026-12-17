@@ -112,7 +112,7 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
         .sidebar(
             &nav_state,
             |s: &mut App| &mut s.nav_pane,
-            nav::sidebar(app, kit),
+            nav::sidebar_with_fold(app, app.nav_fold, kit),
         )
         .inspector(
             &inspector_state,
