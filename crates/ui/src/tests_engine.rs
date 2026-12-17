@@ -775,10 +775,14 @@ fn ticket43_stop_all_confirms_naming_count() {
             .find(|e| e.role == "dialog")
             .expect("the confirm opens");
     let description = dialog.description.unwrap_or_default();
+    assert!(
+        description.contains("4 running endpoints:"),
+        "the confirm names the count: {description}"
+    );
     for row in &h.rt.state.rows {
         assert!(
-            description.contains(&format!("\"{}\"", row.name)),
-            "the confirm names {}: {description}",
+            !description.contains(&row.name),
+            "a four-row set is named by count alone, not {}: {description}",
             row.name
         );
     }

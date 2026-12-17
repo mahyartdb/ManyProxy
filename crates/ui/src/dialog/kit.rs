@@ -7,8 +7,9 @@
 
 use manyproxy_core::StoreError;
 use rune::{col, row, text, El, TextEdit};
-use rune_kit::{Button, ButtonVariant, Field, Kit, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Divider, Field, Kit, TextArea, TextInput};
 
+use crate::forms::config::DIALOG_BODY_PADDING;
 use crate::t;
 use crate::tk;
 
@@ -196,6 +197,72 @@ pub fn plain_dialog_footer(
     commit: impl Fn(&mut crate::App) + 'static,
 ) -> El {
     dialog_footer(kit, dialog, cancel_key, commit_key, true, cancel, commit)
+}
+
+/// A bulk confirm's quoted names: one or two or three joined with `", "`, and
+/// the empty string at four or more — a dialog that names a long set names the
+/// count and leaves the rows out. Straight quotes, as every builder quotes.
+pub fn named(count: usize, names: &[String]) -> String {
+    if count >= 4 {
+        return String::new();
+    }
+    names
+        .iter()
+        .take(count)
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A confirm's footer: the divider the body lacks and the safe answer with the
+/// keyboard on it, then the verb. `cancel` is its (key, label); `verb` its
+/// (key, label, variant) with the closure pressing it — the confirm's own
+/// answer, which clears `App::confirm` first as every one of them does. The
+/// cancel button carries `autofocus`, so a modal confirm never lands the
+/// keyboard on the verb that acts.
+pub fn confirm_footer(
+    kit: &Kit,
+    key: &str,
+    cancel: (&'static str, &str),
+    verb: (
+        &'static str,
+        &str,
+        ButtonVariant,
+        impl Fn(&mut crate::App) + 'static,
+    ),
+) -> El {
+    let (cancel_key, cancel_label) = cancel;
+    let (verb_key, verb_label, verb_variant, on_verb) = verb;
+    col()
+        .key(format!("{key}-footer"))
+        .w_full()
+        .pt(12.0)
+        .child(Divider::horizontal().build(kit))
+        .child(
+            row()
+                .key(format!("{key}-footer-row"))
+                .w_full()
+                .px(DIALOG_BODY_PADDING)
+                .pb(DIALOG_BODY_PADDING)
+                .pt(12.0)
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    Button::new(cancel_label)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|app: &mut crate::App| app.confirm = None)
+                        .build(kit)
+                        .key(cancel_key)
+                        .autofocus(),
+                )
+                .child(
+                    Button::new(verb_label)
+                        .variant(verb_variant)
+                        .on_press(on_verb)
+                        .build(kit)
+                        .key(verb_key),
+                ),
+        )
 }
 
 /// What a secret field's caption says: whether a value is stored and whether

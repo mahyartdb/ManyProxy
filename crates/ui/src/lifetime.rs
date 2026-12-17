@@ -57,17 +57,16 @@ pub fn serving_names(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// The quit confirm's sentence: the count, then every name. One sentence per
+/// The quit confirm's sentence: the count, then the names when the set is
+/// short (`dialog::named` holds the cap and the quoting). One sentence per
 /// count, each with the count and the names filled; the configs word is part
 /// of the sentence, so a locale that agrees differently can say so.
 pub fn quit_words(names: &[String]) -> String {
-    let named = names
-        .iter()
-        .map(|name| format!("\u{201c}{name}\u{201d}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let named = crate::dialog::named(names.len(), names);
     if names.len() == 1 {
         tf!("lifetime.quit.one", count = names.len(), named = named)
+    } else if named.is_empty() {
+        tf!("lifetime.quit.many", count = names.len())
     } else {
         tf!("lifetime.quit.other", count = names.len(), named = named)
     }

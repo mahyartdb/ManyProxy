@@ -1257,7 +1257,7 @@ fn the_quit_confirm_tree_names_three_serving() {
     let description = dialog.description.clone().unwrap_or_default();
     assert_eq!(
         description,
-        "Quitting stops 3 serving configs: \u{201c}Amsterdam edge\u{201d}, \u{201c}London gateway\u{201d}, \u{201c}Singapore relay\u{201d}. Stop them and quit?"
+        "Quitting stops 3 serving configs: \"Amsterdam edge\", \"London gateway\", \"Singapore relay\". Stop them and quit?"
     );
     // Its controls under the dialog, in order: the kit's own header close,
     // then Cancel, then the verb.

@@ -684,6 +684,74 @@ fn delete_confirms_naming_the_count_and_the_rows() {
     assert!(status.contains("Gamma"), "{status}");
 }
 
+/// A long set is named by its count alone: at four rows the delete confirm
+/// says how many and lists nobody, and the same dialog still names both rows
+/// of a pair.
+#[test]
+fn a_bulk_delete_confirm_names_at_most_three() {
+    let mut h = Harness::new(library());
+    h.load();
+    let rows: Vec<String> = ["Alpha", "Beta", "Gamma", "Delta"]
+        .iter()
+        .map(|name| h.row(name).id)
+        .collect();
+    click_with(&mut h.rt, &format!("row-{}", rows[0]), Mods::default());
+    for id in &rows[1..] {
+        click_with(
+            &mut h.rt,
+            &format!("row-{id}"),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        settle(&mut h.rt, 120);
+    }
+    h.click("batch-delete");
+    let dialog =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "dialog")
+            .expect("the delete confirm is open");
+    let description = dialog.description.unwrap_or_default();
+    assert!(description.contains("4 configs"), "{description}");
+    for name in ["Alpha", "Beta", "Gamma", "Delta"] {
+        assert!(
+            !description.contains(name),
+            "a four-row set lists no name, not {name}: {description}"
+        );
+    }
+    h.click("delete-confirm-cancel");
+    assert!(h.rt.state.confirm.is_none(), "Cancel removes none");
+    assert_eq!(h.rt.state.rows.len(), 4, "Cancel removes none");
+
+    // Two rows: both named, as the short-set contract holds.
+    let (alpha, gamma) = (rows[0].clone(), rows[2].clone());
+    click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
+    click_with(
+        &mut h.rt,
+        &format!("row-{gamma}"),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    settle(&mut h.rt, 120);
+    h.click("batch-delete");
+    let dialog =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.role == "dialog")
+            .expect("the delete confirm is open");
+    let description = dialog.description.unwrap_or_default();
+    assert!(description.contains("2 configs"), "{description}");
+    assert!(description.contains("Alpha"), "{description}");
+    assert!(description.contains("Gamma"), "{description}");
+    h.click("delete-confirm-cancel");
+}
+
 /// One row's latency as core's facet reads it: the UI has no latency mirror
 /// yet (`App::visible_ids` feeds the query an empty map), so the facet's
 /// inclusivity is asserted on the query's own evaluator against the exact

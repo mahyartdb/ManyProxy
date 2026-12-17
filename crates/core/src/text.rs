@@ -273,11 +273,18 @@ pub fn stop_all_message(running: usize) -> String {
     }
 }
 pub fn stop_all_confirm_description(names: &[String]) -> String {
-    let named = names
-        .iter()
-        .map(|name| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // A confirm names a short set by name and a long one by count alone: the
+    // count always leads, and four or more rows in a header-length sentence
+    // name nobody the user can act on anyway.
+    let named = if names.len() >= 4 {
+        String::new()
+    } else {
+        names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
         "Stop {} running {}: {named}? Endpoints close and flags clear.",
         names.len(),

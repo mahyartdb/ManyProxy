@@ -13,7 +13,9 @@ use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
 };
 
-use crate::dialog::{dialog_field, field_control, labelled_input, labelled_textarea};
+use crate::dialog::{
+    confirm_footer, dialog_field, field_control, labelled_input, labelled_textarea, named,
+};
 use crate::forms::preset::not_applied_note;
 use crate::forms::preset::{row_detail, rule_set_detail, rule_summary};
 use crate::lifetime;
@@ -30,7 +32,9 @@ fn dialog(dialog: Dialog, kit: &Kit, layer: &mut Vec<El>) {
 
 /// The safe answer, with the keyboard on it: the kit's modal focuses the
 /// `autofocus` control when it opens, so an exposing or destructive confirm
-/// never lands on the verb that acts.
+/// never lands on the verb that acts. The LAN confirm's footer is its own
+/// (its verb carries the confirm's own match); the five destructive confirms
+/// share [`confirm_footer`].
 fn safe(kit: &Kit, label: &str, key: &'static str, press: impl Fn(&mut App) + 'static) -> El {
     Button::new(label)
         .on_press(press)
@@ -46,7 +50,15 @@ fn safe(kit: &Kit, label: &str, key: &'static str, press: impl Fn(&mut App) + 's
 fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
     let description = match confirm {
         Confirm::One { config } => lan_confirm_text(&config.name, &config.bind_ip),
-        Confirm::Batch { lan, .. } => lan_confirm_description(lan),
+        Confirm::Batch { lan, .. } => {
+            // Core's builder inlines every pair; a long batch names the count
+            // instead of a list no header sentence can hold.
+            if lan.len() >= 4 {
+                tf!("dialog.lan.count", count = lan.len())
+            } else {
+                lan_confirm_description(lan)
+            }
+        }
         Confirm::LanCommit { name, bind } => lan_confirm_text(name, bind),
         Confirm::Delete { .. } | Confirm::ClearHealth | Confirm::StopAll { .. } => return,
         Confirm::RemovePreset { .. } | Confirm::Quit { .. } => return,
@@ -96,18 +108,20 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
     );
 }
 
-/// The bulk delete confirm: the count and every row's name, with Cancel on
-/// the safe answer. Deleting a running row stops it first.
+/// The bulk delete confirm: the count, and the names while the set is short
+/// enough to list, with Cancel on the safe answer. Deleting a running row
+/// stops it first.
 fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<El>) {
-    let description = tpf!(
-        "dialog.delete.description",
-        names.len(),
-        names = names
-            .iter()
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let listed = named(names.len(), names);
+    let description = if listed.is_empty() {
+        tpf!("dialog.delete.description", names.len())
+    } else {
+        tpf!(
+            "dialog.delete.description.listed",
+            names.len(),
+            names = listed
+        )
+    };
     let ids = ids.to_vec();
     dialog(
         Dialog::new("delete-confirm", t!("dialog.delete.title"))
@@ -115,28 +129,20 @@ fn delete_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<E
             .description(description)
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(safe(
-                        kit,
-                        t!("dialog.cancel"),
-                        "delete-confirm-cancel",
-                        |app: &mut App| app.confirm = None,
-                    ))
-                    .child(
-                        Button::new(t!("batch.delete"))
-                            .variant(ButtonVariant::Danger)
-                            .on_press(move |app: &mut App| {
-                                app.confirm = None;
-                                app.delete_rows(ids.clone());
-                            })
-                            .build(kit)
-                            .key("delete-confirm-delete"),
-                    ),
-            ),
+            .child(confirm_footer(
+                kit,
+                "delete-confirm",
+                ("delete-confirm-cancel", t!("dialog.cancel")),
+                (
+                    "delete-confirm-delete",
+                    t!("batch.delete"),
+                    ButtonVariant::Danger,
+                    move |app: &mut App| {
+                        app.confirm = None;
+                        app.delete_rows(ids.clone());
+                    },
+                ),
+            )),
         kit,
         layer,
     );
@@ -151,28 +157,20 @@ fn clear_health_confirm(kit: &Kit, layer: &mut Vec<El>) {
             .description(t!("dialog.clear-health.description"))
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(safe(
-                        kit,
-                        t!("dialog.cancel"),
-                        "clear-health-cancel",
-                        |app: &mut App| app.confirm = None,
-                    ))
-                    .child(
-                        Button::new(t!("dialog.clear-health.button"))
-                            .variant(ButtonVariant::Danger)
-                            .on_press(|app: &mut App| {
-                                app.confirm = None;
-                                app.clear_health();
-                            })
-                            .build(kit)
-                            .key("clear-health-clear"),
-                    ),
-            ),
+            .child(confirm_footer(
+                kit,
+                "clear-health",
+                ("clear-health-cancel", t!("dialog.cancel")),
+                (
+                    "clear-health-clear",
+                    t!("dialog.clear-health.button"),
+                    ButtonVariant::Danger,
+                    |app: &mut App| {
+                        app.confirm = None;
+                        app.clear_health();
+                    },
+                ),
+            )),
         kit,
         layer,
     );
@@ -293,8 +291,9 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
     );
 }
 
-/// The Stop all confirm: the count and every serving row's name, with Cancel
-/// on the safe answer. Nothing stops until the answer.
+/// The Stop all confirm: the count, and the serving rows' names while the set
+/// is short enough to list, with Cancel on the safe answer. Nothing stops
+/// until the answer.
 fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec<El>) {
     let description = manyproxy_core::stop_all_confirm_description(names);
     let ids = ids.to_vec();
@@ -304,28 +303,20 @@ fn stop_all_confirm(ids: &[String], names: &[String], kit: &Kit, layer: &mut Vec
             .description(description)
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(safe(
-                        kit,
-                        t!("dialog.cancel"),
-                        "stop-all-cancel",
-                        |app: &mut App| app.confirm = None,
-                    ))
-                    .child(
-                        Button::new(t!("dialog.stop-all.button"))
-                            .variant(ButtonVariant::Danger)
-                            .on_press(move |app: &mut App| {
-                                app.confirm = None;
-                                app.send_batch(BatchVerb::Stop, ids.clone());
-                            })
-                            .build(kit)
-                            .key("stop-all-stop"),
-                    ),
-            ),
+            .child(confirm_footer(
+                kit,
+                "stop-all",
+                ("stop-all-cancel", t!("dialog.cancel")),
+                (
+                    "stop-all-stop",
+                    t!("dialog.stop-all.button"),
+                    ButtonVariant::Danger,
+                    move |app: &mut App| {
+                        app.confirm = None;
+                        app.send_batch(BatchVerb::Stop, ids.clone());
+                    },
+                ),
+            )),
         kit,
         layer,
     );
@@ -1116,33 +1107,26 @@ fn remove_preset_confirm(name: &str, attached: usize, kit: &Kit, layer: &mut Vec
             .description(crate::forms::preset::remove_words(name, attached))
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(safe(
-                        kit,
-                        t!("dialog.cancel"),
-                        "remove-preset-cancel",
-                        |app: &mut App| app.confirm = None,
-                    ))
-                    .child(
-                        Button::new(t!("dialog.remove"))
-                            .variant(ButtonVariant::Danger)
-                            .on_press(|app: &mut App| app.confirm_remove_preset())
-                            .build(kit)
-                            .key("remove-preset-remove"),
-                    ),
-            ),
+            .child(confirm_footer(
+                kit,
+                "remove-preset",
+                ("remove-preset-cancel", t!("dialog.cancel")),
+                (
+                    "remove-preset-remove",
+                    t!("dialog.remove"),
+                    ButtonVariant::Danger,
+                    |app: &mut App| app.confirm_remove_preset(),
+                ),
+            )),
         kit,
         layer,
     );
 }
 
-/// The quit confirm: what a quit stops, every serving config by name, with
-/// Cancel on the safe answer. One dialog for the close button's quit and
-/// the tray's Quit. Nothing stops until the answer.
+/// The quit confirm: what a quit stops, the serving configs by name while the
+/// set is short enough to list, with Cancel on the safe answer. One dialog
+/// for the close button's quit and the tray's Quit. Nothing stops until the
+/// answer.
 fn quit_confirm(names: &[String], kit: &Kit, layer: &mut Vec<El>) {
     let description = lifetime::quit_words(names);
     dialog(
@@ -1151,25 +1135,17 @@ fn quit_confirm(names: &[String], kit: &Kit, layer: &mut Vec<El>) {
             .description(description)
             .fit()
             .on_close(|app: &mut App| app.confirm = None)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(safe(
-                        kit,
-                        t!("dialog.cancel"),
-                        "quit-confirm-cancel",
-                        |app: &mut App| app.confirm = None,
-                    ))
-                    .child(
-                        Button::new(t!("dialog.quit.button"))
-                            .variant(ButtonVariant::Danger)
-                            .on_press(|app: &mut App| app.confirm_quit())
-                            .build(kit)
-                            .key("quit-confirm-quit"),
-                    ),
-            ),
+            .child(confirm_footer(
+                kit,
+                "quit-confirm",
+                ("quit-confirm-cancel", t!("dialog.cancel")),
+                (
+                    "quit-confirm-quit",
+                    t!("dialog.quit.button"),
+                    ButtonVariant::Danger,
+                    |app: &mut App| app.confirm_quit(),
+                ),
+            )),
         kit,
         layer,
     );
