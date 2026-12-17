@@ -216,7 +216,7 @@ impl AwgVersion {
 }
 
 fn awg_version_of(
-    name: &str,
+    display_name: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<AwgVersion, EngineError> {
     const FIELD: &str = "awg_version";
@@ -226,14 +226,14 @@ fn awg_version_of(
         Some(serde_json::Value::Number(number)) => number.to_string(),
         Some(_) => {
             return Err(EngineError::BadAwg {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 field: FIELD.to_string(),
                 detail: "version must be \"2.0\" or \"3.x\"".to_string(),
             });
         }
         None => {
             return Err(EngineError::BadAwg {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 field: FIELD.to_string(),
                 detail: "missing AmneziaWG version (want \"awg_version\": \"2.0\" or \"3.x\")"
                     .to_string(),
@@ -244,7 +244,7 @@ fn awg_version_of(
         "2" | "2.0" => Ok(AwgVersion::V2),
         "3" | "3.0" | "3.1" | "3.x" => Ok(AwgVersion::V3),
         _ => Err(EngineError::BadAwg {
-            name: name.to_string(),
+            name: display_name.to_string(),
             field: FIELD.to_string(),
             detail: format!("unsupported AmneziaWG version \"{text}\" (want \"2.0\" or \"3.x\")"),
         }),
@@ -1287,12 +1287,15 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "path",
     "host",
     "headers",
-    "method",
+    "header_type",
+    "headerType",
+    "headertype",
     "mode",
     "serviceName",
     "service_name",
     "flow",
     "packet_encoding",
+    "packetEncoding",
     "public_key",
     "publickey",
     "peer_public_key",
@@ -1322,6 +1325,12 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "obfs",
     "obfs_password",
     "obfs-password",
+    "obfs_host",
+    "obfs-host",
+    "obfs_mode",
+    "obfs-mode",
+    "userkey",
+    "reuse",
     "ports",
     "hop_interval",
     "congestion_control",
@@ -1334,6 +1343,19 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "allowInsecure",
     "allow_insecure",
     "allowinsecure",
+    "skip-cert-verify",
+    "skip_cert_verify",
+    "disable_sni",
+    "disable-sni",
+    "support-x25519mlkem768",
+    "cert_pinning",
+    "ed",
+    "eh",
+    "udp_over_tcp",
+    "udp-over-tcp",
+    "uot",
+    "udp_over_tcp_version",
+    "udp-over-tcp-version",
     "mux",
     "ech",
     "auth_key",
@@ -1393,6 +1415,28 @@ fn split_alpn(raw: Option<String>) -> Vec<serde_json::Value> {
     .unwrap_or_default()
 }
 
+fn param_truthy(params: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        params.get(*key).is_some_and(|value| match value {
+            serde_json::Value::Bool(flag) => *flag,
+            serde_json::Value::String(text) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "enabled"
+            ),
+            serde_json::Value::Number(number) => number.as_u64().is_some_and(|n| n != 0),
+            _ => false,
+        })
+    })
+}
+
+fn split_csv_strings(raw: &str) -> Vec<serde_json::Value> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| serde_json::Value::String(entry.to_string()))
+        .collect()
+}
+
 /// TLS settings shared by every TLS-capable proxy type. `security=reality`
 /// needs a `client-fingerprint` (mihomo refuses REALITY without uTLS), so it
 /// defaults to chrome; mihomo keeps the server's `skip-cert-verify` spelling
@@ -1418,34 +1462,29 @@ fn mihomo_tls_fields(
         }
     }
     let mut fields = vec![("tls".to_string(), serde_json::Value::Bool(true))];
-    let server_name = str_field(params, "sni")
-        .or_else(|| str_field(params, "peer"))
-        .map(str::to_string);
-    if let Some(server_name) = server_name {
-        fields.push((
-            "servername".to_string(),
-            serde_json::Value::String(server_name),
-        ));
+    let disable_sni = param_truthy(params, &["disable_sni", "disable-sni"]);
+    if !disable_sni {
+        let server_name = str_field(params, "sni")
+            .or_else(|| str_field(params, "peer"))
+            .map(str::to_string);
+        if let Some(server_name) = server_name {
+            fields.push((
+                "servername".to_string(),
+                serde_json::Value::String(server_name),
+            ));
+        }
     }
-    let insecure = [
-        "allowInsecure",
-        "allow_insecure",
-        "allowinsecure",
-        "insecure",
-    ]
-    .iter()
-    .any(|key| {
-        params.get(*key).is_some_and(|value| match value {
-            serde_json::Value::Bool(flag) => *flag,
-            serde_json::Value::String(text) => matches!(
-                text.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "enabled"
-            ),
-            serde_json::Value::Number(number) => number.as_u64().is_some_and(|n| n != 0),
-            _ => false,
-        })
-    });
-    if insecure {
+    if param_truthy(
+        params,
+        &[
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "insecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
         fields.push((
             "skip-cert-verify".to_string(),
             serde_json::Value::Bool(true),
@@ -1476,6 +1515,12 @@ fn mihomo_tls_fields(
             }
         }
     }
+    if let Some(cert_pin) = str_field(params, "cert_pinning") {
+        fields.push((
+            "fingerprint".to_string(),
+            serde_json::Value::String(cert_pin.to_string()),
+        ));
+    }
     if security == "reality" {
         let public_key = str_field(params, "pbk").ok_or_else(|| {
             bad(
@@ -1492,6 +1537,12 @@ fn mihomo_tls_fields(
             reality.insert(
                 "short-id".to_string(),
                 serde_json::Value::String(short_id.to_string()),
+            );
+        }
+        if param_truthy(params, &["support-x25519mlkem768"]) {
+            reality.insert(
+                "support-x25519mlkem768".to_string(),
+                serde_json::Value::Bool(true),
             );
         }
         fields.push((
@@ -1515,6 +1566,42 @@ fn mihomo_tls_fields(
         ));
     }
     Ok(fields)
+}
+
+fn strip_ws_early_data_from_path(raw: &str) -> (String, Option<u64>, Option<String>) {
+    let Some((base, query)) = raw.split_once('?') else {
+        return (raw.to_string(), None, None);
+    };
+    let mut ed_val = None;
+    let mut eh_val = None;
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if key.eq_ignore_ascii_case("ed") {
+            if let Ok(parsed) = value.trim().parse::<u64>() {
+                if parsed > 0 {
+                    ed_val = Some(parsed);
+                    continue;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("eh") && !value.trim().is_empty() {
+            eh_val = Some(value.trim().to_string());
+            continue;
+        }
+        kept.push(pair);
+    }
+    let clean_path = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (clean_path, ed_val, eh_val)
 }
 
 /// One transport mapping: the ManyProxy `network` value to mihomo's `network`
@@ -1549,15 +1636,46 @@ fn mihomo_transport_fields(
         "" | "tcp" | "raw" | "none" => return Ok(None),
         "ws" | "websocket" => {
             let mut ws = serde_json::Map::new();
-            if let Some(path) = path {
-                ws.insert("path".to_string(), serde_json::Value::String(path));
+            let mut early_data = None;
+            let mut early_header = str_field(params, "eh")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if let Some(raw_ed) = str_field(params, "ed") {
+                let parsed = raw_ed.trim().parse::<u64>().map_err(|_| {
+                    bad(
+                        "ed",
+                        format!("WebSocket early data \"ed\" must be a non-negative integer (got \"{raw_ed}\")"),
+                    )
+                })?;
+                if parsed > 0 {
+                    early_data = Some(parsed);
+                }
+            }
+            if let Some(raw_path) = path {
+                let (clean_path, embedded_ed, embedded_eh) = strip_ws_early_data_from_path(&raw_path);
+                if early_data.is_none() {
+                    early_data = embedded_ed;
+                }
+                if early_header.is_none() {
+                    early_header = embedded_eh;
+                }
+                if !clean_path.is_empty() {
+                    ws.insert("path".to_string(), serde_json::Value::String(clean_path));
+                }
+            }
+            if let Some(med) = early_data {
+                ws.insert("max-early-data".to_string(), serde_json::Value::Number(med.into()));
+                let header_name =
+                    early_header.unwrap_or_else(|| "Sec-WebSocket-Protocol".to_string());
+                ws.insert(
+                    "early-data-header-name".to_string(),
+                    serde_json::Value::String(header_name),
+                );
             }
             if let Some(host) = host {
                 let mut headers = serde_json::Map::new();
-                headers.insert(
-                    "Host".to_string(),
-                    serde_json::Value::String(host),
-                );
+                headers.insert("Host".to_string(), serde_json::Value::String(host));
                 ws.insert("headers".to_string(), serde_json::Value::Object(headers));
             }
             ("ws", "ws-opts", serde_json::Value::Object(ws))
@@ -1582,24 +1700,42 @@ fn mihomo_transport_fields(
             }
             ("httpupgrade", "http-upgrade-opts", serde_json::Value::Object(upgrade))
         }
-        "http" | "h2" => {
+        "http" => {
             let mut http = serde_json::Map::new();
             if let Some(method) = str_field(params, "method") {
-                http.insert("method".to_string(), serde_json::Value::String(method.to_string()));
+                http.insert(
+                    "method".to_string(),
+                    serde_json::Value::String(method.to_string()),
+                );
             }
             if let Some(path) = path {
-                http.insert(
-                    "path".to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(path)]),
-                );
+                let paths = split_csv_strings(&path);
+                if !paths.is_empty() {
+                    http.insert("path".to_string(), serde_json::Value::Array(paths));
+                }
             }
             if let Some(host) = host {
-                http.insert(
-                    "host".to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(host)]),
-                );
+                let hosts = split_csv_strings(&host);
+                if !hosts.is_empty() {
+                    let mut headers = serde_json::Map::new();
+                    headers.insert("Host".to_string(), serde_json::Value::Array(hosts));
+                    http.insert("headers".to_string(), serde_json::Value::Object(headers));
+                }
             }
             ("http", "http-opts", serde_json::Value::Object(http))
+        }
+        "h2" => {
+            let mut h2 = serde_json::Map::new();
+            if let Some(path) = path {
+                h2.insert("path".to_string(), serde_json::Value::String(path));
+            }
+            if let Some(host) = host {
+                let hosts = split_csv_strings(&host);
+                if !hosts.is_empty() {
+                    h2.insert("host".to_string(), serde_json::Value::Array(hosts));
+                }
+            }
+            ("h2", "h2-opts", serde_json::Value::Object(h2))
         }
         "xhttp" | "splithttp" => {
             let mut xhttp = serde_json::Map::new();
@@ -1618,7 +1754,7 @@ fn mihomo_transport_fields(
             return Err(bad(
                 "network",
                 format!(
-                    "transport \"{other}\" has no mihomo mapping (want tcp, ws, grpc, http, httpupgrade, or xhttp)"
+                    "transport \"{other}\" has no mihomo mapping (want tcp, ws, grpc, http, h2, httpupgrade, or xhttp)"
                 ),
             ))
         }
@@ -1655,7 +1791,7 @@ fn mihomo_smux_field(
 /// the v3-only keys use mihomo's kebab-case spellings inside
 /// `amnezia-wg-option` with `version: 3`.
 fn mihomo_amnezia_option(
-    name: &str,
+    display_name: &str,
     params: &serde_json::Map<String, serde_json::Value>,
     version: AwgVersion,
 ) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
@@ -1708,13 +1844,16 @@ fn mihomo_amnezia_option(
         ("randomtrailers", "random-trailers"),
         ("disablecookies", "disable-cookies"),
     ] {
-        if let Some(value) = params.get(param_key).filter(|value| !value.is_null()) {
+        if let Some((actual_key, value)) = params
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(param_key) && !v.is_null())
+        {
             if version == AwgVersion::V2 {
                 return Err(EngineError::BadAwg {
-                    name: name.to_string(),
-                    field: param_key.to_string(),
+                    name: display_name.to_string(),
+                    field: actual_key.clone(),
                     detail: format!(
-                        "\"{param_key}\" is an AmneziaWG 3.x field but this row is version \"2.0\""
+                        "\"{actual_key}\" is an AmneziaWG 3.x field but this row is version \"2.0\""
                     ),
                 });
             }
@@ -1748,9 +1887,33 @@ fn mihomo_proxy_for_params(
         .get("server_port")
         .and_then(json_port_from_value)
         .ok_or_else(|| bad_param("server_port"))?;
-    // The call sites keep the old (name, field, detail) shape; the error
-    // carries the row's display name instead of the proxy tag.
-    let bad_opt = |_name: &str, field: &str, detail: &str| bad_option(display_name, field, detail);
+    let tls_sni_key = match parsed {
+        Protocol::Trojan
+        | Protocol::Hysteria2
+        | Protocol::Hysteria
+        | Protocol::Tuic
+        | Protocol::Socks
+        | Protocol::Http
+        | Protocol::Https
+        | Protocol::Naive
+        | Protocol::AnyTls
+        | Protocol::TrustTunnel => "sni",
+        _ => "servername",
+    };
+    let normalize_tls = |fields: Vec<(String, serde_json::Value)>| {
+        fields
+            .into_iter()
+            .map(|(k, v)| {
+                let key = if k == "servername" {
+                    tls_sni_key.to_string()
+                } else {
+                    k
+                };
+                (key, v)
+            })
+            .collect::<Vec<_>>()
+    };
+    let bad_opt = |field: &str, detail: &str| bad_option(display_name, field, detail);
 
     let mut node = serde_json::Map::new();
     node.insert(
@@ -1855,7 +2018,9 @@ fn mihomo_proxy_for_params(
                     );
                 }
             }
-            if let Some(packet_encoding) = str_field(params, "packet_encoding") {
+            if let Some(packet_encoding) =
+                str_field(params, "packet_encoding").or_else(|| str_field(params, "packetEncoding"))
+            {
                 node.insert(
                     "packet-encoding".to_string(),
                     serde_json::Value::String(packet_encoding.to_string()),
@@ -1880,7 +2045,7 @@ fn mihomo_proxy_for_params(
                         serde_json::Value::String(if on { "tls" } else { "none" }.to_string()),
                     );
                 }
-                for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                     node.insert(key, value);
                 }
             } else if parsed == Protocol::Trojan {
@@ -1893,24 +2058,49 @@ fn mihomo_proxy_for_params(
                         serde_json::Value::String("tls".to_string()),
                     );
                 }
-                for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                     node.insert(key, value);
                 }
             } else {
-                for (key, value) in mihomo_tls_fields(name, params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, params)?) {
                     node.insert(key, value);
                 }
             }
-            let network = str_field(params, "network").unwrap_or("");
-            if parsed == Protocol::Vmess
-                && matches!(
-                    network.to_ascii_lowercase().as_str(),
-                    "" | "tcp" | "raw" | "none"
-                )
+            let mut network = str_field(params, "network").unwrap_or("").to_string();
+            if let Some(header_raw) = str_field(params, "header_type")
+                .or_else(|| str_field(params, "headerType"))
+                .or_else(|| str_field(params, "headertype"))
             {
+                match header_raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "none" => {}
+                    "http" => match network.to_ascii_lowercase().as_str() {
+                        "" | "tcp" | "raw" | "none" => {
+                            network = "http".to_string();
+                        }
+                        other => {
+                            return Err(bad_opt(
+                                    "header_type",
+                                    &format!(
+                                        "header_type \"http\" is only compatible with tcp transport (got network \"{other}\")"
+                                    ),
+                                ));
+                        }
+                    },
+                    other => {
+                        return Err(bad_opt(
+                            "header_type",
+                            &format!("unknown header_type \"{other}\" (want \"none\" or \"http\")"),
+                        ));
+                    }
+                }
+            }
+            if matches!(
+                network.to_ascii_lowercase().as_str(),
+                "" | "tcp" | "raw" | "none"
+            ) {
                 // no transport
             } else if let Some((network_name, opts_field, opts_value)) =
-                mihomo_transport_fields(name, network, params)?
+                mihomo_transport_fields(display_name, &network, params)?
             {
                 node.insert(
                     "network".to_string(),
@@ -1918,7 +2108,7 @@ fn mihomo_proxy_for_params(
                 );
                 node.insert(opts_field.to_string(), opts_value);
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
         }
@@ -1950,12 +2140,28 @@ fn mihomo_proxy_for_params(
             );
             if str_field(params, "plugin").is_some() {
                 return Err(bad_opt(
-                    name,
-                    "plugin",
-                    "shadowsocks plugins need their executable beside the engine (mihomo check fails without it)",
-                ));
+                        "plugin",
+                        "shadowsocks plugins need their executable beside the engine (mihomo check fails without it)",
+                    ));
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if param_truthy(params, &["udp_over_tcp", "udp-over-tcp", "uot"]) {
+                node.insert("udp-over-tcp".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some(version) = params
+                .get("udp_over_tcp_version")
+                .or_else(|| params.get("udp-over-tcp-version"))
+                .and_then(|value| match value {
+                    serde_json::Value::Number(number) => number.as_u64(),
+                    serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                    _ => None,
+                })
+            {
+                node.insert(
+                    "udp-over-tcp-version".to_string(),
+                    serde_json::Value::Number(version.into()),
+                );
+            }
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
         }
@@ -2029,14 +2235,12 @@ fn mihomo_proxy_for_params(
                 (Some(kind), _) if matches!(kind.as_str(), "none" | "off" | "") => {}
                 (Some(kind), _) => {
                     return Err(bad_opt(
-                        name,
                         "obfs",
                         &format!("unknown hysteria2 obfs \"{kind}\" (want \"salamander\" or \"gecko\")"),
                     ))
                 }
                 (None, Some(_)) => {
                     return Err(bad_opt(
-                        name,
                         "obfs",
                         "hysteria2 obfs password without an obfs type (want \"salamander\" or \"gecko\")",
                     ))
@@ -2056,7 +2260,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String(interval.to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, params)?) {
                 node.insert(key, value);
             }
         }
@@ -2107,7 +2311,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2138,7 +2342,7 @@ fn mihomo_proxy_for_params(
                 ),
             );
             if let Some(congestion) = str_field(params, "congestion_control")
-                .or_else(|| str_field(params, "congestion-control"))
+                .or_else(|| str_field(params, "congestion-controller"))
             {
                 node.insert(
                     "congestion-controller".to_string(),
@@ -2153,10 +2357,22 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String(mode.to_string()),
                 );
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if param_truthy(params, &["disable_sni", "disable-sni"]) {
+                node.insert("disable-sni".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
-            for (key, value) in mihomo_tls_fields(name, params)? {
+            // TUIC is TLS-only in mihomo: default the block on so sni, alpn
+            // and insecure still map when no `security` was stored.
+            let mut tls_params = params.clone();
+            if !tls_params.contains_key("security") {
+                tls_params.insert(
+                    "security".to_string(),
+                    serde_json::Value::String("tls".to_string()),
+                );
+            }
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2206,11 +2422,7 @@ fn mihomo_proxy_for_params(
                             .split_once('/')
                             .ok_or_else(|| bad_param("address"))?;
                         let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| {
-                            bad_opt(
-                                name,
-                                "address",
-                                "wireguard address must be an IP or CIDR list",
-                            )
+                            bad_opt("address", "wireguard address must be an IP or CIDR list")
                         })?;
                         let key = if ip.is_ipv6() { "ipv6" } else { "ip" };
                         node.insert(key.to_string(), serde_json::Value::String(ip.to_string()));
@@ -2218,7 +2430,7 @@ fn mihomo_proxy_for_params(
                 }
             } else {
                 return Err(EngineError::BadParams {
-                    name: name.to_string(),
+                    name: display_name.to_string(),
                     field: "address",
                 });
             }
@@ -2322,8 +2534,8 @@ fn mihomo_proxy_for_params(
                 }
             }
             if parsed == Protocol::Amneziawg {
-                let version = awg_version_of(name, params)?;
-                let option = mihomo_amnezia_option(name, params, version)?;
+                let version = awg_version_of(display_name, params)?;
+                let option = mihomo_amnezia_option(display_name, params, version)?;
                 node.insert(
                     "amnezia-wg-option".to_string(),
                     serde_json::Value::Object(option),
@@ -2365,35 +2577,36 @@ fn mihomo_proxy_for_params(
                 };
                 if on {
                     node.insert("tls".to_string(), serde_json::Value::Bool(true));
-                    if let Some(sni) =
-                        str_field(params, "sni").or_else(|| str_field(params, "peer"))
-                    {
-                        node.insert(
-                            "sni".to_string(),
-                            serde_json::Value::String(sni.to_string()),
-                        );
+                    if !param_truthy(params, &["disable_sni", "disable-sni"]) {
+                        if let Some(sni) =
+                            str_field(params, "sni").or_else(|| str_field(params, "peer"))
+                        {
+                            node.insert(
+                                "sni".to_string(),
+                                serde_json::Value::String(sni.to_string()),
+                            );
+                        }
                     }
-                    let insecure = [
-                        "allowInsecure",
-                        "allow_insecure",
-                        "allowinsecure",
-                        "insecure",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        params.get(*key).is_some_and(|value| match value {
-                            serde_json::Value::Bool(flag) => *flag,
-                            serde_json::Value::String(text) => matches!(
-                                text.trim().to_ascii_lowercase().as_str(),
-                                "1" | "true" | "yes" | "on" | "enabled"
-                            ),
-                            _ => false,
-                        })
-                    });
-                    if insecure {
+                    if param_truthy(
+                        params,
+                        &[
+                            "allowInsecure",
+                            "allow_insecure",
+                            "allowinsecure",
+                            "insecure",
+                            "skip-cert-verify",
+                            "skip_cert_verify",
+                        ],
+                    ) {
                         node.insert(
                             "skip-cert-verify".to_string(),
                             serde_json::Value::Bool(true),
+                        );
+                    }
+                    if let Some(cert_pin) = str_field(params, "cert_pinning") {
+                        node.insert(
+                            "fingerprint".to_string(),
+                            serde_json::Value::String(cert_pin.to_string()),
                         );
                     }
                 }
@@ -2439,7 +2652,7 @@ fn mihomo_proxy_for_params(
                     _ => false,
                 });
             if tls_on {
-                for (key, value) in mihomo_tls_fields(name, &{
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &{
                     let mut tls_params = params.clone();
                     if !tls_params.contains_key("security") {
                         tls_params.insert(
@@ -2448,7 +2661,7 @@ fn mihomo_proxy_for_params(
                         );
                     }
                     tls_params
-                })? {
+                })?) {
                     node.insert(key, value);
                 }
             }
@@ -2476,19 +2689,59 @@ fn mihomo_proxy_for_params(
                 Some(serde_json::Value::Number(number)) => number
                     .as_u64()
                     .filter(|version| *version == 4 || *version == 6)
-                    .ok_or_else(|| bad_opt(name, "version", "snell version must be 4 or 6"))?,
+                    .ok_or_else(|| bad_opt("version", "snell version must be 4 or 6"))?,
                 Some(serde_json::Value::String(text)) => match text.trim() {
                     "4" => 4,
                     "6" => 6,
                     "" => 4,
-                    _ => return Err(bad_opt(name, "version", "snell version must be 4 or 6")),
+                    _ => return Err(bad_opt("version", "snell version must be 4 or 6")),
                 },
-                Some(_) => return Err(bad_opt(name, "version", "snell version must be 4 or 6")),
+                Some(_) => return Err(bad_opt("version", "snell version must be 4 or 6")),
             };
             node.insert(
                 "version".to_string(),
                 serde_json::Value::Number(version.into()),
             );
+            if let Some(obfs_mode) = str_field(params, "obfs_mode")
+                .or_else(|| str_field(params, "obfs-mode"))
+                .or_else(|| str_field(params, "obfs"))
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("none"))
+            {
+                let mut obfs_opts = serde_json::Map::new();
+                obfs_opts.insert(
+                    "mode".to_string(),
+                    serde_json::Value::String(obfs_mode.to_string()),
+                );
+                if let Some(obfs_host) = str_field(params, "obfs_host")
+                    .or_else(|| str_field(params, "obfs-host"))
+                    .or_else(|| str_field(params, "host"))
+                {
+                    obfs_opts.insert(
+                        "host".to_string(),
+                        serde_json::Value::String(obfs_host.to_string()),
+                    );
+                }
+                node.insert(
+                    "obfs-opts".to_string(),
+                    serde_json::Value::Object(obfs_opts),
+                );
+            }
+            if let Some(userkey) = str_field(params, "userkey") {
+                node.insert(
+                    "userkey".to_string(),
+                    serde_json::Value::String(userkey.to_string()),
+                );
+            }
+            if param_truthy(params, &["reuse"]) {
+                node.insert("reuse".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some(mode) = str_field(params, "mode") {
+                node.insert(
+                    "mode".to_string(),
+                    serde_json::Value::String(mode.to_string()),
+                );
+            }
         }
         Protocol::AnyTls => {
             node.insert(
@@ -2517,7 +2770,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2569,9 +2822,13 @@ fn mihomo_proxy_for_params(
                 "port".to_string(),
                 serde_json::Value::Number(server_port.into()),
             );
+            let transport = str_field(params, "transport")
+                .map(|value| value.trim().to_ascii_uppercase())
+                .filter(|value| value == "TCP" || value == "UDP")
+                .unwrap_or_else(|| "TCP".to_string());
             node.insert(
                 "transport".to_string(),
-                serde_json::Value::String("TCP".to_string()),
+                serde_json::Value::String(transport),
             );
             node.insert(
                 "username".to_string(),
@@ -2631,7 +2888,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2674,7 +2931,7 @@ fn mihomo_proxy_for_params(
                         node.insert("proto".to_string(), serde_json::Value::String(proto));
                     }
                     _ => {
-                        return Err(bad_opt(name, "proto", "openvpn proto must be tcp or udp"));
+                        return Err(bad_opt("proto", "openvpn proto must be tcp or udp"));
                     }
                 }
             }
@@ -2745,7 +3002,7 @@ fn mihomo_proxy_for_params(
             // extra-core run their own process; the others have no mihomo
             // outbound type a stored row can fill).
             return Err(EngineError::UnsupportedProtocol {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 protocol: protocol.to_string(),
             });
         }
@@ -2757,7 +3014,6 @@ fn mihomo_proxy_for_params(
     for key in params.keys() {
         if !MIHOMO_CONSUMED_KEYS.contains(&key.as_str()) && suggest_param_key(key).is_none() {
             return Err(bad_opt(
-                name,
                 key,
                 &format!("\"{key}\" has no mihomo mapping on {protocol}"),
             ));
@@ -3706,14 +3962,24 @@ const KNOWN_PARAM_KEYS: &[&str] = &[
     "host",
     "headers",
     "header_type",
+    "headertype",
     "service_name",
     "servicename",
     "flow",
+    "packet_encoding",
+    "packetencoding",
     "public_key",
     "short_id",
     "reality",
     "ech",
     "utls",
+    "cert_pinning",
+    "disable_sni",
+    "support-x25519mlkem768",
+    "ed",
+    "eh",
+    "udp_over_tcp",
+    "udp_over_tcp_version",
     "obfs",
     "obfs_host",
     "obfs_mode",
@@ -8477,7 +8743,7 @@ Active Connections\r
             "trojan",
             vec![
                 ("password", json!("pw")),
-                ("servername", json!("example.com")),
+                ("sni", json!("example.com")),
                 ("skip-cert-verify", json!(true)),
             ],
         ),
@@ -8577,7 +8843,7 @@ Active Connections\r
             json!({"server": "198.51.100.9", "server_port": 443, "password": "pw",
                    "sni": "example.com"}),
             "anytls",
-            vec![("password", json!("pw")), ("servername", json!("example.com"))],
+            vec![("password", json!("pw")), ("sni", json!("example.com"))],
         ),
         (
             "ssh",
@@ -9115,5 +9381,290 @@ Active Connections\r
         backend
             .check_config(&generated.json)
             .unwrap_or_else(|error| panic!("LIVE chain: mihomo -t refuses it: {error}"));
+    }
+
+    #[test]
+    fn vmess_header_type_none_http_and_incompatible_networks() {
+        let none_row = fixture(
+            "vm-none",
+            "VMess None",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "alter_id": "0", "security": "auto", "tls": true, "sni": "example.com",
+                   "network": "tcp", "header_type": "none", "skip-cert-verify": true}),
+            "127.0.0.1",
+            21701,
+        );
+        let plan = validate_activation(std::slice::from_ref(&none_row))
+            .expect("vmess header_type=none passes validate_activation");
+        assert!(plan.warnings.is_empty(), "no warnings: {:?}", plan.warnings);
+        let generated = generate(std::slice::from_ref(&none_row))
+            .expect("vmess header_type=none generates cleanly");
+        let node = &generated.value()["proxies"][0];
+        assert!(node.get("network").is_none(), "clean TCP: {node}");
+        assert!(node.get("http-opts").is_none(), "no http-opts: {node}");
+        assert_eq!(node["skip-cert-verify"], json!(true));
+
+        let http_row = fixture(
+            "vm-http",
+            "VMess HTTP Obfs",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "alter_id": "0", "security": "auto", "network": "tcp",
+                   "header_type": "http", "host": "cdn.example.com", "path": "/req"}),
+            "127.0.0.1",
+            21702,
+        );
+        let generated = generate(std::slice::from_ref(&http_row))
+            .expect("vmess header_type=http promotes to network=http");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("http"));
+        assert_eq!(
+            node["http-opts"],
+            json!({"path": ["/req"], "headers": {"Host": ["cdn.example.com"]}})
+        );
+
+        for net in ["ws", "grpc", "kcp", "quic"] {
+            let bad = fixture(
+                &format!("vm-bad-{net}"),
+                "VMess Bad Header",
+                "vmess",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                       "network": net, "header_type": "http"}),
+                "127.0.0.1",
+                21703,
+            );
+            let err = generate(std::slice::from_ref(&bad))
+                .expect_err("header_type=http on non-tcp network must fail loudly");
+            let text = err.to_string();
+            assert!(
+                text.contains("VMess Bad Header") && !text.contains("out-vm-bad-"),
+                "diagnostic names display_name, not out-<id>: {text}"
+            );
+            assert!(
+                text.contains("header_type") && text.contains(net),
+                "names header_type and incompatible network {net}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn h2_and_http_transports_emit_mihomo_opts_shapes() {
+        let h2_row = fixture(
+            "vm-h2",
+            "VMess H2",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "tls": true, "sni": "h2.example.com", "network": "h2",
+                   "host": "h2.example.com", "path": "/stream"}),
+            "127.0.0.1",
+            21704,
+        );
+        let generated = generate(std::slice::from_ref(&h2_row)).expect("h2 generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("h2"));
+        assert_eq!(
+            node["h2-opts"],
+            json!({"path": "/stream", "host": ["h2.example.com"]})
+        );
+        assert!(node.get("http-opts").is_none(), "h2 uses h2-opts: {node}");
+
+        let http_row = fixture(
+            "vl-http",
+            "VLESS HTTP",
+            "vless",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "tls": true, "sni": "cdn.example.com", "network": "http",
+                   "host": "cdn.example.com", "path": "/api"}),
+            "127.0.0.1",
+            21705,
+        );
+        let generated = generate(std::slice::from_ref(&http_row)).expect("http generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("http"));
+        assert_eq!(
+            node["http-opts"],
+            json!({"path": ["/api"], "headers": {"Host": ["cdn.example.com"]}})
+        );
+        assert!(
+            node["http-opts"].get("host").is_none(),
+            "http-opts uses headers.Host, not host: {node}"
+        );
+    }
+
+    #[test]
+    fn share_link_aliases_and_tracking_params_start_cleanly() {
+        let vless = crate::import::parse_link(&format!(
+            "vless://{T08_UUID}@198.51.100.9:443?security=tls&sni=example.com&packetEncoding=xudp&type=ws&ed=2048&foo=bar&remarks=x&utm_source=y#Tracked"
+        ))
+        .expect("vless share link parses");
+        let row = fixture(
+            "vl-track",
+            &vless.name,
+            &vless.protocol,
+            serde_json::from_str(&vless.params).expect("params json"),
+            "127.0.0.1",
+            21706,
+        );
+        validate_activation(std::slice::from_ref(&row))
+            .expect("tracked share link passes validate_activation");
+        let generated =
+            generate(std::slice::from_ref(&row)).expect("tracked share link generates cleanly");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["packet-encoding"], json!("xudp"));
+        assert_eq!(node["ws-opts"]["max-early-data"], json!(2048));
+        assert_eq!(
+            node["ws-opts"]["early-data-header-name"],
+            json!("Sec-WebSocket-Protocol")
+        );
+
+        let ss_uot = fixture(
+            "ss-uot",
+            "SS UoT",
+            "shadowsocks",
+            json!({"server": "198.51.100.9", "server_port": 8388,
+                   "method": "aes-128-gcm", "password": "pw", "udp_over_tcp": true}),
+            "127.0.0.1",
+            21707,
+        );
+        let generated = generate(std::slice::from_ref(&ss_uot)).expect("ss uot generates");
+        assert_eq!(generated.value()["proxies"][0]["udp-over-tcp"], json!(true));
+
+        let snell = fixture(
+            "sn-obfs",
+            "Snell Obfs",
+            "snell",
+            json!({"server": "198.51.100.9", "server_port": 8388, "psk": "secret",
+                   "version": "4", "obfs_mode": "http", "obfs_host": "cdn.example.com", "reuse": "true"}),
+            "127.0.0.1",
+            21708,
+        );
+        let generated = generate(std::slice::from_ref(&snell)).expect("snell obfs generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(
+            node["obfs-opts"],
+            json!({"mode": "http", "host": "cdn.example.com"})
+        );
+        assert_eq!(node["reuse"], json!(true));
+    }
+
+    #[test]
+    fn diagnostic_errors_always_name_display_name_not_internal_tag() {
+        let cases = [
+            (
+                "unmapped-key",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "zzz-bogus": "1"}),
+            ),
+            (
+                "bad-security",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "security": "bogus"}),
+            ),
+            (
+                "bad-network",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "network": "kcp"}),
+            ),
+            (
+                "bad-snell-version",
+                "snell",
+                json!({"server": "198.51.100.9", "server_port": 443, "psk": "pw", "version": "9"}),
+            ),
+        ];
+        for (id, protocol, params) in cases {
+            let row = fixture(id, "My Friendly Node", protocol, params, "127.0.0.1", 21709);
+            let tag = format!("out-{id}");
+            let act_err = validate_activation(std::slice::from_ref(&row))
+                .expect_err("must fail validate_activation");
+            assert!(
+                act_err.to_string().contains("My Friendly Node")
+                    && !act_err.to_string().contains(&tag),
+                "{id} validate_activation leaked internal tag: {act_err}"
+            );
+            let gen_err =
+                generate(std::slice::from_ref(&row)).expect_err("must fail generate_mihomo_config");
+            assert!(
+                gen_err.to_string().contains("My Friendly Node")
+                    && !gen_err.to_string().contains(&tag),
+                "{id} generate_mihomo_config leaked internal tag: {gen_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_link_reality_tuic_pinning_ws_ed_and_snell_v6() {
+        let sha256_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let reality = crate::import::parse_link(&format!(
+            "vless://{T08_UUID}@198.51.100.9:443?security=reality&sni=example.com&pbk=A3oRvoNAnsCtWItpFcR4nQ0VyJjEJhRq8yx6shbXSVo&sid=abcd&spx=%2F&support-x25519mlkem768=true&pcs={sha256_hex}#r"
+        ))
+        .expect("reality link parses");
+        let r_params = serde_json::from_str::<serde_json::Value>(&reality.params).expect("json");
+        assert!(r_params.get("spx").is_none(), "spx ignored at import");
+        let r_row = fixture(
+            "vl-reality",
+            &reality.name,
+            &reality.protocol,
+            r_params,
+            "127.0.0.1",
+            21720,
+        );
+        let generated = generate(std::slice::from_ref(&r_row)).expect("reality generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["reality-opts"]["support-x25519mlkem768"], json!(true));
+        assert_eq!(node["fingerprint"], json!(sha256_hex));
+
+        let embedded_ed = fixture(
+            "vl-ed",
+            "Embedded Early Data",
+            "vless",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "network": "ws", "path": "/ws?ed=2048&keep=1", "host": "cdn.example.com"}),
+            "127.0.0.1",
+            21721,
+        );
+        let generated =
+            generate(std::slice::from_ref(&embedded_ed)).expect("embedded ed generates");
+        let ws_opts = &generated.value()["proxies"][0]["ws-opts"];
+        assert_eq!(ws_opts["path"], json!("/ws?keep=1"));
+        assert_eq!(ws_opts["max-early-data"], json!(2048));
+        assert_eq!(
+            ws_opts["early-data-header-name"],
+            json!("Sec-WebSocket-Protocol")
+        );
+
+        let tuic = crate::import::parse_link(&format!(
+            "tuic://{T08_UUID}:pw@198.51.100.9:443?security=tls&sni=example.com&disable_sni=1&allow_insecure=1#t"
+        ))
+        .expect("tuic link parses");
+        let t_row = fixture(
+            "tuic-1",
+            &tuic.name,
+            &tuic.protocol,
+            serde_json::from_str(&tuic.params).expect("json"),
+            "127.0.0.1",
+            21722,
+        );
+        let generated = generate(std::slice::from_ref(&t_row)).expect("tuic generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["disable-sni"], json!(true));
+        assert_eq!(node["skip-cert-verify"], json!(true));
+        assert!(node.get("sni").is_none(), "disable_sni skips sni: {node}");
+
+        let snell_v6 = fixture(
+            "sn-v6",
+            "Snell v6",
+            "snell",
+            json!({"server": "198.51.100.9", "server_port": 443, "psk": "secret",
+                   "version": "6", "userkey": "uid-1", "reuse": "true", "mode": "unshaped"}),
+            "127.0.0.1",
+            21723,
+        );
+        let generated = generate(std::slice::from_ref(&snell_v6)).expect("snell v6 generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["version"], json!(6));
+        assert_eq!(node["userkey"], json!("uid-1"));
+        assert_eq!(node["reuse"], json!(true));
+        assert_eq!(node["mode"], json!("unshaped"));
     }
 }

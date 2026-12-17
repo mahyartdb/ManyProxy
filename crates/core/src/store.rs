@@ -1759,6 +1759,8 @@ fn fold_tls_details(
             "allowInsecure",
             "allow_insecure",
             "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
         ],
         fold.insecure,
     );
@@ -2459,6 +2461,8 @@ pub fn fold_tls_forced_into_params(params_raw: &str, fold: &TlsForcedFold) -> St
             "allowInsecure",
             "allow_insecure",
             "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
         ],
         fold.insecure,
     );
@@ -14302,6 +14306,20 @@ mod tests {
             serde_json::from_str(&cleared).expect("insecure off folds");
         assert!(cleared_value.get("allowInsecure").is_none());
         assert!(cleared_value.get("insecure").is_none());
+
+        let skip_alias = "{\"security\":\"tls\",\"skip-cert-verify\":true}";
+        let cleared_skip = fold_tls_optional_into_params(
+            skip_alias,
+            &TlsOptionalFold {
+                enable: true,
+                insecure: false,
+                ..Default::default()
+            },
+        );
+        let cleared_skip_value: serde_json::Value =
+            serde_json::from_str(&cleared_skip).expect("skip-cert-verify off folds");
+        assert!(cleared_skip_value.get("skip-cert-verify").is_none());
+        assert!(cleared_skip_value.get("insecure").is_none());
 
         let mux_on = fold_mux_into_params(
             bare,

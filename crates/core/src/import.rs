@@ -549,15 +549,53 @@ const CORE_KEYS: &[&str] = &[
     "protocol",
 ];
 
-fn insert_extras(params: &mut Params, query: &HashMap<String, String>, consumed: &[&str]) {
-    for (key, value) in query {
-        if consumed.contains(&key.as_str()) || CORE_KEYS.contains(&key.as_str()) {
+fn json_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "enabled"
+        ),
+        serde_json::Value::Number(number) => number.as_u64().is_some_and(|n| n != 0),
+        _ => false,
+    }
+}
+
+fn query_truthy(query: &HashMap<String, String>, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        query.get(*key).is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "enabled"
+            )
+        })
+    })
+}
+
+fn query_first<'a>(query: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| query.get(*key).map(String::as_str))
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// Copy only allowlisted protocol query keys into `params`. Unknown tracking or
+/// metadata query parameters on share links are ignored at import time rather
+/// than polluting `params` and breaking activation later.
+fn insert_extras(
+    params: &mut Params,
+    query: &HashMap<String, String>,
+    allowed: &[&str],
+    consumed: &[&str],
+) {
+    for key in allowed {
+        if consumed.contains(key) || CORE_KEYS.contains(key) || params.contains_key(*key) {
             continue;
         }
-        if params.contains_key(key) {
-            continue;
+        if let Some(value) = query.get(*key) {
+            if !value.trim().is_empty() {
+                insert_str(params, key, value.clone());
+            }
         }
-        insert_str(params, key, value.clone());
     }
 }
 
@@ -661,9 +699,53 @@ fn parse_vless_like(
     insert_opt(&mut params, query, "alpn");
     insert_opt(&mut params, query, "pbk");
     insert_opt(&mut params, query, "sid");
+    if let Some(value) = query_first(query, &["packet_encoding", "packetEncoding"]) {
+        insert_str(&mut params, "packet_encoding", value.to_string());
+    }
+    if let Some(value) = query_first(query, &["header_type", "headerType", "headertype"]) {
+        insert_str(&mut params, "header_type", value.to_string());
+    }
+    if let Some(value) = query_first(query, &["service_name", "serviceName", "servicename"]) {
+        insert_str(&mut params, "service_name", value.to_string());
+    }
+    if query_truthy(
+        query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if query_truthy(query, &["disable_sni", "disable-sni"]) {
+        params.insert("disable_sni".to_string(), serde_json::Value::Bool(true));
+    }
+    if query_truthy(query, &["support-x25519mlkem768", "support_x25519mlkem768"]) {
+        params.insert(
+            "support-x25519mlkem768".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if let Some(value) = query_first(
+        query,
+        &["cert_pinning", "pcs", "pinSHA256", "pinsha256", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", value.to_string());
+    }
+    if let Some(value) = query_first(query, &["ed"]) {
+        insert_str(&mut params, "ed", value.to_string());
+    }
+    if let Some(value) = query_first(query, &["eh"]) {
+        insert_str(&mut params, "eh", value.to_string());
+    }
     insert_extras(
         &mut params,
         query,
+        &["path", "host", "method", "mode", "mux"],
         &[
             "security",
             "sni",
@@ -679,6 +761,31 @@ fn parse_vless_like(
             "server",
             "server_port",
             "port",
+            "packet_encoding",
+            "packetEncoding",
+            "header_type",
+            "headerType",
+            "headertype",
+            "service_name",
+            "serviceName",
+            "servicename",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "disable_sni",
+            "disable-sni",
+            "support-x25519mlkem768",
+            "support_x25519mlkem768",
+            "cert_pinning",
+            "pcs",
+            "pinSHA256",
+            "pinsha256",
+            "hpkp",
+            "ed",
+            "eh",
         ],
     );
     Ok(ImportedConfig {
@@ -778,6 +885,19 @@ fn parse_vmess_legacy(payload: &str, fragment: &str) -> Result<ImportedConfig, I
         _ => false,
     };
     params.insert("tls".to_string(), serde_json::Value::Bool(tls_on));
+    if [
+        "skip-cert-verify",
+        "skip_cert_verify",
+        "allowInsecure",
+        "allow_insecure",
+        "allowinsecure",
+        "insecure",
+    ]
+    .iter()
+    .any(|key| obj.get(*key).is_some_and(json_truthy))
+    {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
     for key in ["sni", "fp", "alpn", "path", "host"] {
         if let Some(value) = field(obj, key) {
             if !value.trim().is_empty() {
@@ -785,9 +905,19 @@ fn parse_vmess_legacy(payload: &str, fragment: &str) -> Result<ImportedConfig, I
             }
         }
     }
-    if let Some(header) = field(obj, "type") {
+    if let Some(header) = field(obj, "type")
+        .or_else(|| field(obj, "header_type"))
+        .or_else(|| field(obj, "headerType"))
+    {
         if !header.trim().is_empty() {
             insert_str(&mut params, "header_type", header);
+        }
+    }
+    if let Some(packet_encoding) =
+        field(obj, "packet_encoding").or_else(|| field(obj, "packetEncoding"))
+    {
+        if !packet_encoding.trim().is_empty() {
+            insert_str(&mut params, "packet_encoding", packet_encoding);
         }
     }
     Ok(ImportedConfig {
@@ -870,7 +1000,25 @@ fn parse_ss_rest(rest: &str) -> Result<ImportedConfig, ImportError> {
     insert_str(&mut params, "method", method);
     insert_str(&mut params, "password", password);
     insert_opt(&mut params, &query, "plugin");
-    insert_extras(&mut params, &query, &["plugin"]);
+    if query_truthy(&query, &["udp_over_tcp", "udp-over-tcp", "uot"]) {
+        params.insert("udp_over_tcp".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(version) = query_first(&query, &["udp_over_tcp_version", "udp-over-tcp-version"]) {
+        insert_str(&mut params, "udp_over_tcp_version", version.to_string());
+    }
+    insert_extras(
+        &mut params,
+        &query,
+        &[],
+        &[
+            "plugin",
+            "udp_over_tcp",
+            "udp-over-tcp",
+            "uot",
+            "udp_over_tcp_version",
+            "udp-over-tcp-version",
+        ],
+    );
     Ok(ImportedConfig {
         name: display_name(&fragment, "shadowsocks", &host, port),
         protocol: "shadowsocks".to_string(),
@@ -897,10 +1045,61 @@ fn parse_hy2(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let mut params = base_params("hysteria2", &parts.host, port);
     insert_str(&mut params, "password", auth);
     insert_str(&mut params, "sni", sni);
+    if let Some(obfs_pw) = query_first(query, &["obfs_password", "obfs-password"]) {
+        insert_str(&mut params, "obfs_password", obfs_pw.to_string());
+    }
+    if query_truthy(
+        query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        query,
+        &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         query,
-        &["sni", "password", "server", "server_port", "port"],
+        &[
+            "obfs",
+            "alpn",
+            "up",
+            "down",
+            "up_mbps",
+            "down_mbps",
+            "ports",
+            "hop_interval",
+        ],
+        &[
+            "sni",
+            "password",
+            "server",
+            "server_port",
+            "port",
+            "obfs_password",
+            "obfs-password",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "hysteria2", &parts.host, port),
@@ -955,6 +1154,7 @@ fn parse_snell(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     insert_extras(
         &mut params,
         &parts.query,
+        &[],
         &[
             "psk",
             "version",
@@ -1017,6 +1217,7 @@ fn parse_shadowtls(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     insert_extras(
         &mut params,
         &parts.query,
+        &[],
         &[
             "version",
             "password",
@@ -1063,10 +1264,21 @@ fn parse_mieru(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let mut params = base_params("mieru", &parts.host, port);
     insert_str(&mut params, "username", username);
     insert_str(&mut params, "password", password);
+    if let Some(transport) = query_first(&parts.query, &["transport"]) {
+        insert_str(&mut params, "transport", transport.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
-        &["username", "password", "server", "server_port", "port"],
+        &["multiplexing", "handshake-mode", "traffic-pattern"],
+        &[
+            "username",
+            "password",
+            "transport",
+            "server",
+            "server_port",
+            "port",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "mieru", &parts.host, port),
@@ -1100,6 +1312,7 @@ fn parse_juicity(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     insert_extras(
         &mut params,
         &parts.query,
+        &[],
         &["uuid", "password", "server", "server_port", "port"],
     );
     Ok(ImportedConfig {
@@ -1131,10 +1344,47 @@ fn parse_trusttunnel(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let mut params = base_params("trusttunnel", &parts.host, port);
     insert_str(&mut params, "username", username);
     insert_str(&mut params, "password", password);
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        &parts.query,
+        &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
-        &["username", "password", "server", "server_port", "port"],
+        &["sni", "peer", "alpn", "fp"],
+        &[
+            "username",
+            "password",
+            "server",
+            "server_port",
+            "port",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "trusttunnel", &parts.host, port),
@@ -1224,7 +1474,12 @@ fn parse_hy1(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let port = require_port(parts.port_text.as_deref())?;
     let mut params = base_params("hysteria", &parts.host, port);
     insert_str(&mut params, "auth", auth);
-    for (alias, field) in [("upmbps", "up"), ("downmbps", "down")] {
+    for (alias, field) in [
+        ("upmbps", "up"),
+        ("up_mbps", "up"),
+        ("downmbps", "down"),
+        ("down_mbps", "down"),
+    ] {
         if !parts.query.contains_key(field) {
             if let Some(value) = parts
                 .query
@@ -1235,16 +1490,49 @@ fn parse_hy1(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
             }
         }
     }
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        &parts.query,
+        &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
+        &["peer", "sni", "alpn", "obfs", "up", "down"],
         &[
             "auth",
             "server",
             "server_port",
             "port",
             "upmbps",
+            "up_mbps",
             "downmbps",
+            "down_mbps",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
         ],
     );
     Ok(ImportedConfig {
@@ -1276,10 +1564,58 @@ fn parse_tuic(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let mut params = base_params("tuic", &parts.host, port);
     insert_str(&mut params, "uuid", uuid);
     insert_str(&mut params, "password", password);
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if query_truthy(&parts.query, &["disable_sni", "disable-sni"]) {
+        params.insert("disable_sni".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        &parts.query,
+        &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
-        &["uuid", "password", "server", "server_port", "port"],
+        &[
+            "sni",
+            "alpn",
+            "congestion_control",
+            "udp_relay_mode",
+            "udp_over_stream",
+        ],
+        &[
+            "uuid",
+            "password",
+            "server",
+            "server_port",
+            "port",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "disable_sni",
+            "disable-sni",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "tuic", &parts.host, port),
@@ -1314,9 +1650,71 @@ fn parse_wg_like(protocol: &str, parts: &UriParts) -> Result<ImportedConfig, Imp
     let mut params = base_params(protocol, &parts.host, port);
     insert_str(&mut params, "private_key", private_key);
     insert_str(&mut params, "public_key", public_key);
+    if let Some(allowed) = query_first(query, &["allowed_ips", "allowedips"]) {
+        insert_str(&mut params, "allowed_ips", allowed.to_string());
+    }
+    if let Some(keepalive) = query_first(
+        query,
+        &[
+            "persistent_keepalive",
+            "persistent_keepalive_interval",
+            "keepalive",
+        ],
+    ) {
+        insert_str(&mut params, "persistent_keepalive", keepalive.to_string());
+    }
+    if let Some(psk) = query_first(query, &["pre_shared_key", "preshared_key", "presharedkey"]) {
+        insert_str(&mut params, "pre_shared_key", psk.to_string());
+    }
+    if let Some(local_addr) = query_first(query, &["address", "local_address"]) {
+        insert_str(&mut params, "address", local_addr.to_string());
+    }
+    const CONF_AWG_URI_MAP: &[(&str, &str)] = &[
+        ("headerprotectionkey", "HeaderProtectionKey"),
+        ("contentpaddingaddition", "ContentPaddingAddition"),
+        ("rekeyaftertime", "RekeyAfterTime"),
+        ("rekeytimeout", "RekeyTimeout"),
+        ("rejectaftertime", "RejectAfterTime"),
+        ("keepalivetimeout", "KeepaliveTimeout"),
+        ("maxhandshakeattempts", "MaxHandshakeAttempts"),
+        ("randomtrailers", "RandomTrailers"),
+        ("disablecookies", "DisableCookies"),
+    ];
+    if protocol == "amneziawg" {
+        for (src, dst) in CONF_AWG_URI_MAP {
+            if let Some((_, value)) = query.iter().find(|(k, _)| k.eq_ignore_ascii_case(src)) {
+                if !value.trim().is_empty() && !params.contains_key(*dst) {
+                    insert_str(&mut params, dst, value.clone());
+                }
+            }
+        }
+    }
     insert_extras(
         &mut params,
         query,
+        &[
+            "mtu",
+            "reserved",
+            "workers",
+            "dns",
+            "awg_version",
+            "jc",
+            "jmin",
+            "jmax",
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "i1",
+            "i2",
+            "i3",
+            "i4",
+            "i5",
+        ],
         &[
             "publickey",
             "private_key",
@@ -1325,6 +1723,16 @@ fn parse_wg_like(protocol: &str, parts: &UriParts) -> Result<ImportedConfig, Imp
             "server",
             "server_port",
             "port",
+            "allowed_ips",
+            "allowedips",
+            "persistent_keepalive",
+            "persistent_keepalive_interval",
+            "keepalive",
+            "pre_shared_key",
+            "preshared_key",
+            "presharedkey",
+            "address",
+            "local_address",
         ],
     );
     Ok(ImportedConfig {
@@ -1394,9 +1802,39 @@ fn parse_socks_like(
     if protocol == "https" {
         insert_str(&mut params, "security", "tls".to_string());
     }
+    if matches!(protocol, "socks" | "https") {
+        if query_truthy(
+            &parts.query,
+            &[
+                "insecure",
+                "allowInsecure",
+                "allow_insecure",
+                "allowinsecure",
+                "skip-cert-verify",
+                "skip_cert_verify",
+            ],
+        ) {
+            params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+        }
+        if query_truthy(&parts.query, &["disable_sni", "disable-sni"]) {
+            params.insert("disable_sni".to_string(), serde_json::Value::Bool(true));
+        }
+        if let Some(cert_pin) = query_first(
+            &parts.query,
+            &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+        ) {
+            insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+        }
+    }
+    let allowed: &[&str] = match protocol {
+        "socks" => &["sni", "peer"],
+        "https" => &["sni", "peer", "alpn", "fp"],
+        _ => &[],
+    };
     insert_extras(
         &mut params,
         &parts.query,
+        allowed,
         &[
             "username",
             "password",
@@ -1404,6 +1842,19 @@ fn parse_socks_like(
             "server_port",
             "port",
             "version",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "disable_sni",
+            "disable-sni",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
         ],
     );
     Ok(ImportedConfig {
@@ -1424,10 +1875,46 @@ fn parse_anytls(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let port = require_port(parts.port_text.as_deref())?;
     let mut params = base_params("anytls", &parts.host, port);
     insert_str(&mut params, "password", password);
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        &parts.query,
+        &["cert_pinning", "hpkp", "pinSHA256", "pinsha256", "pcs"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
-        &["password", "server", "server_port", "port"],
+        &["sni", "peer", "alpn", "fp"],
+        &[
+            "password",
+            "server",
+            "server_port",
+            "port",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "cert_pinning",
+            "hpkp",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "anytls", &parts.host, port),
@@ -1458,10 +1945,47 @@ fn parse_naive(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     let mut params = base_params("naive", &parts.host, port);
     insert_str(&mut params, "username", username);
     insert_str(&mut params, "password", password);
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(cert_pin) = query_first(
+        &parts.query,
+        &["cert_pinning", "pinSHA256", "pinsha256", "pcs", "hpkp"],
+    ) {
+        insert_str(&mut params, "cert_pinning", cert_pin.to_string());
+    }
     insert_extras(
         &mut params,
         &parts.query,
-        &["username", "password", "server", "server_port", "port"],
+        &["sni", "peer", "alpn"],
+        &[
+            "username",
+            "password",
+            "server",
+            "server_port",
+            "port",
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "cert_pinning",
+            "pinSHA256",
+            "pinsha256",
+            "pcs",
+            "hpkp",
+        ],
     );
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "naive", &parts.host, port),
@@ -1518,6 +2042,7 @@ fn parse_ssh(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     insert_extras(
         &mut params,
         &parts.query,
+        &["private_key_pass"],
         &[
             "user",
             "username",
@@ -1551,6 +2076,7 @@ fn parse_noise(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     insert_extras(
         &mut params,
         &parts.query,
+        &[],
         &["password", "key", "server", "server_port", "port"],
     );
     Ok(ImportedConfig {
@@ -3875,6 +4401,12 @@ fn import_clash_proxies(content: &str) -> BatchResult {
                     "public-key" => "public_key",
                     "allowed-ips" => "allowed_ips",
                     "skip-cert-verify" => "allowInsecure",
+                    "packet-encoding" => "packet_encoding",
+                    "obfs-password" => "obfs_password",
+                    "congestion-controller" => "congestion_control",
+                    "udp-relay-mode" => "udp_relay_mode",
+                    "disable-sni" => "disable_sni",
+                    "fingerprint" => "cert_pinning",
                     _ => key,
                 };
                 if key == "tls" {
@@ -6515,15 +7047,26 @@ mod tests {
             "system keys dropped: {params}"
         );
 
-        let uri = parse_link("wireguard://cHJpdmF0ZWtleQ@203.0.113.1:51820?publickey=cHVia2V5&address=10.0.0.2%2F32&dns=1.1.1.1&mtu=1420&allowedips=0.0.0.0%2F0&reserved=1%2C2%2C3&fwmark=100#u")
+        let uri = parse_link("wireguard://cHJpdmF0ZWtleQ@203.0.113.1:51820?publickey=cHVia2V5&address=10.0.0.2%2F32&dns=1.1.1.1&mtu=1420&allowedips=0.0.0.0%2F0&keepalive=25&reserved=1%2C2%2C3&fwmark=100#u")
             .expect("uri parses");
         let uri_params = params_of(&uri);
-        for key in ["address", "dns", "mtu", "reserved", "fwmark"] {
+        for key in [
+            "address",
+            "dns",
+            "mtu",
+            "allowed_ips",
+            "persistent_keepalive",
+            "reserved",
+        ] {
             assert!(
                 uri_params.get(key).is_some(),
                 "uri key {key} survives: {uri_params}"
             );
         }
+        assert!(
+            uri_params.get("fwmark").is_none(),
+            "client system fwmark dropped on URI too: {uri_params}"
+        );
     }
 
     #[test]
@@ -7565,5 +8108,43 @@ mod tests {
         let remark = parse_link(&format!("vless://{UUID}@a.example.com:443#bad%FFname"))
             .expect("non-host percent-decoding stays tolerant");
         assert!(remark.name.contains("bad"), "got {}", remark.name);
+    }
+
+    #[test]
+    fn vmess_legacy_skip_cert_verify_and_header_type_import_and_generate() {
+        for flag in [serde_json::json!(true), serde_json::json!("true")] {
+            let json = serde_json::json!({
+                "v": "2", "ps": "vmess-skip", "add": "198.51.100.9", "port": "443",
+                "id": UUID, "aid": "0", "scy": "auto", "net": "tcp",
+                "type": "none", "tls": "tls", "skip-cert-verify": flag
+            });
+            let config = parse_link(&format!("vmess://{}", b64(&json.to_string())))
+                .expect("legacy vmess with skip-cert-verify parses");
+            assert_eq!(params_of(&config)["insecure"], serde_json::json!(true));
+            let row = row_of(&config, 21710);
+            let generated = crate::engine::generate_mihomo_config(std::slice::from_ref(&row))
+                .expect("legacy vmess generates cleanly");
+            let node = &generated.value()["proxies"][0];
+            assert_eq!(node["skip-cert-verify"], serde_json::json!(true));
+            assert_eq!(node["tls"], serde_json::json!(true));
+            assert!(node.get("network").is_none());
+        }
+
+        let http_obfs = serde_json::json!({
+            "v": "2", "ps": "vmess-http", "add": "198.51.100.9", "port": "80",
+            "id": UUID, "aid": "0", "scy": "auto", "net": "tcp",
+            "type": "http", "host": "cdn.example.com", "path": "/api", "tls": ""
+        });
+        let config = parse_link(&format!("vmess://{}", b64(&http_obfs.to_string())))
+            .expect("legacy vmess http obfs parses");
+        let generated =
+            crate::engine::generate_mihomo_config(std::slice::from_ref(&row_of(&config, 21711)))
+                .expect("legacy vmess http obfs generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], serde_json::json!("http"));
+        assert_eq!(
+            node["http-opts"],
+            serde_json::json!({"path": ["/api"], "headers": {"Host": ["cdn.example.com"]}})
+        );
     }
 }
