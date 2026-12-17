@@ -141,6 +141,14 @@ enum Job {
         /// can tell a verdict a later Start or Stop outran.
         generations: HashMap<String, u64>,
     },
+    /// One row's health probe. The row menu's Test: it runs beside a
+    /// `test_all`'s state instead of owning it, so it never touches
+    /// `stop_tests` (a `Stop testing` pressed for the batch must not stop a
+    /// probe the row asked for alone).
+    Test {
+        id: String,
+        generation: u64,
+    },
     SaveLayout {
         layout: ColumnLayout,
     },
@@ -437,6 +445,14 @@ enum Msg {
     },
     /// The probe batch was asked to stop.
     TestsStopped,
+    /// One row's probe came back: the verdict and history for the row menu's
+    /// Test, fenced by the generation it was sent with.
+    Tested {
+        id: String,
+        generation: u64,
+        result: Result<RowHealth, String>,
+        history: Vec<HealthHistoryEntry>,
+    },
     /// One new config landed, or the store refused it.
     Added {
         result: Result<ProxyConfig, StoreError>,
@@ -772,6 +788,71 @@ impl Worker {
                 ids,
                 generations,
             } => self.batch(verb, ids, generations),
+            Job::Test { id, generation } => {
+                let now = manyproxy_core::now_unix();
+                // The lone probe runs core's non-stoppable path: it never
+                // reads `stop_tests`, so `Stop testing` aimed at a batch
+                // cannot stop it, and a stop aimed at it cannot stop a batch.
+                let open = |library: &mut Option<Result<Store, String>>| {
+                    library
+                        .get_or_insert_with(|| {
+                            Store::open_file(&Store::default_path())
+                                .map_err(|error| error.to_string())
+                        })
+                        .as_mut()
+                        .map_err(|error| error.clone())
+                        .and_then(|store| store.list().map_err(|error| error.to_string()))
+                };
+                let result = match open(&mut self.library) {
+                    Err(error) => Err(error),
+                    Ok(rows) => match rows.iter().find(|row| row.id == id) {
+                        None => Err(t!("notice.probe.no-answer").to_owned()),
+                        Some(config) => {
+                            let test_url = self
+                                .store_mut()
+                                .ok()
+                                .and_then(|store| store.test_url())
+                                .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
+                            let outcomes = manyproxy_core::test_all(
+                                std::slice::from_ref(config),
+                                &test_url,
+                                self.prober().as_ref(),
+                            );
+                            for outcome in &outcomes {
+                                self.health.record_outcome(outcome);
+                            }
+                            // A store that refuses the history keeps this
+                            // session's verdict: the probe did run.
+                            let snapshots: Vec<HealthSnapshot> = outcomes
+                                .iter()
+                                .map(|outcome| HealthSnapshot {
+                                    config_id: outcome.sample.config_id.clone(),
+                                    at: outcome.sample.at,
+                                    kind: outcome.sample.kind.as_str().to_owned(),
+                                    latency_ms: outcome.sample.latency_ms,
+                                    error: outcome.sample.error.clone(),
+                                })
+                                .collect();
+                            if let Ok(store) = self.store_mut() {
+                                let _ = store.save_health_snapshots(&snapshots);
+                            }
+                            Ok(self.health.status(&id))
+                        }
+                    },
+                };
+                let since = now.saturating_sub(90 * 86_400);
+                let history = self
+                    .store_mut()
+                    .ok()
+                    .and_then(|store| store.load_health_history(&id, Some(since)).ok())
+                    .unwrap_or_default();
+                Msg::Tested {
+                    id,
+                    generation,
+                    result,
+                    history,
+                }
+            }
             Job::Start { config, generation } => {
                 let result = self.engine.start_one_confirmed(&config);
                 // A port another program holds has a way out only if a free
@@ -1494,6 +1575,9 @@ impl Worker {
                 .and_then(|store| store.list().map_err(|error| error.to_string()))
         };
         let (applied, failed): (Vec<String>, Vec<(String, String)>) = match verb {
+            // Delete never joins a batch: the enum carries it for the row
+            // menu alone, whose delete is a single immediate `Job::Delete`.
+            BatchVerb::Delete => (Vec::new(), Vec::new()),
             BatchVerb::Start => match open(&mut self.library) {
                 Err(error) => (
                     Vec::new(),
@@ -1550,7 +1634,7 @@ impl Worker {
                 (applied, failed)
             }
             BatchVerb::Test => {
-                let outcome = self.probe_ids(&ids, now);
+                let outcome = self.probe_ids(&ids, now, true);
                 return Msg::Batch {
                     verb,
                     applied: outcome.applied,
@@ -1583,7 +1667,11 @@ impl Worker {
 
     /// Runs URL-test probes for `ids`, records outcomes in memory and in the
     /// store, and returns fresh verdicts and history for each requested id.
-    fn probe_ids(&mut self, ids: &[String], now: i64) -> ProbeOutcome {
+    /// `stoppable` is the batch Test's `true`: it resets and reads
+    /// [`Worker::stop_tests`], so `Stop testing` ends it between rows. A
+    /// caller that owns no batch state (the background reprobe, the lone row
+    /// probe) passes `false` and leaves the shared flag alone.
+    fn probe_ids(&mut self, ids: &[String], now: i64, stoppable: bool) -> ProbeOutcome {
         let open = |library: &mut Option<Result<Store, String>>| {
             library
                 .get_or_insert_with(|| {
@@ -1610,15 +1698,21 @@ impl Worker {
                     .unwrap_or_else(|| DEFAULT_TEST_URL.to_owned());
                 // A fresh batch clears the flag a last one left, so Stop
                 // testing stops the batch it was pressed in and none after.
-                self.stop_tests
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                if stoppable {
+                    self.stop_tests
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 let prober = self.prober();
-                let outcomes = manyproxy_core::test_all_stoppable(
-                    &configs,
-                    &test_url,
-                    prober.as_ref(),
-                    &self.stop_tests,
-                );
+                let outcomes = if stoppable {
+                    manyproxy_core::test_all_stoppable(
+                        &configs,
+                        &test_url,
+                        prober.as_ref(),
+                        &self.stop_tests,
+                    )
+                } else {
+                    manyproxy_core::test_all(&configs, &test_url, prober.as_ref())
+                };
                 let mut applied = Vec::new();
                 let mut failed = Vec::new();
                 for outcome in &outcomes {
@@ -1691,7 +1785,7 @@ impl Worker {
                 history: HashMap::new(),
             };
         }
-        let outcome = self.probe_ids(&live_ids, now);
+        let outcome = self.probe_ids(&live_ids, now, false);
         Msg::Reprobed {
             health: outcome.health,
             history: outcome.history,
@@ -2623,6 +2717,19 @@ impl App {
             return;
         }
         self.batch_over(BatchVerb::Test, ids);
+    }
+
+    /// The row menu's Test: one row's probe, beside whatever `test_all` is
+    /// doing. A batch test in flight keeps its lever (`Stop testing` live,
+    /// the status line its own), so the lone probe waits rather than joining
+    /// or racing it: the same words `test_all` refuses with.
+    pub fn test_row(&mut self, id: String) {
+        if self.testing {
+            self.notice = Some(Notice::Info("A health test is already running".to_owned()));
+            return;
+        }
+        let generation = self.next_generation(&id);
+        self.send(Job::Test { id, generation });
     }
 
     /// `Stop testing`: the worker sets the flag the running probe batch reads
@@ -4826,6 +4933,46 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
         Msg::TestsStopped => {
             app.testing = false;
             app.notice = Some(Notice::Info(t!("notice.tests.stopping").to_owned()));
+            true
+        }
+        Msg::Tested {
+            id,
+            generation,
+            result,
+            history,
+        } => {
+            // A later request on the row outran this probe: its verdict is
+            // stale, exactly as a Start or Stop reply loses to its successor.
+            if app.fence.get(&id) != Some(&generation) {
+                return false;
+            }
+            match result {
+                Ok(verdict) => {
+                    let name = app
+                        .row(&id)
+                        .map_or_else(|| id.clone(), |row| row.name.clone());
+                    let summary = verdict.summary();
+                    app.health.insert(id.clone(), verdict);
+                    app.history.insert(id.clone(), history);
+                    app.notice = Some(Notice::Info(tf!(
+                        "notice.row.tested",
+                        name = name,
+                        health = summary
+                    )));
+                }
+                Err(words) => {
+                    let name = app
+                        .row(&id)
+                        .map_or_else(|| id.clone(), |row| row.name.clone());
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.row.error",
+                        name = name,
+                        error = words
+                    )));
+                }
+            }
+            _tx.instant();
+            app.sync();
             true
         }
         Msg::Added { result, lan } => {

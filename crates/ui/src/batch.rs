@@ -14,12 +14,16 @@ use manyproxy_core::{requires_lan_confirm, ProxyConfig};
 use rune::{row, text, El, PointerPress, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem};
 
-/// What a batch does to the rows it snapshotted.
+/// What a batch does to the rows it snapshotted. `Delete` never joins a
+/// batch: it exists for the row menu, whose single delete is immediate with
+/// Undo, and `batch`/`batch_over` refuse it rather than inventing a bulk
+/// destructive path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchVerb {
     Start,
     Stop,
     Test,
+    Delete,
 }
 
 impl BatchVerb {
@@ -29,6 +33,7 @@ impl BatchVerb {
             BatchVerb::Start => t!("batch.verb.start"),
             BatchVerb::Stop => t!("batch.verb.stop"),
             BatchVerb::Test => t!("batch.verb.test"),
+            BatchVerb::Delete => t!("verb.delete.name"),
         }
     }
 
@@ -39,6 +44,7 @@ impl BatchVerb {
             BatchVerb::Start => "start",
             BatchVerb::Stop => "stop",
             BatchVerb::Test => "test",
+            BatchVerb::Delete => "delete",
         }
     }
 
@@ -48,6 +54,7 @@ impl BatchVerb {
             BatchVerb::Start => t!("batch.reported.start"),
             BatchVerb::Stop => t!("batch.reported.stop"),
             BatchVerb::Test => t!("batch.reported.test"),
+            BatchVerb::Delete => t!("verb.delete.name"),
         }
     }
 }
@@ -111,6 +118,9 @@ impl App {
                 .collect(),
             BatchVerb::Stop => self.selected_ids().into_iter().filter(serving).collect(),
             BatchVerb::Test => self.selected_ids(),
+            // Delete never joins a batch: the enum carries it for the row
+            // menu alone, whose delete is a single immediate `Job::Delete`.
+            BatchVerb::Delete => Vec::new(),
         };
         self.batch_over(verb, ids);
     }
@@ -365,14 +375,68 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
                 app.row_action(id.clone(), verb);
             })
     };
+    // The menu's shortcut is the verb table's chord, read from it like every
+    // drawn chord. A verb with no chord binds none.
+    let with_shortcut = |item: MenuItem, verb_id: &str| match crate::verbs::VERBS
+        .iter()
+        .find(|verb| verb.id == verb_id)
+        .and_then(|verb| verb.parsed())
+    {
+        Some(chord) => item.shortcut(chord.label()),
+        None => item,
+    };
+    let delete = {
+        let id = id.to_owned();
+        MenuItem::new(t!("verb.delete.name"))
+            .key(format!("row-menu-{id}-delete"))
+            .on_select(move |app: &mut App| {
+                app.row_menu = None;
+                app.row_action(id.clone(), BatchVerb::Delete);
+            })
+    };
+    let edit = {
+        let id = id.to_owned();
+        MenuItem::new(t!("verb.edit-endpoint.name"))
+            .key(format!("row-menu-{id}-edit"))
+            .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
+                app.row_menu = None;
+                app.open_editor_for(&id, crate::EditorKind::Endpoint, tx);
+            })
+    };
+    let test = {
+        let id = id.to_owned();
+        MenuItem::new(BatchVerb::Test.word())
+            .key(format!("row-menu-{id}-test"))
+            .on_select(move |app: &mut App| {
+                app.row_menu = None;
+                app.row_action(id.clone(), BatchVerb::Test);
+            })
+    };
+    // The kit glyphs what it has: the lever's play triangle and the copy
+    // mark. Missing kit feature: a stop square, a pencil and a trash in
+    // `Glyphs`; those items keep their labels alone rather than invent art.
+    let lever = if app.running.contains(id) {
+        item(verb)
+    } else {
+        item(verb).icon(kit.glyph.triangle_right)
+    };
     Menu::new(format!("row-menu-{id}"))
         .label(t!("batch.row.actions"))
-        .item(item(verb))
-        .item(copy("SOCKS", 0))
-        .item(copy("HTTP", 1))
-        .item(both)
+        .item(lever)
+        .item(test)
+        .separator_keyed("sep-serve")
+        .item(with_shortcut(edit, "edit-endpoint"))
         .item(preset)
         .item(move_to_group)
+        .separator_keyed("sep-edit")
+        .item(with_shortcut(
+            copy("SOCKS", 0).icon(kit.glyph.copy),
+            "copy-socks",
+        ))
+        .item(copy("HTTP", 1))
+        .item(both)
+        .separator_keyed("sep-copy")
+        .item(with_shortcut(delete.danger(true), "delete"))
         .open(true)
         .at(point.x, point.y)
         .on_close(|app: &mut App| app.row_menu = None)
@@ -413,8 +477,9 @@ impl App {
         });
     }
 
-    /// One row's Start or Stop: the same path the single Start button takes,
-    /// so a LAN bind still asks first and the fence still applies.
+    /// One row's verb from its menu or its reserve: the same path the
+    /// matching single-row surface takes, so a LAN bind still asks first and
+    /// the fence still applies.
     pub fn row_action(&mut self, id: String, verb: BatchVerb) {
         let Some(config) = self.row(&id).cloned() else {
             return;
@@ -425,7 +490,8 @@ impl App {
                 self.confirm = Some(Confirm::One { config });
             }
             BatchVerb::Start => self.start(config),
-            BatchVerb::Test => {}
+            BatchVerb::Test => self.test_row(id),
+            BatchVerb::Delete => self.delete_rows(vec![id]),
         }
     }
 }

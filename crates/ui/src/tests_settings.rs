@@ -1690,11 +1690,14 @@ fn the_palette_is_complete() {
     };
     let expected = [
         lever,
+        "Test",
+        "Edit endpoint",
+        "Routing preset\u{2026}",
+        "Move to group\u{2026}",
         "Copy SOCKS URL",
         "Copy HTTP URL",
         "Copy both",
-        "Routing preset\u{2026}",
-        "Move to group\u{2026}",
+        "Delete",
     ];
     assert_eq!(
         menu, expected,
@@ -1702,15 +1705,19 @@ fn the_palette_is_complete() {
     );
     // The menu's own words for the table's verbs.
     let menu_to_verb = [
+        ("Test", "test"),
+        ("Edit endpoint", "edit-endpoint"),
         ("Copy SOCKS URL", "copy-socks"),
         ("Copy HTTP URL", "copy-http"),
         ("Copy both", "copy-both"),
         ("Routing preset\u{2026}", "routing-preset"),
         ("Move to group\u{2026}", "move-to-group"),
+        ("Delete", "delete"),
     ];
     for item in &menu {
         // The lever is `start` or `stop` by the row's state; the rest are
-        // row verbs the table has under the menu's own words.
+        // row verbs the table has under the menu's own words. Separators
+        // render as rules and carry no label, so they are not in `menu`.
         let id = if item == lever {
             Some(if lever == "Stop" { "stop" } else { "start" })
         } else {

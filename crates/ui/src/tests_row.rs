@@ -366,21 +366,30 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
         items,
         [
             "Start",
+            "Test",
+            "|",
+            "Edit endpoint",
+            "Routing preset\u{2026}",
+            "Move to group\u{2026}",
+            "|",
             "Copy SOCKS URL",
             "Copy HTTP URL",
             "Copy both",
-            "Routing preset\u{2026}",
-            "Move to group\u{2026}",
+            "|",
+            "Delete",
         ],
-        "every verb that exists, in the contract's order"
+        "every verb that exists, in the contract's order, grouped by rules"
     );
     // Nothing is shown disabled: the kit drops a disabled item's handler.
     for key in [
         format!("row-menu-{third}-start"),
+        format!("row-menu-{third}-test"),
+        format!("row-menu-{third}-edit"),
         format!("row-menu-{third}-copy-0"),
         format!("row-menu-{third}-copy-1"),
         format!("row-menu-{third}-copy-both"),
         format!("row-menu-{third}-preset"),
+        format!("row-menu-{third}-delete"),
     ] {
         let node = a11y_node(&h.rt, &key);
         assert!(
@@ -388,6 +397,24 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
             "{key} is never disabled: {node}"
         );
     }
+    // Delete is the destructive one: its label takes the danger ink, as the
+    // kit's item render paints `c.danger.fg` on the label text. The item's
+    // own key scopes it to this menu.
+    let label =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("label")
+                    && e.text.as_deref() == Some("Delete")
+                    && e.path.contains(&format!("row-menu-{third}-delete"))
+            })
+            .expect("the Delete item's label");
+    assert_eq!(
+        label.text_color,
+        Some(base_kit(true).c.danger.fg),
+        "the Delete item wears the danger ink"
+    );
 
     // Picking the HTTP copy puts that URL on the clipboard and closes the menu.
     let board = rune::clipboard::memory();
@@ -452,11 +479,17 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
         items,
         [
             "Start",
+            "Test",
+            "|",
+            "Edit endpoint",
+            "Routing preset\u{2026}",
+            "Move to group\u{2026}",
+            "|",
             "Copy SOCKS URL",
             "Copy HTTP URL",
             "Copy both",
-            "Routing preset\u{2026}",
-            "Move to group\u{2026}",
+            "|",
+            "Delete",
         ],
         "the same verbs the single-row menu carries, no plural surface"
     );
@@ -497,8 +530,8 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
         );
     }
     assert!(
-        menu_items(&h.rt).len() == 6,
-        "the menu is open with its verbs"
+        menu_items(&h.rt).len() == 12,
+        "the menu is open with its verbs: 9 items and 3 separators"
     );
 
     // Invoking a menu verb acts on the clicked row alone: Start sends one
@@ -621,11 +654,17 @@ fn the_reserve_shows_on_keyboard_focus() {
         menu_items(&h.rt),
         [
             "Start",
+            "Test",
+            "|",
+            "Edit endpoint",
+            "Routing preset\u{2026}",
+            "Move to group\u{2026}",
+            "|",
             "Copy SOCKS URL",
             "Copy HTTP URL",
             "Copy both",
-            "Routing preset\u{2026}",
-            "Move to group\u{2026}",
+            "|",
+            "Delete",
         ],
         "the Menu key opens the row's menu"
     );
@@ -1258,4 +1297,163 @@ fn moving_to_the_row_s_own_group_changes_nothing() {
         h.rt.state.toasts.is_empty(),
         "nothing was said: nothing happened"
     );
+}
+
+/// The row menu's Test: the probe runs for that row alone, its verdict
+/// lands, and a press while a batch test runs is refused in words and sends
+/// nothing.
+#[test]
+fn right_click_menu_offers_test_and_the_row_tests_alone() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    let rows = h.rt.state.rows.clone();
+    let (london, york) = (rows[2].id.clone(), rows[3].id.clone());
+
+    // A stopped row: the menu offers Test, and the pick sends the row's own
+    // job, fenced and alone.
+    let (x, y) = h.rt.find(&format!("row-{london}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    assert!(
+        h.rt.elements()
+            .iter()
+            .any(|e| !e.exiting
+                && e.key.as_deref() == Some(format!("row-menu-{london}-test").as_str())),
+        "the menu offers Test"
+    );
+    h.click(&format!("row-menu-{london}-test"));
+    let job = h.jobs.try_recv().expect("the pick sends one job");
+    let Job::Test { ref id, generation } = job else {
+        panic!("the pick is the row's Test job");
+    };
+    assert_eq!(id, &london, "the probe is the clicked row's alone");
+    assert_eq!(
+        h.rt.state.fence.get(&london),
+        Some(&generation),
+        "the reply is fenced by the row's generation"
+    );
+    assert!(h.jobs.try_recv().is_err(), "no other row was probed");
+    assert!(!h.rt.state.testing, "the lone probe owns no batch state");
+
+    // The verdict lands: the health shows for that row, and no other row
+    // gained a verdict. The fake engine probes through nothing, so the
+    // store-held probe writes a dead verdict with a cause; the status line
+    // names the row and its state either way.
+    h.deliver(vec![job]);
+    let health =
+        h.rt.state
+            .health
+            .get(&london)
+            .expect("the verdict landed for the row");
+    assert!(
+        health.state != manyproxy_core::RowState::Unknown,
+        "the probe recorded a verdict: {:?}",
+        health.state
+    );
+    assert!(
+        h.rt.state
+            .health
+            .get(&york)
+            .is_none_or(|health| health.state == manyproxy_core::RowState::Unknown),
+        "and no other row was probed: york keeps no verdict"
+    );
+    let notice = match &h.rt.state.notice {
+        Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
+        None => panic!("the status line names the row's result"),
+    };
+    assert!(
+        notice.contains("London gateway"),
+        "the status line names the row: {notice}"
+    );
+
+    // While a batch test runs, the menu's Test is refused in words and
+    // sends nothing: the batch owns the probe state.
+    h.rt.update(|app, _| app.testing = true);
+    h.frame();
+    let (x, y) = h.rt.find(&format!("row-{london}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{london}-test"));
+    let notice = match &h.rt.state.notice {
+        Some(Notice::Info(text)) => text.clone(),
+        Some(Notice::Error(text)) => panic!("the refusal is an info notice: {text}"),
+        None => panic!("the refusal is an info notice: no notice"),
+    };
+    assert_eq!(
+        notice, "A health test is already running",
+        "the words the contract names"
+    );
+    assert!(h.jobs.try_recv().is_err(), "and no probe job went out");
+}
+
+/// The row menu's Delete: immediate with Undo, the same path the reserve's
+/// batch Delete takes for one row.
+#[test]
+fn right_click_menu_deletes_the_row_with_undo() {
+    let mut h = Harness::new(table_library());
+    h.load();
+    let rows = h.rt.state.rows.clone();
+    let london = rows[2].id.clone();
+    let port = rows[2].port;
+
+    let (x, y) = h.rt.find(&format!("row-{london}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{london}-delete"));
+    assert!(
+        h.rt.state.confirm.is_none(),
+        "a single-row delete is immediate"
+    );
+    h.run_jobs();
+    assert!(
+        h.rt.state.rows.iter().all(|row| row.id != london),
+        "the row is gone"
+    );
+    h.frame();
+    h.frame();
+    assert!(
+        h.rt.state.toasts.undo_held(1),
+        "the removed row waits in memory for the toast lifetime"
+    );
+    assert!(
+        h.rt.elements()
+            .into_iter()
+            .any(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Undo")),
+        "and the toast offers Undo"
+    );
+
+    // Undo puts the row back, on its own port.
+    settle(&mut h.rt, 120);
+    let action =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.role == "button"
+                    && e.label.as_deref() == Some("Undo")
+                    && e.path.contains("toast-")
+            })
+            .expect("the Undo action");
+    let (ax, ay) = (
+        action.rect[0] + action.rect[2] / 2.0,
+        action.rect[1] + action.rect[3] / 2.0,
+    );
+    h.rt.pointer_down(ax, ay);
+    h.rt.pointer_up(ax, ay);
+    h.frame();
+    h.frame();
+    let job = h.jobs.try_recv().expect("Undo reached the worker");
+    assert!(
+        matches!(job, Job::Restore { batch: 1, .. }),
+        "the undo is the row's restore"
+    );
+    h.deliver(vec![job]);
+    h.frame();
+    h.frame();
+    // Undo re-adds through `add_batch`, so the row returns under a new id,
+    // on its own port, as the dialog's delete-with-undo test asserts by name.
+    let restored =
+        h.rt.state
+            .rows
+            .iter()
+            .find(|row| row.name == "London gateway")
+            .expect("undo puts the row back");
+    assert_eq!(restored.port, port, "on its own port");
 }

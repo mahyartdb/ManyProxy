@@ -844,6 +844,7 @@
   "notice.row.error": "{{name}}: {{error}}",
   "notice.row.started": "{{name}} started",
   "notice.row.stopped": "{{name}} stopped",
+  "notice.row.tested": "{{name}}: {{health}}",
   "notice.setting.save-failed": "{{name}} was not saved: {{error}}.",
   "notice.setting.unnamed": "The setting",
   "notice.sub.add-failed": "The subscription was not added: {{error}}.",
