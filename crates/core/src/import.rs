@@ -2149,48 +2149,41 @@ fn import_wg_conf(content: &str, stem: &str) -> BatchResult {
                 "wireguard"
             };
             let mut params = base_params(protocol, &host, port);
-            insert_str(&mut params, "private_key", private_key);
-            insert_str(&mut params, "public_key", public_key);
-            for (conf_key, json_key) in [
-                ("presharedkey", "pre_shared_key"),
-                ("allowedips", "allowed_ips"),
-                ("persistentkeepalive", "persistent_keepalive"),
-                ("address", "address"),
-                ("dns", "dns"),
-                ("mtu", "mtu"),
-            ] {
-                let value = conf_value(peer, conf_key);
-                if !value.trim().is_empty() {
-                    insert_str(&mut params, json_key, value);
-                }
-            }
-            for (conf_key, json_key) in [("address", "address"), ("dns", "dns"), ("mtu", "mtu")] {
-                let value = conf_value(iface, conf_key);
-                if !value.trim().is_empty() && !params.contains_key(json_key) {
-                    insert_str(&mut params, json_key, value);
-                }
-            }
-
-            const CONF_VERBATIM: &[&str] = &[
+            // Whitelist only the params the mihomo wg/amneziawg outbound
+            // consumes. A conf also carries client-side system settings —
+            // `DNS =` names the OS resolver — and the generated document is
+            // checked for system-mutation keys, so anything the outbound does
+            // not read (DNS, Table, FwMark, SaveConfig, Up/Down hooks,
+            // ListenPort) must not reach params.
+            const CONF_PARAM_KEYS: &[&str] = &[
+                // [Interface]
+                "privatekey",
+                "address",
+                "mtu",
+                // [Peer]
+                "publickey",
+                "presharedkey",
+                "allowedips",
+                "persistentkeepalive",
                 "reserved",
-                "fwmark",
-                "fmark",
-                "fm",
-                "keepalive",
-                "keep_alive",
             ];
-            for verbatim in CONF_VERBATIM {
-                if params.contains_key(*verbatim) {
-                    continue;
-                }
-                let value = conf_value(peer, verbatim);
+            for conf_key in CONF_PARAM_KEYS {
+                let value = conf_value(peer, conf_key);
                 let value = if value.trim().is_empty() {
-                    conf_value(iface, verbatim)
+                    conf_value(iface, conf_key)
                 } else {
                     value
                 };
-                if !value.trim().is_empty() {
-                    insert_str(&mut params, verbatim, value);
+                if value.trim().is_empty() {
+                    continue;
+                }
+                match *conf_key {
+                    "privatekey" => insert_str(&mut params, "private_key", value),
+                    "publickey" => insert_str(&mut params, "public_key", value),
+                    "presharedkey" => insert_str(&mut params, "pre_shared_key", value),
+                    "allowedips" => insert_str(&mut params, "allowed_ips", value),
+                    "persistentkeepalive" => insert_str(&mut params, "persistent_keepalive", value),
+                    _ => insert_str(&mut params, conf_key, value),
                 }
             }
             if protocol == "amneziawg" {
@@ -2264,6 +2257,198 @@ fn looks_like_wg_conf(trimmed: &str) -> bool {
         }
     }
     has_section
+}
+
+/// True when the text reads as an OpenVPN client config: a `<ca>`/`<tls-auth>`
+/// inline block, or `client`/`dev tun` directives alongside a `remote` line.
+/// A `remote` line alone is not enough — a bare hostname is also a clash/JSON
+/// fragment candidate — so the directive pairs decide.
+pub fn looks_like_openvpn_conf(trimmed: &str) -> bool {
+    let mut has_remote = false;
+    let mut directive_marks = 0u8;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        let lowered = line.to_ascii_lowercase();
+        if lowered.starts_with("<ca>")
+            || lowered.starts_with("<tls-auth>")
+            || lowered.starts_with("<tls-crypt>")
+        {
+            return true;
+        }
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if lowered.starts_with("remote ") || lowered.starts_with("remote\t") {
+            has_remote = true;
+        } else if lowered == "client"
+            || lowered.starts_with("dev ")
+            || lowered.starts_with("proto ")
+            || lowered.starts_with("auth-user-pass")
+            || lowered.starts_with("cipher ")
+        {
+            directive_marks += 1;
+        }
+    }
+    has_remote && directive_marks >= 2
+}
+
+/// One `<tag> ... </tag>` inline block's body, comments stripped. OpenVPN
+/// inline blocks may carry leading indentation on every line but the delimiters.
+fn ovpn_inline_block(trimmed: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut body = String::new();
+    let mut inside = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        let lowered = line.to_ascii_lowercase();
+        if !inside {
+            if lowered == open {
+                inside = true;
+            }
+            continue;
+        }
+        if lowered == close {
+            let body = body.trim().to_string();
+            return if body.is_empty() { None } else { Some(body) };
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(line);
+    }
+    None
+}
+
+fn ovpn_directive<'a>(trimmed: &'a str, name: &str) -> Option<&'a str> {
+    let mut best: Option<&str> = None;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        let lowered = line.to_ascii_lowercase();
+        let prefix = format!("{name} ");
+        if lowered.starts_with(&prefix) {
+            best = Some(line[name.len() + 1..].trim());
+        }
+    }
+    best
+}
+
+/// The server and port from `remote host port` lines. `remote-random` and its
+/// siblings are directives, not endpoints; the last `remote` wins, matching
+/// how a client falls through its list.
+fn ovpn_remotes(trimmed: &str) -> Vec<(String, Option<String>)> {
+    let mut remotes = Vec::new();
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        let lowered = line.to_ascii_lowercase();
+        if !lowered.starts_with("remote ") && !lowered.starts_with("remote\t") {
+            continue;
+        }
+        let rest = line[6..].trim();
+        let mut parts = rest.split_whitespace();
+        let Some(host) = parts.next() else {
+            continue;
+        };
+        let port = parts.next().map(str::to_string);
+        remotes.push((host.to_string(), port));
+    }
+    remotes
+}
+
+/// Parses an OpenVPN client config into an `openvpn` row with the params
+/// mihomo's openvpn outbound reads: server/port, proto, ca (inline PEM only),
+/// cipher, data-ciphers, tls-crypt / tls-auth + key-direction, and username /
+/// password from an inline `<auth-user-pass>` block. A bare `auth-user-pass`
+/// line (credentials delivered out of band) imports with empty credentials.
+pub fn import_openvpn_conf(trimmed: &str, stem: &str) -> BatchResult {
+    let fail = |message: String| BatchResult::fail(0, ImportErrorKind::InvalidJson, message);
+    let remotes = ovpn_remotes(trimmed);
+    if remotes.is_empty() {
+        return fail("openvpn config has no `remote host port` line to serve from".to_string());
+    }
+    let (host, port_text) = remotes
+        .iter()
+        .find(|(_, port)| port.is_some())
+        .cloned()
+        .unwrap_or_else(|| (remotes[0].0.clone(), None));
+    let port = match port_text {
+        Some(text) => match parse_port(&text) {
+            Ok(port) => port,
+            Err(error) => {
+                return BatchResult {
+                    configs: Vec::new(),
+                    failures: vec![ImportFailure::new(0, format!("{stem}-p1"), error)],
+                }
+            }
+        },
+        None => 1194,
+    };
+
+    let proto = ovpn_directive(trimmed, "proto")
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "udp".to_string());
+    let proto = match proto.as_str() {
+        "tcp" | "udp" => proto,
+        other => {
+            return fail(format!(
+                "openvpn proto \"{other}\" is not one of tcp or udp"
+            ));
+        }
+    };
+
+    let Some(ca) = ovpn_inline_block(trimmed, "ca") else {
+        return fail(
+            "openvpn config names its CA outside the file (or the <ca> block is empty) — manyproxy needs an inline <ca> PEM block, mihomo refuses a ca file reference"
+                .to_string(),
+        );
+    };
+    if !ca.starts_with("-----BEGIN ") {
+        return fail(
+            "inline <ca> block is not PEM (want a -----BEGIN CERTIFICATE----- body)".to_string(),
+        );
+    }
+
+    let mut params = base_params("openvpn", &host, port);
+    insert_str(&mut params, "proto", proto);
+    insert_str(&mut params, "ca", ca);
+    if let Some(cipher) = ovpn_directive(trimmed, "cipher") {
+        insert_str(&mut params, "cipher", cipher.to_string());
+    }
+    if let Some(data_ciphers) = ovpn_directive(trimmed, "data-ciphers") {
+        insert_str(&mut params, "data_ciphers", data_ciphers.to_string());
+    }
+    if let Some(tls_crypt) = ovpn_inline_block(trimmed, "tls-crypt") {
+        insert_str(&mut params, "tls_crypt", tls_crypt);
+    }
+    if let Some(tls_auth) = ovpn_inline_block(trimmed, "tls-auth") {
+        insert_str(&mut params, "tls_auth", tls_auth);
+    }
+    if let Some(key_direction) = ovpn_directive(trimmed, "key-direction") {
+        insert_str(&mut params, "key_direction", key_direction.to_string());
+    }
+    if let Some(auth_user_pass) = ovpn_inline_block(trimmed, "auth-user-pass") {
+        let mut lines = auth_user_pass.lines();
+        if let Some(username) = lines.next().map(str::trim) {
+            insert_str(&mut params, "username", username.to_string());
+        }
+        if let Some(password) = lines.next().map(str::trim) {
+            insert_str(&mut params, "password", password.to_string());
+        }
+    }
+    if let Some(mtu) = ovpn_directive(trimmed, "tun-mtu") {
+        insert_str(&mut params, "mtu", mtu.to_string());
+    }
+
+    BatchResult {
+        configs: vec![ImportedConfig {
+            name: format!("{stem}-p1"),
+            protocol: "openvpn".to_string(),
+            params: finish(params),
+            host,
+            port,
+        }],
+        failures: Vec::new(),
+    }
 }
 
 fn file_stem(file_name: &str) -> String {
@@ -2586,7 +2771,6 @@ pub fn import_text(body: &str) -> BatchResult {
                 if has_clash_proxies(trimmed) {
                     return import_clash_proxies(trimmed);
                 }
-
                 let chunks = split_brace_aware(trimmed);
                 if chunks
                     .iter()
@@ -2626,6 +2810,9 @@ pub fn import_text(body: &str) -> BatchResult {
     }
     if looks_like_wg_conf(trimmed) {
         return import_wg_conf(trimmed, "wireguard");
+    }
+    if looks_like_openvpn_conf(trimmed) {
+        return import_openvpn_conf(trimmed, "openvpn");
     }
     if has_clash_proxies(trimmed) {
         return import_clash_proxies(trimmed);
@@ -2714,18 +2901,57 @@ pub fn import_text(body: &str) -> BatchResult {
     out
 }
 
+/// True when a dropped file's content is a kind the importer handles: share
+/// links, a WG/AWG conf, an OpenVPN config, a clash/JSON config list, or a
+/// library backup. The `.conf`/`.ovpn` extensions widen the sniff the way
+/// `import_file_content` reads them.
+pub fn file_is_importable_kind(file_name: &str, content: &str) -> bool {
+    let trimmed = strip_bom(content.trim()).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lowered = file_name.trim().to_ascii_lowercase();
+    if lowered.ends_with(".conf") && looks_like_wg_conf(trimmed) {
+        return true;
+    }
+    if lowered.ends_with(".ovpn") || looks_like_openvpn_conf(trimmed) {
+        return true;
+    }
+    if lowered.ends_with(".json") || is_library_export(trimmed) {
+        return true;
+    }
+    // Whatever import_text accepts: links, clash YAML, JSON lists.
+    // Link-shaped text (any `://` line) counts even when every line fails —
+    // the link parser's own report is the honest refusal for it. Prose is
+    // not a kind.
+    let batch = import_text(trimmed);
+    !batch.configs.is_empty() || trimmed.contains("://")
+}
+
 pub fn import_file_content(file_name: &str, content: &str) -> BatchResult {
-    if file_name.trim().to_ascii_lowercase().ends_with(".conf") {
-        let trimmed = strip_bom(content.trim()).trim();
-        if looks_like_wg_conf(trimmed) {
-            let stem = file_stem(file_name);
-            let stem = if stem.trim().is_empty() {
-                "wireguard".to_string()
-            } else {
-                stem
-            };
-            return import_wg_conf(trimmed, &stem);
-        }
+    let lowered = file_name.trim().to_ascii_lowercase();
+    let trimmed = strip_bom(content.trim()).trim();
+    if lowered.ends_with(".conf") && looks_like_wg_conf(trimmed) {
+        let stem = file_stem(file_name);
+        let stem = if stem.trim().is_empty() {
+            "wireguard".to_string()
+        } else {
+            stem
+        };
+        return import_wg_conf(trimmed, &stem);
+    }
+    // The `.ovpn` extension is a promise about the file's kind: route it to
+    // the openvpn parser even when it is broken, so the refusal names the
+    // missing openvpn piece instead of link-grammar noise.
+    let openvpn_sniffed = lowered.ends_with(".ovpn") || looks_like_openvpn_conf(trimmed);
+    if openvpn_sniffed {
+        let stem = file_stem(file_name);
+        let stem = if stem.trim().is_empty() {
+            "openvpn".to_string()
+        } else {
+            stem
+        };
+        return import_openvpn_conf(trimmed, &stem);
     }
     import_text(content)
 }
@@ -3130,6 +3356,9 @@ pub fn import_subscription_body(body: &str) -> BatchResult {
         if looks_like_wg_conf(trimmed) {
             return import_wg_conf(trimmed, "wireguard");
         }
+        if looks_like_openvpn_conf(trimmed) {
+            return import_openvpn_conf(trimmed, "openvpn");
+        }
         let has_wg_candidate = trimmed.lines().any(|raw_line| {
             let line = raw_line.trim();
             !line.is_empty() && !line.contains("://") && is_wg_section_line(line)
@@ -3140,6 +3369,9 @@ pub fn import_subscription_body(body: &str) -> BatchResult {
     }
     if looks_like_wg_conf(trimmed) {
         return import_wg_conf(trimmed, "wireguard");
+    }
+    if looks_like_openvpn_conf(trimmed) {
+        return import_openvpn_conf(trimmed, "openvpn");
     }
     if has_clash_proxies(trimmed) {
         return import_clash_proxies(trimmed);
@@ -4006,24 +4238,39 @@ mod tests {
         assert_eq!(out.configs[0].name, "home-p1");
         assert_eq!(out.configs[0].host, "203.0.113.1");
         assert_eq!(out.configs[1].host, "203.0.113.2");
-        assert_eq!(params_of(&out.configs[0])["dns"], "1.1.1.1");
+        // The conf's DNS line is a client-side system setting: it must not
+        // reach the row, or Start's no-system-mutation gate refuses it.
+        assert!(
+            params_of(&out.configs[0]).get("dns").is_none(),
+            "no dns param: {}",
+            params_of(&out.configs[0])
+        );
     }
 
     #[test]
     fn live_amneziawg_conf_imports_single_awg_row_with_junk_params() {
-        let conf = "[Interface]\nPrivateKey = +KjXeqsx9goY9hfPNQ0fS31xUtjYrVJ2KVuJnbHkZEM=\nAddress = 100.64.134.1/32\nDNS = 198.18.0.1,198.18.0.2\nJc = 5\nJmin = 30\nJmax = 1000\n\n[Peer]\nPublicKey = KgTUh3KLijVluDvNpzDCJJfrJ7EyLzYLmdHCksG4sRg=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 91.148.248.176:51820\n";
+        let conf = "[Interface]\nPrivateKey = cHJpdmF0ZWtleQK2pqWGVxc3g5Z29ZOWhmUE5RMGYwZlMzMXhVdGpZck1WS3VKYmJIa1pFTT0=\nAddress = 100.64.0.1/32\nDNS = 198.18.0.53,198.18.0.54\nJc = 5\nJmin = 30\nJmax = 1000\n\n[Peer]\nPublicKey = cHVia2V5S2dUVWgzS0xpakpsdTlEdk56RENDSkpmckpFeUx6WUxtZEhDa3NHNGNSZz0=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.8:51820\n";
         let out = import_file_content("live-awg.conf", conf);
         assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
         assert_eq!(out.configs.len(), 1, "single peer yields one row");
         let config = &out.configs[0];
         assert_eq!(config.protocol, "amneziawg");
-        assert_eq!(config.host, "91.148.248.176");
+        assert_eq!(config.host, "203.0.113.8");
         assert_eq!(config.port, 51820);
         let params = params_of(config);
         assert_eq!(params["jc"], "5");
         assert_eq!(params["jmin"], "30");
         assert_eq!(params["jmax"], "1000");
         assert_eq!(params["awg_version"], "2.0");
+        assert_eq!(
+            params["address"], "100.64.0.1/32",
+            "the interface Address feeds the outbound's local ip"
+        );
+        assert_eq!(params["allowed_ips"], "0.0.0.0/0");
+        assert!(
+            params.get("dns").is_none(),
+            "DNS is a system key and is dropped"
+        );
         for key in ["private_key", "public_key"] {
             assert!(
                 params
@@ -4069,6 +4316,256 @@ mod tests {
         assert_eq!(option["jc"], serde_json::json!(5));
         assert_eq!(option["jmin"], serde_json::json!(30));
         assert_eq!(option["jmax"], serde_json::json!(1000));
+    }
+
+    /// A Privado-shaped AmneziaWG conf: [Interface] with Address/DNS/MTU and
+    /// Jc/Jmin/Jmax obfuscation, [Peer] with AllowedIPs and Endpoint. The
+    /// generated document must pass the engine's own no-system-mutation
+    /// validation (a conf `DNS =` used to ride into params and Start failed
+    /// with `must not carry "dns"`).
+    #[test]
+    fn amneziawg_conf_with_system_keys_generates_without_mutation() {
+        let conf = "[Interface]\nPrivateKey = cHJpdmF0ZWtleQ9nb1k5aGZQTlEwZlMzMXhVdGpZck1WS3VKYmJIa1pFTT0=\nAddress = 100.64.0.2/32\nDNS = 198.18.0.53,198.18.0.54\nMTU = 1280\nJc = 5\nJmin = 30\nJmax = 70\n\n[Peer]\nPublicKey = cHVia2V5S2dUVWgzS0xpakpsdTlEdk56RENDSkpmckpFeUx6WUxtZEhDa3NHNGNSZz0=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.40:51820\n";
+        let out = import_file_content("p-test.conf", conf);
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        assert_eq!(out.configs.len(), 1);
+        let config = &out.configs[0];
+        assert_eq!(config.protocol, "amneziawg");
+        let params = params_of(config);
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "type": "amneziawg",
+                "server": "203.0.113.40",
+                "server_port": 51820,
+                "private_key": "cHJpdmF0ZWtleQ9nb1k5aGZQTlEwZlMzMXhVdGpZck1WS3VKYmJIa1pFTT0=",
+                "public_key": "cHVia2V5S2dUVWgzS0xpakpsdTlEdk56RENDSkpmckpFeUx6WUxtZEhDa3NHNGNSZz0=",
+                "address": "100.64.0.2/32",
+                "mtu": "1280",
+                "allowed_ips": "0.0.0.0/0",
+                "jc": "5", "jmin": "30", "jmax": "70",
+                "awg_version": "2.0",
+            }),
+            "params carry exactly the whitelisted outbound keys: {params}"
+        );
+
+        let row = crate::store::ProxyConfig {
+            id: "awg-system-1".to_string(),
+            name: config.name.clone(),
+            protocol: config.protocol.clone(),
+            params: config.params.clone(),
+            group: "default".to_string(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_string(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        let generated = crate::engine::generate_mihomo_config(std::slice::from_ref(&row))
+            .expect("the imported row generates");
+        let document = generated.value();
+        let proxies = document["proxies"].as_array().expect("proxies array");
+        assert_eq!(proxies[0]["type"], serde_json::json!("wireguard"));
+        assert_eq!(proxies[0]["ip"], serde_json::json!("100.64.0.2"));
+        assert_eq!(proxies[0]["mtu"], serde_json::json!(1280));
+        assert!(
+            proxies[0].get("dns").is_none(),
+            "the outbound carries no dns"
+        );
+        let activation = crate::engine::validate_activation(std::slice::from_ref(&row));
+        assert!(activation.is_ok(), "the row passes validate_activation");
+    }
+
+    /// A conf without a `DNS` line imports identically to one with it: the
+    /// whitelist never had a branch for its presence.
+    #[test]
+    fn amneziawg_conf_without_dns_line_imports_the_same() {
+        let with_dns = "[Interface]\nPrivateKey = cHJpdmF0ZWtleQ\nAddress = 100.64.0.2/32\nDNS = 198.18.0.53,198.18.0.54\n\n[Peer]\nPublicKey = cHVia2V5\nEndpoint = 203.0.113.1:51820\n";
+        let without_dns = "[Interface]\nPrivateKey = cHJpdmF0ZWtleQ\nAddress = 100.64.0.2/32\n\n[Peer]\nPublicKey = cHVia2V5\nEndpoint = 203.0.113.1:51820\n";
+        let with = import_file_content("with.conf", with_dns);
+        let without = import_file_content("without.conf", without_dns);
+        assert!(with.failures.is_empty(), "failures: {:?}", with.failures);
+        assert!(
+            without.failures.is_empty(),
+            "failures: {:?}",
+            without.failures
+        );
+        let mut with_params = params_of(&with.configs[0]);
+        with_params.as_object_mut().expect("object").remove("dns");
+        assert_eq!(
+            with_params,
+            params_of(&without.configs[0]),
+            "a DNS line changes nothing besides itself"
+        );
+    }
+
+    /// A Proton-free-shaped `.ovpn`: comment banner, `client`/`dev tun`/
+    /// `proto tcp`, three `remote` lines, inline `<auth-user-pass>` with
+    /// credentials, an inline `<ca>` PEM block and a `<tls-crypt>` static
+    /// key. Dummy values throughout.
+    const OVPN_TCP: &str = "# banner\n# contact@example.com\nglobal-comment-not-a-directive\n\nclient\ndev tun\nproto tcp\n\nremote 198.51.100.21 8443\nremote 198.51.100.21 7770\nremote 198.51.100.21 443\n\nremote-random\nresolv-retry infinite\nnobind\n\ncipher AES-256-GCM\n\ntun-mtu 1500\n\nremote-cert-tls server\n<auth-user-pass>\novpn-user\novpn-pass\n</auth-user-pass>\n\n<ca>\n-----BEGIN CERTIFICATE-----\nTUlJRk5UQ0NB\ndummy-ca-body-line\n-----END CERTIFICATE-----\n</ca>\n\n<tls-crypt>\n-----BEGIN OpenVPN Static key V1-----\n6acef03f62675b4b1bbd03e53b187727\n-----END OpenVPN Static key V1-----\n</tls-crypt>\n";
+
+    #[test]
+    fn openvpn_tcp_file_imports_with_inline_ca() {
+        let out = import_file_content("us-free-5.protonvpn.tcp.ovpn", OVPN_TCP);
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        assert_eq!(out.configs.len(), 1, "one ovpn file, one row");
+        let config = &out.configs[0];
+        assert_eq!(config.protocol, "openvpn");
+        assert_eq!(config.host, "198.51.100.21");
+        assert_eq!(config.port, 8443, "the first remote with a port wins");
+        assert_eq!(config.name, "us-free-5.protonvpn.tcp-p1");
+        let params = params_of(config);
+        assert_eq!(params["type"], "openvpn");
+        assert_eq!(params["proto"], "tcp");
+        assert_eq!(params["cipher"], "AES-256-GCM");
+        assert_eq!(params["username"], "ovpn-user");
+        assert_eq!(params["password"], "ovpn-pass");
+        assert_eq!(params["mtu"], "1500");
+        let ca = params["ca"].as_str().expect("ca is a string");
+        assert!(
+            ca.starts_with("-----BEGIN CERTIFICATE-----")
+                && ca.ends_with("-----END CERTIFICATE-----"),
+            "ca is the inline PEM body, not the delimiters: {ca}"
+        );
+        let tls_crypt = params["tls_crypt"].as_str().expect("tls-crypt body");
+        assert!(
+            !tls_crypt.contains("<tls-crypt>"),
+            "the block delimiters are stripped"
+        );
+        assert_eq!(
+            params["data_ciphers"],
+            serde_json::Value::Null,
+            "absent directives stay absent"
+        );
+    }
+
+    #[test]
+    fn openvpn_udp_defaults_and_paste_import() {
+        let conf = "client\ndev tun\n\nremote 203.0.113.9 1194\ncipher AES-256-GCM\n\n<ca>\n-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n</ca>\n";
+        let out = import_file_content("udp-host.ovpn", conf);
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        assert_eq!(out.configs[0].port, 1194);
+        assert_eq!(params_of(&out.configs[0])["proto"], "udp", "spec default");
+
+        let pasted = import_text(conf);
+        assert!(
+            pasted.failures.is_empty(),
+            "failures: {:?}",
+            pasted.failures
+        );
+        assert_eq!(pasted.configs.len(), 1);
+        assert_eq!(pasted.configs[0].protocol, "openvpn");
+        assert_eq!(pasted.configs[0].name, "openvpn-p1", "bodies have no stem");
+
+        let via_sub = import_subscription_body(conf);
+        assert!(
+            via_sub.failures.is_empty(),
+            "failures: {:?}",
+            via_sub.failures
+        );
+        assert_eq!(via_sub.configs.len(), 1);
+    }
+
+    #[test]
+    fn openvpn_ca_file_reference_is_refused_honestly() {
+        let conf =
+            "client\ndev tun\nproto udp\nremote 203.0.113.9 1194\nca ca.crt\ncipher AES-256-GCM\n";
+        let out = import_file_content("file-ref.ovpn", conf);
+        assert!(out.configs.is_empty(), "nothing imports");
+        assert_eq!(out.failures.len(), 1);
+        let reason = &out.failures[0].reason;
+        assert!(
+            reason.contains("inline <ca> block is not PEM") || reason.contains("<ca>"),
+            "names the cause: {reason}"
+        );
+        assert!(
+            reason.contains("inline"),
+            "says what mihomo needs: {reason}"
+        );
+    }
+
+    #[test]
+    fn openvpn_bare_auth_user_pass_imports_with_empty_credentials() {
+        let conf = "client\ndev tun\nproto udp\nremote 203.0.113.9 1194\nauth-user-pass\n\n<ca>\n-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n</ca>\n";
+        let out = import_file_content("bare-auth.ovpn", conf);
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        let params = params_of(&out.configs[0]);
+        assert!(
+            params.get("username").is_none() && params.get("password").is_none(),
+            "credentials the file does not carry stay empty: {params}"
+        );
+    }
+
+    /// A garbage `.ovpn` (no remote) is refused by name, not passed to the
+    /// link parser: the extension is a promise about the file's kind.
+    #[test]
+    fn openvpn_garbage_without_remote_is_refused() {
+        let out = import_file_content("garbage.ovpn", "client\ndev tun\nverb 3\n");
+        assert!(out.configs.is_empty(), "nothing imports");
+        assert_eq!(out.failures.len(), 1);
+        assert!(
+            out.failures[0].reason.contains("remote host port"),
+            "names what is missing: {}",
+            out.failures[0].reason
+        );
+    }
+    /// The imported row must pass the generator: build the document for the
+    /// imported params and assert the openvpn proxy carries the mapped
+    /// fields, then let `validate_activation` judge the row.
+    #[test]
+    fn openvpn_imported_row_generates_and_passes_activation() {
+        let out = import_file_content("us-free-5.protonvpn.tcp.ovpn", OVPN_TCP);
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        let config = &out.configs[0];
+        let row = crate::store::ProxyConfig {
+            id: "ovpn-1".to_string(),
+            name: config.name.clone(),
+            protocol: config.protocol.clone(),
+            params: config.params.clone(),
+            group: "default".to_string(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_string(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        let generated = crate::engine::generate_mihomo_config(std::slice::from_ref(&row))
+            .expect("the imported row generates");
+        let proxies = generated.value()["proxies"]
+            .as_array()
+            .expect("proxies array")
+            .clone();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0]["type"], serde_json::json!("openvpn"));
+        assert_eq!(proxies[0]["server"], serde_json::json!("198.51.100.21"));
+        assert_eq!(proxies[0]["port"], serde_json::json!(8443));
+        assert_eq!(proxies[0]["proto"], serde_json::json!("tcp"));
+        assert_eq!(proxies[0]["cipher"], serde_json::json!("AES-256-GCM"));
+        assert_eq!(proxies[0]["username"], serde_json::json!("ovpn-user"));
+        let ca = proxies[0]["ca"].as_str().expect("ca maps through");
+        assert!(ca.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(
+            proxies[0]["tls-crypt"],
+            serde_json::json!("-----BEGIN OpenVPN Static key V1-----\n6acef03f62675b4b1bbd03e53b187727\n-----END OpenVPN Static key V1-----"),
+            "the static key body maps to tls-crypt"
+        );
+        let activation = crate::engine::validate_activation(std::slice::from_ref(&row));
+        assert!(activation.is_ok(), "the row passes validate_activation");
+    }
+
+    /// A lone `remote` line is also the shape of a clash/JSON fragment, so
+    /// the sniff demands the directive pairs; a bare host must not be eaten.
+    #[test]
+    fn a_bare_remote_line_is_not_sniffed_as_openvpn() {
+        let out = import_text("203.0.113.9 1194");
+        assert!(
+            !out.configs.iter().any(|c| c.protocol == "openvpn"),
+            "no openvpn row from a bare host: {:?}",
+            out.configs
+        );
     }
 
     #[test]
@@ -5998,13 +6495,11 @@ mod tests {
             "private_key",
             "public_key",
             "address",
-            "dns",
             "mtu",
             "allowed_ips",
             "persistent_keepalive",
             "pre_shared_key",
             "reserved",
-            "fwmark",
         ] {
             assert!(
                 params.get(key).is_some_and(|v| {
@@ -6013,6 +6508,12 @@ mod tests {
                 "conf key {key} survives: {params}"
             );
         }
+        // DNS and FwMark are client-side system settings: the outbound has no
+        // field for them and the generated document refuses them.
+        assert!(
+            params.get("dns").is_none() && params.get("fwmark").is_none(),
+            "system keys dropped: {params}"
+        );
 
         let uri = parse_link("wireguard://cHJpdmF0ZWtleQ@203.0.113.1:51820?publickey=cHVia2V5&address=10.0.0.2%2F32&dns=1.1.1.1&mtu=1420&allowedips=0.0.0.0%2F0&reserved=1%2C2%2C3&fwmark=100#u")
             .expect("uri parses");
@@ -6604,9 +7105,12 @@ mod tests {
         assert_eq!(out.configs.len(), 1);
         let params = params_of(&out.configs[0]);
         assert_eq!(params["address"], "10.0.0.2/32, fd00::2/128");
-        assert_eq!(params["dns"], "1.1.1.1, 8.8.8.8");
         assert_eq!(params["allowed_ips"], "0.0.0.0/0, ::/0");
         assert_eq!(params["mtu"], "1420");
+        assert!(
+            params.get("dns").is_none(),
+            "repeated DNS lines are dropped with the rest"
+        );
 
         let pasted = import_text(conf);
         assert!(

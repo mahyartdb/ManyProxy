@@ -43,6 +43,7 @@ pub const VALID_PROTOCOLS: &[&str] = &[
     "mieru",
     "juicity",
     "trusttunnel",
+    "openvpn",
 ];
 
 pub const AUTO_PORT_START: u16 = 10801;
@@ -1592,8 +1593,9 @@ fn decode_bind_host_extras(raw: &str) -> Vec<String> {
 }
 
 fn canonical_protocol(raw: &str) -> Option<String> {
-    // The enum knows openvpn, tailscale and masque; the store does not offer
-    // them yet, and an unstorable protocol must stay an "unknown protocol".
+    // The enum still knows tailscale and masque beyond this list; the store
+    // does not offer them yet, and an unstorable protocol must stay an
+    // "unknown protocol".
     Protocol::parse(raw)
         .map(Protocol::as_str)
         .filter(|protocol| VALID_PROTOCOLS.contains(protocol))
@@ -1616,6 +1618,7 @@ pub fn protocol_params_template(protocol: &str) -> String {
         "wireguard" | "amneziawg" => 51820,
         "ssh" => 22,
         "socks" => 1080,
+        "openvpn" => 1194,
         _ => 443,
     };
     let mut params = serde_json::Map::new();
@@ -1663,6 +1666,10 @@ pub fn protocol_params_template(protocol: &str) -> String {
             blank(&mut params, "password");
         }
         "noise" => blank(&mut params, "key"),
+        "openvpn" => {
+            blank(&mut params, "proto");
+            blank(&mut params, "ca");
+        }
         _ => {}
     }
     serde_json::Value::Object(params).to_string()
@@ -14092,7 +14099,7 @@ mod tests {
     fn t01_picker_virtual_and_pristine_rules() {
         assert_eq!(
             VALID_PROTOCOLS.len(),
-            27,
+            28,
             "picker lists exactly the canonical types"
         );
         for virtual_proto in [
@@ -14137,9 +14144,11 @@ mod tests {
         );
         assert_eq!(
             canonical_protocol("openvpn"),
-            None,
-            "enum-only protocols are not storable yet"
+            Some("openvpn".to_string()),
+            "openvpn became storable with its .ovpn import"
         );
+        assert_eq!(canonical_protocol("tailscale"), None);
+        assert_eq!(canonical_protocol("masque"), None);
 
         assert_eq!(
             pristine_template_rewrite(&vless_starter, "vless", "chain"),
@@ -15999,14 +16008,7 @@ mod tests {
         }
         assert_eq!(
             refused_for_protocol,
-            [
-                "shadowtls",
-                "noise",
-                "juicity",
-                "openvpn",
-                "tailscale",
-                "masque"
-            ],
+            ["shadowtls", "noise", "juicity", "tailscale", "masque"],
             "the engine's UnsupportedProtocol set, in Protocol::ALL order"
         );
         let chain_refusal = rule_of("chain").expect_err("a chain row is never a hop");

@@ -160,7 +160,6 @@ pub fn is_probeable_protocol(protocol: &str) -> bool {
             Protocol::Juicity
                 | Protocol::Shadowtls
                 | Protocol::Noise
-                | Protocol::OpenVpn
                 | Protocol::Tailscale
                 | Protocol::Masque
         )
@@ -318,13 +317,12 @@ mod tests {
 
     /// The protocols Start refuses: the mihomo generator has no outbound
     /// type for them, so they have no listener for a probe to dial. The last
-    /// three are outside the picker and the importer rejects their links, so
+    /// two are outside the picker and the importer rejects their links, so
     /// no stored row carries them; Start refuses them all the same.
     const UNSERVABLE: &[Protocol] = &[
         Protocol::Shadowtls,
         Protocol::Noise,
         Protocol::Juicity,
-        Protocol::OpenVpn,
         Protocol::Tailscale,
         Protocol::Masque,
     ];
@@ -458,7 +456,6 @@ mod tests {
             ("juicity", "importable, no mihomo outbound type"),
             ("shadowtls", "importable, no mihomo outbound type"),
             ("noise", "importable, no mihomo outbound type"),
-            ("openvpn", "outside the picker, no mihomo mapping"),
             (
                 "tailscale",
                 "outside the picker, a mesh VPN not a proxy hop",
@@ -474,10 +471,10 @@ mod tests {
 
     #[test]
     fn picker_protocols_parse_and_the_unservable_are_named() {
-        // The picker lists the 27 importable protocols. Under mihomo all but
+        // The picker lists the 28 importable protocols. Under mihomo all but
         // `juicity` start; mihomo has no juicity outbound type.
         let picker = crate::store::VALID_PROTOCOLS;
-        assert_eq!(picker.len(), 27);
+        assert_eq!(picker.len(), 28);
         let mut unservable_in_picker = Vec::new();
         for name in picker {
             let protocol = Protocol::parse(name).unwrap_or_else(|| panic!("{name} parses"));
@@ -491,25 +488,13 @@ mod tests {
             [Protocol::Shadowtls, Protocol::Noise, Protocol::Juicity],
             "exactly these picker protocols cannot start"
         );
-        // Every protocol outside the picker is one of the three new kinds,
+        // Every protocol outside the picker is one of the two remaining kinds,
         // which the importer does not offer yet, and Start refuses them too.
         for protocol in Protocol::ALL {
             let name = protocol.as_str();
             if !picker.contains(&name) {
                 assert!(
-                    engine_verdict(name).is_err(),
-                    "{name} is outside the picker and Start refuses it"
-                );
-            }
-        }
-        for protocol in Protocol::ALL {
-            let name = protocol.as_str();
-            if !picker.contains(&name) {
-                assert!(
-                    matches!(
-                        protocol,
-                        Protocol::OpenVpn | Protocol::Tailscale | Protocol::Masque
-                    ),
+                    matches!(protocol, Protocol::Tailscale | Protocol::Masque),
                     "{name} is outside the picker"
                 );
             }

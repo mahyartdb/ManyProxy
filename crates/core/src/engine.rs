@@ -1128,10 +1128,11 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
 /// `store::chain_hop_rule` reads the same answer as "never a chain hop", so
 /// the editor can never offer a row Start refuses. This stays narrower than
 /// `Protocol`: the kinds that run their own process or have no mihomo
-/// outbound type are refused here. OpenVPN, Tailscale and MASQUE sit outside
-/// the picker (the importer rejects their links) and are refused too: mihomo's
-/// MASQUE type needs a local address no stored row carries, its OpenVPN type
-/// a PEM `ca`, and Tailscale joins a mesh rather than proxying.
+/// outbound type are refused here. Tailscale and MASQUE sit outside the
+/// picker (the importer rejects their links) and are refused too: mihomo's
+/// MASQUE type needs a local address no stored row carries, and Tailscale
+/// joins a mesh rather than proxying. OpenVPN is served: the importer builds
+/// its rows from `.ovpn` files with an inline `ca` PEM block.
 pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
     let Some(parsed) = Protocol::parse(protocol) else {
         return false;
@@ -1158,6 +1159,7 @@ pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
             | Protocol::CustomOutbound
             | Protocol::Mieru
             | Protocol::TrustTunnel
+            | Protocol::OpenVpn
     )
 }
 
@@ -1370,6 +1372,13 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "maxhandshakeattempts",
     "randomtrailers",
     "disablecookies",
+    // openvpn outbound params (the importer builds these from .ovpn files)
+    "proto",
+    "cipher",
+    "data_ciphers",
+    "tls_crypt",
+    "tls_auth",
+    "key_direction",
     "core",
 ];
 
@@ -2638,13 +2647,96 @@ fn mihomo_proxy_for_params(
             let outbound_type = str_field(params, "type").ok_or_else(|| bad_param("type"))?;
             return mihomo_proxy_for_params(name, outbound_type, params, dialer, display_name);
         }
+        Protocol::OpenVpn => {
+            node.insert(
+                "type".to_string(),
+                serde_json::Value::String("openvpn".to_string()),
+            );
+            node.insert("server".to_string(), serde_json::Value::String(server));
+            node.insert(
+                "port".to_string(),
+                serde_json::Value::Number(server_port.into()),
+            );
+            // mihomo requires an inline PEM CA; the importer refuses a ca file
+            // reference at intake, and a row missing `ca` cannot start.
+            node.insert(
+                "ca".to_string(),
+                serde_json::Value::String(
+                    str_field(params, "ca")
+                        .ok_or_else(|| bad_param("ca"))?
+                        .to_string(),
+                ),
+            );
+            if let Some(proto) = str_field(params, "proto") {
+                let proto = proto.to_ascii_lowercase();
+                match proto.as_str() {
+                    "udp" | "tcp" => {
+                        node.insert("proto".to_string(), serde_json::Value::String(proto));
+                    }
+                    _ => {
+                        return Err(bad_opt(name, "proto", "openvpn proto must be tcp or udp"));
+                    }
+                }
+            }
+            if let Some(username) = str_field(params, "username") {
+                node.insert(
+                    "username".to_string(),
+                    serde_json::Value::String(username.to_string()),
+                );
+            }
+            if let Some(password) = str_field(params, "password") {
+                node.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(password.to_string()),
+                );
+            }
+            if let Some(cipher) = str_field(params, "cipher") {
+                node.insert(
+                    "cipher".to_string(),
+                    serde_json::Value::String(cipher.to_string()),
+                );
+            }
+            if let Some(data_ciphers) = str_field(params, "data_ciphers") {
+                let list = data_ciphers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| serde_json::Value::String(entry.to_string()))
+                    .collect();
+                node.insert("data-ciphers".to_string(), serde_json::Value::Array(list));
+            }
+            if let Some(tls_crypt) = str_field(params, "tls_crypt") {
+                node.insert(
+                    "tls-crypt".to_string(),
+                    serde_json::Value::String(tls_crypt.to_string()),
+                );
+            }
+            if let Some(tls_auth) = str_field(params, "tls_auth") {
+                node.insert(
+                    "tls-auth".to_string(),
+                    serde_json::Value::String(tls_auth.to_string()),
+                );
+                if let Some(key_direction) = str_field(params, "key_direction") {
+                    node.insert(
+                        "key-direction".to_string(),
+                        serde_json::Value::String(key_direction.to_string()),
+                    );
+                }
+            }
+            if let Some(mtu) = params.get("mtu").and_then(|value| match value {
+                serde_json::Value::Number(number) => number.as_u64(),
+                serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            }) {
+                node.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
+            }
+        }
         Protocol::CustomConfig
         | Protocol::ExtraCore
         | Protocol::Chain
         | Protocol::Juicity
         | Protocol::Noise
         | Protocol::Shadowtls
-        | Protocol::OpenVpn
         | Protocol::Tailscale
         | Protocol::Masque
         | Protocol::Direct => {
