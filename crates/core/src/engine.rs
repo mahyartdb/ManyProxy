@@ -3027,22 +3027,43 @@ fn mihomo_proxy_for_params(
 /// this listener; `allow-lan` does NOT constrain `listeners:` entries, so the
 /// loopback guarantee is the explicit `listen` address here, carried from the
 /// row's validated bind.
-fn mihomo_listener_for(row: &ProxyConfig, proxy_name: &str) -> serde_json::Value {
-    serde_json::json!({
+fn mihomo_listener_for(row: &ProxyConfig, proxy_name: Option<&str>) -> serde_json::Value {
+    let mut listener = serde_json::json!({
         "name": inbound_tag(&row.id),
         "type": "mixed",
         "listen": row.bind_ip.trim(),
         "port": row.port,
-        "proxy": proxy_name,
         "users": [],
         "udp": true,
-    })
+    });
+    if let Some(proxy_name) = proxy_name {
+        listener["proxy"] = serde_json::Value::String(proxy_name.to_string());
+    }
+    listener
 }
 
-/// Fail loud when a listener's `proxy:` or a hop's `dialer-proxy` names a
-/// proxy the document does not carry. mihomo's `-t` misses the listener case
-/// (a connection there is dropped at runtime), so the generator is the only
-/// gate.
+fn mihomo_rule_target(rule: &str) -> Option<&str> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut last_comma = None;
+    for (index, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => last_comma = Some(index),
+            _ => {}
+        }
+    }
+    last_comma.map(|index| trimmed[index + 1..].trim())
+}
+
+/// Fail loud when a listener's `proxy:`, a hop's `dialer-proxy`, or a compiled
+/// port rule names a proxy the document does not carry. mihomo's `-t` misses
+/// missing proxy references (a connection there is dropped at runtime), so the
+/// generator is the only gate.
 fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), EngineError> {
     let invalid = |detail: String| EngineError::InvalidGenerated { detail };
     let names: HashSet<&str> = document
@@ -3055,6 +3076,32 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
                 .collect()
         })
         .unwrap_or_default();
+    let mut routed_ports: HashSet<u16> = HashSet::new();
+    for rule in document
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let trimmed = rule.trim();
+        if let Some(rest) = trimmed.strip_prefix("IN-PORT,") {
+            if let Some((port_str, _)) = rest.split_once(',') {
+                if let Ok(port) = port_str.trim().parse::<u16>() {
+                    routed_ports.insert(port);
+                }
+            }
+        }
+        if let Some(target) = mihomo_rule_target(trimmed) {
+            if !matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS")
+                && !names.contains(target)
+            {
+                return Err(invalid(format!(
+                    "rule \"{trimmed}\" names proxy \"{target}\" that the document does not carry"
+                )));
+            }
+        }
+    }
     for listener in document
         .get("listeners")
         .and_then(serde_json::Value::as_array)
@@ -3073,7 +3120,17 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
                     "listener \"{listener_name}\" names proxy \"{proxy}\" that the document does not carry"
                 )))
             }
-            None => return Err(invalid(format!("listener \"{listener_name}\" names no proxy"))),
+            None => {
+                let port = listener.get("port").and_then(serde_json::Value::as_u64);
+                let routed = port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .is_some_and(|p| routed_ports.contains(&p));
+                if !routed {
+                    return Err(invalid(format!(
+                        "listener \"{listener_name}\" names no proxy and has no IN-PORT routing rule"
+                    )));
+                }
+            }
         }
     }
     for proxy in document
@@ -3100,20 +3157,68 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
     Ok(())
 }
 
+enum ResolvedPreset<'a> {
+    ProxyAll,
+    Rules(&'a [serde_json::Value]),
+}
+
+fn resolve_preset_rules_for_config<'a>(
+    config: &ProxyConfig,
+    custom_presets: &'a HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<ResolvedPreset<'a>, EngineError> {
+    let preset_id = config
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| global_preset_id.trim());
+
+    if preset_id == crate::preset::GLOBAL_PRESET_PROXY_ALL_ID {
+        return Ok(ResolvedPreset::ProxyAll);
+    }
+    if preset_id == crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID {
+        return Ok(ResolvedPreset::Rules(
+            custom_presets
+                .get(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        ));
+    }
+    if let Some(rules) = custom_presets.get(preset_id) {
+        return Ok(ResolvedPreset::Rules(rules.as_slice()));
+    }
+    Err(EngineError::BadPreset {
+        name: config.name.clone(),
+        detail: format!("preset \"{preset_id}\" is missing from the engine"),
+    })
+}
+
 /// The one mihomo document a start serves: the fixed loopback-only preamble,
-/// one listener per row, one `proxies:` entry per row (plus chain hops), and
-/// the `MATCH,REJECT` backstop. Every listener names its own proxy, so the
-/// rules list is never consulted for a well-formed document — a connection
-/// that reaches it is dropped, never served direct.
+/// one listener per row (pinned to its proxy when ProxyAll, or routed via
+/// port-scoped rules when a preset applies), one `proxies:` entry per row
+/// (plus chain hops), and the `MATCH,REJECT` backstop so no unmatched traffic
+/// can ever leak to DIRECT.
 fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, EngineError> {
+    let empty = HashMap::new();
+    build_mihomo_config_with_presets(configs, &empty, crate::preset::GLOBAL_PRESET_PROXY_ALL_ID)
+}
+
+pub fn build_mihomo_config_with_presets(
+    configs: &[ProxyConfig],
+    custom_presets: &HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<serde_json::Value, EngineError> {
     let invalid = |detail: &str| EngineError::InvalidGenerated {
         detail: detail.to_string(),
     };
     if configs.is_empty() {
         return Err(EngineError::NoActiveConfigs);
     }
+    let bypass_lan_default = crate::preset::DefaultPreset::BypassLan.rules();
     let mut listeners = Vec::with_capacity(configs.len());
     let mut proxies: Vec<serde_json::Value> = Vec::with_capacity(configs.len());
+    let mut rules: Vec<serde_json::Value> = Vec::new();
     let mut proxy_names: HashSet<String> = HashSet::new();
     for config in configs {
         let params = params_object(config)?;
@@ -3215,7 +3320,26 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
                 };
                 proxies.push(serde_json::Value::Object(node));
             }
-            listeners.push(mihomo_listener_for(config, &hop_names[0]));
+            let entry_proxy = &hop_names[0];
+            match resolve_preset_rules_for_config(config, custom_presets, global_preset_id)? {
+                ResolvedPreset::ProxyAll => {
+                    listeners.push(mihomo_listener_for(config, Some(entry_proxy)));
+                }
+                ResolvedPreset::Rules(preset_rules) => {
+                    let compiled = crate::preset::compile_preset_rules_for_port(
+                        preset_rules,
+                        config.port,
+                        entry_proxy,
+                        true,
+                    )
+                    .map_err(|error| EngineError::BadPreset {
+                        name: config.name.clone(),
+                        detail: error.message,
+                    })?;
+                    listeners.push(mihomo_listener_for(config, None));
+                    rules.extend(compiled.into_iter().map(serde_json::Value::String));
+                }
+            }
             continue;
         }
 
@@ -3243,8 +3367,41 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
             serde_json::Value::String(proxy_name.clone()),
         );
         proxies.push(serde_json::Value::Object(node));
-        listeners.push(mihomo_listener_for(config, &proxy_name));
+        match resolve_preset_rules_for_config(config, custom_presets, global_preset_id)? {
+            ResolvedPreset::ProxyAll => {
+                listeners.push(mihomo_listener_for(config, Some(&proxy_name)));
+            }
+            ResolvedPreset::Rules(preset_rules) => {
+                let effective_rules = if preset_rules.is_empty()
+                    && config
+                        .preset_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| global_preset_id.trim())
+                        == crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID
+                {
+                    bypass_lan_default.as_slice()
+                } else {
+                    preset_rules
+                };
+                let compiled = crate::preset::compile_preset_rules_for_port(
+                    effective_rules,
+                    config.port,
+                    &proxy_name,
+                    false,
+                )
+                .map_err(|error| EngineError::BadPreset {
+                    name: config.name.clone(),
+                    detail: error.message,
+                })?;
+                listeners.push(mihomo_listener_for(config, None));
+                rules.extend(compiled.into_iter().map(serde_json::Value::String));
+            }
+        }
     }
+
+    rules.push(serde_json::Value::String("MATCH,REJECT".to_string()));
 
     let mut document = serde_json::Map::new();
     document.insert("allow-lan".to_string(), serde_json::Value::Bool(false));
@@ -3266,10 +3423,7 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
     document.insert("profile".to_string(), serde_json::Value::Object(profile));
     document.insert("listeners".to_string(), serde_json::Value::Array(listeners));
     document.insert("proxies".to_string(), serde_json::Value::Array(proxies));
-    document.insert(
-        "rules".to_string(),
-        serde_json::Value::Array(vec![serde_json::Value::String("MATCH,REJECT".to_string())]),
-    );
+    document.insert("rules".to_string(), serde_json::Value::Array(rules));
     let document = serde_json::Value::Object(document);
     if let Some((key, _)) = document.as_object().and_then(|top| {
         MIHOMO_FORBIDDEN_KEYS
@@ -3289,6 +3443,17 @@ fn parsed_protocol(protocol: &str) -> Protocol {
 /// The text a start writes to disk and a check passes to `mihomo -t`.
 pub fn generate_mihomo_config(configs: &[ProxyConfig]) -> Result<GeneratedConfig, EngineError> {
     let document = build_mihomo_config(configs)?;
+    Ok(GeneratedConfig {
+        json: serde_json::to_string(&document).expect("mihomo config serializes"),
+    })
+}
+
+pub fn generate_mihomo_config_with_presets(
+    configs: &[ProxyConfig],
+    custom_presets: &HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<GeneratedConfig, EngineError> {
+    let document = build_mihomo_config_with_presets(configs, custom_presets, global_preset_id)?;
     Ok(GeneratedConfig {
         json: serde_json::to_string(&document).expect("mihomo config serializes"),
     })
@@ -5267,6 +5432,10 @@ pub struct EngineController {
     restart_attempts: u32,
 
     last_restart_attempt: Option<Instant>,
+
+    preset_rules: HashMap<String, Vec<serde_json::Value>>,
+
+    global_preset_id: String,
 }
 
 fn missing_extra_for(error: EngineError, rows: &str) -> EngineError {
@@ -5304,6 +5473,8 @@ impl EngineController {
             auto_restart: AutoRestartConfig::default(),
             restart_attempts: 0,
             last_restart_attempt: None,
+            preset_rules: HashMap::new(),
+            global_preset_id: crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
         }
     }
 
@@ -5341,6 +5512,8 @@ impl EngineController {
                 auto_restart: AutoRestartConfig::default(),
                 restart_attempts: 0,
                 last_restart_attempt: None,
+                preset_rules: HashMap::new(),
+                global_preset_id: crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
             },
             handle,
         )
@@ -5366,10 +5539,26 @@ impl EngineController {
         self.generation
     }
 
-    /// Kept so the UI's preset sync stays a no-op call: routing presets no
-    /// longer shape the mihomo document (a listener pins its own proxy), so
-    /// attaching one only decides whether Start refuses the row.
-    pub fn set_preset_rules(&mut self, _presets: HashMap<String, Vec<serde_json::Value>>) {}
+    pub fn set_preset_rules(&mut self, presets: HashMap<String, Vec<serde_json::Value>>) {
+        self.preset_rules = presets;
+    }
+
+    pub fn set_global_preset(&mut self, id: String, rules: Vec<serde_json::Value>) {
+        let trimmed = id.trim().to_string();
+        self.global_preset_id = if trimmed.is_empty() {
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string()
+        } else {
+            trimmed
+        };
+        if self.global_preset_id != crate::preset::GLOBAL_PRESET_PROXY_ALL_ID {
+            self.preset_rules
+                .insert(self.global_preset_id.clone(), rules);
+        }
+    }
+
+    pub fn global_preset_id(&self) -> &str {
+        &self.global_preset_id
+    }
 
     /// Same: staged rule sets never reach the mihomo document.
     pub fn set_rule_set_files(&mut self, _files: HashMap<String, PathBuf>) {}
@@ -6075,9 +6264,13 @@ impl EngineController {
             Some(json) => Some(json.clone()),
             None if plan.main_rows.is_empty() => None,
             None => Some(
-                generate_mihomo_config(&plan.main_rows)
-                    .map_err(|error| self.record_error(error))?
-                    .json,
+                generate_mihomo_config_with_presets(
+                    &plan.main_rows,
+                    &self.preset_rules,
+                    &self.global_preset_id,
+                )
+                .map_err(|error| self.record_error(error))?
+                .json,
             ),
         };
 
@@ -6764,22 +6957,179 @@ mod tests {
         assert!(controller.last_error().is_some());
     }
 
-    /// The one-engine contract: attached routing presets are kept in the
-    /// store but never applied — `set_preset_rules` is a no-op and the
-    /// generated document keeps its `MATCH,REJECT` backstop.
+    /// Real preset application contract: per-config presets override the global
+    /// default, `ProxyAll` keeps pure listener-pinned passthrough, `BypassLan`
+    /// routes local ranges/domains direct with a terminal proxy fallback, and
+    /// chain rows refuse any preset that would emit `DIRECT`.
     #[test]
-    fn attached_presets_are_kept_but_not_applied() {
-        let (mut controller, _) = EngineController::fake();
-        controller.set_preset_rules(HashMap::from([(
-            "p1".to_string(),
-            vec![serde_json::json!("MATCH,DIRECT")],
-        )]));
-        let row = three_standard().into_iter().next().expect("a row");
-        let generated = generate(std::slice::from_ref(&row)).expect("generates");
+    fn attached_presets_apply_rules_and_global_default_applies_to_unattached_rows() {
+        let (mut controller, handle) = EngineController::fake();
+        let custom_rules = vec![
+            json!({"action": "route", "domain_suffix": ["openai.com"]}),
+            json!({"action": "reject", "domain_suffix": ["ads.example"]}),
+        ];
+        controller.set_preset_rules(HashMap::from([("p1".to_string(), custom_rules)]));
+
+        // Default global preset on EngineController is BypassLan.
         assert_eq!(
-            generated.value()["rules"],
-            json!(["MATCH,REJECT"]),
-            "preset rules never reach the mihomo document",
+            controller.global_preset_id(),
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID
+        );
+        let rows = three_standard();
+        controller.start_all(&rows).expect("starts with BypassLan");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config sent to backend"))
+                .expect("json");
+        let listeners = doc["listeners"].as_array().expect("listeners");
+        assert_eq!(listeners.len(), 3);
+        for listener in listeners {
+            assert!(
+                listener.get("proxy").is_none(),
+                "routed listener omits proxy pin: {listener}"
+            );
+        }
+        let rules: Vec<&str> = doc["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.starts_with("AND,((IN-PORT,10801),(OR,((")
+                    && rule.contains("IP-CIDR,127.0.0.0/8,no-resolve")
+                    && rule.ends_with(")),DIRECT")),
+            "BypassLan emits loopback direct rule: {rules:?}"
+        );
+        assert_eq!(
+            rules.last().copied(),
+            Some("MATCH,REJECT"),
+            "document backstop always stays MATCH,REJECT"
+        );
+
+        // Per-config override: row 1 uses custom preset p1, row 2 opts out to ProxyAll.
+        let mut custom_row = rows[0].clone();
+        custom_row.preset_id = Some("p1".to_string());
+        let mut opt_out_row = rows[1].clone();
+        opt_out_row.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        controller
+            .start_all(&[custom_row, opt_out_row])
+            .expect("starts with per-config overrides");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        let listeners = doc["listeners"].as_array().expect("listeners");
+        assert!(
+            listeners[0].get("proxy").is_none(),
+            "custom preset listener routes via rules"
+        );
+        assert_eq!(
+            listeners[1]["proxy"],
+            json!("out-2"),
+            "ProxyAll listener stays pinned directly to its proxy"
+        );
+        let rules: Vec<&str> = doc["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((IN-PORT,10801),(DOMAIN-SUFFIX,openai.com)),out-1",
+                "AND,((IN-PORT,10801),(DOMAIN-SUFFIX,ads.example)),REJECT",
+                "IN-PORT,10801,out-1",
+                "MATCH,REJECT",
+            ]
+        );
+
+        // Missing preset id fails loud instead of silently falling through.
+        let mut missing_row = rows[0].clone();
+        missing_row.preset_id = Some("does-not-exist".to_string());
+        let err = build_mihomo_config_with_presets(
+            &[missing_row],
+            &HashMap::new(),
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect_err("missing preset refuses");
+        assert!(matches!(err, EngineError::BadPreset { .. }), "got {err}");
+        assert!(err.to_string().contains("does-not-exist"), "got {err}");
+
+        // Global default set to ProxyAll keeps pure passthrough.
+        controller.set_global_preset(
+            crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string(),
+            Vec::new(),
+        );
+        controller
+            .start_all(std::slice::from_ref(&rows[0]))
+            .expect("starts under global ProxyAll");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        assert_eq!(doc["listeners"][0]["proxy"], json!("out-1"));
+        assert_eq!(doc["rules"], json!(["MATCH,REJECT"]));
+
+        // Chain row under global BypassLan refuses loudly (would bypass downstream hops).
+        let first = fixture(
+            "1",
+            "First",
+            "shadowsocks",
+            ss_params("pass1"),
+            "127.0.0.1",
+            21050,
+        );
+        let second = fixture("2", "Second", "vless", vless_params(), "127.0.0.1", 21051);
+        let mut chain = fixture(
+            "c1",
+            "Chain",
+            "chain",
+            json!({"nodes": ["1", "2"]}),
+            "127.0.0.1",
+            21052,
+        );
+        controller.set_global_preset(
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
+            crate::preset::DefaultPreset::BypassLan.rules(),
+        );
+        let err = controller
+            .start_all(&[first.clone(), second.clone(), chain.clone()])
+            .expect_err("chain with BypassLan refuses loudly");
+        assert!(matches!(err, EngineError::BadPreset { .. }), "got {err}");
+        assert!(err.to_string().contains("Chain"), "names chain: {err}");
+        assert!(
+            err.to_string().contains("DIRECT"),
+            "explains DIRECT bypass: {err}"
+        );
+
+        // Explicit ProxyAll on the chain opts out cleanly.
+        chain.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        controller
+            .start_all(&[first.clone(), second.clone(), chain.clone()])
+            .expect("chain with ProxyAll starts cleanly");
+
+        // Non-direct custom preset on a chain compiles rules targeting hop-0 + REJECT.
+        chain.preset_id = Some("p1".to_string());
+        controller
+            .start_all(&[first, second, chain])
+            .expect("chain with route+reject preset starts cleanly");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        assert_eq!(
+            doc["rules"],
+            json!([
+                "AND,((IN-PORT,21050),(OR,((DOMAIN,local),(DOMAIN,localhost),(DOMAIN,lan),(DOMAIN,home.arpa),(DOMAIN-SUFFIX,local),(DOMAIN-SUFFIX,localhost),(DOMAIN-SUFFIX,lan),(DOMAIN-SUFFIX,home.arpa)))),DIRECT",
+                "AND,((IN-PORT,21050),(OR,((IP-CIDR,127.0.0.0/8,no-resolve),(IP-CIDR,10.0.0.0/8,no-resolve),(IP-CIDR,172.16.0.0/12,no-resolve),(IP-CIDR,192.168.0.0/16,no-resolve),(IP-CIDR,100.64.0.0/10,no-resolve),(IP-CIDR,169.254.0.0/16,no-resolve)))),DIRECT",
+                "AND,((IN-PORT,21050),(OR,((IP-CIDR,::1/128,no-resolve),(IP-CIDR,fc00::/7,no-resolve),(IP-CIDR,fe80::/10,no-resolve)))),DIRECT",
+                "IN-PORT,21050,out-1",
+                "AND,((IN-PORT,21051),(OR,((DOMAIN,local),(DOMAIN,localhost),(DOMAIN,lan),(DOMAIN,home.arpa),(DOMAIN-SUFFIX,local),(DOMAIN-SUFFIX,localhost),(DOMAIN-SUFFIX,lan),(DOMAIN-SUFFIX,home.arpa)))),DIRECT",
+                "AND,((IN-PORT,21051),(OR,((IP-CIDR,127.0.0.0/8,no-resolve),(IP-CIDR,10.0.0.0/8,no-resolve),(IP-CIDR,172.16.0.0/12,no-resolve),(IP-CIDR,192.168.0.0/16,no-resolve),(IP-CIDR,100.64.0.0/10,no-resolve),(IP-CIDR,169.254.0.0/16,no-resolve)))),DIRECT",
+                "AND,((IN-PORT,21051),(OR,((IP-CIDR,::1/128,no-resolve),(IP-CIDR,fc00::/7,no-resolve),(IP-CIDR,fe80::/10,no-resolve)))),DIRECT",
+                "IN-PORT,21051,out-2",
+                "AND,((IN-PORT,21052),(DOMAIN-SUFFIX,openai.com)),out-c1-hop-0",
+                "AND,((IN-PORT,21052),(DOMAIN-SUFFIX,ads.example)),REJECT",
+                "IN-PORT,21052,out-c1-hop-0",
+                "MATCH,REJECT",
+            ])
         );
     }
 
@@ -9381,6 +9731,425 @@ Active Connections\r
         backend
             .check_config(&generated.json)
             .unwrap_or_else(|error| panic!("LIVE chain: mihomo -t refuses it: {error}"));
+    }
+
+    #[test]
+    fn mihomo_live_check_compiles_all_presets_starters_and_rich_matchers() {
+        if std::env::var("MANYPROXY_LIVE_CHECK").unwrap_or_default() != "1" {
+            return;
+        }
+        let Ok(binary) = std::env::var("MANYPROXY_MIHOMO_BIN") else {
+            return;
+        };
+        let mut backend = MihomoBackend::new();
+        backend.pin_binary(PathBuf::from(binary));
+
+        let mut custom_presets: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let mut all_rows: Vec<ProxyConfig> = Vec::new();
+        let mut port: u16 = 21750;
+
+        let mut add_case =
+            |id: &str, name: &str, preset_id: String, rules: Vec<serde_json::Value>| {
+                let mut row = fixture(
+                    id,
+                    name,
+                    "shadowsocks",
+                    ss_params("pass1"),
+                    "127.0.0.1",
+                    port,
+                );
+                row.preset_id = Some(preset_id.clone());
+                custom_presets.insert(preset_id, rules);
+                all_rows.push(row);
+                port += 1;
+            };
+
+        add_case(
+            "def-lan",
+            "DefaultBypassLan",
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
+            crate::preset::DefaultPreset::BypassLan.rules(),
+        );
+        for (index, template) in crate::preset::builtin_starter_templates()
+            .iter()
+            .enumerate()
+        {
+            add_case(
+                &format!("starter-{index}"),
+                template.name,
+                format!("starter:{}", template.id),
+                crate::preset::starter_preset_rules(template),
+            );
+        }
+        add_case(
+            "rich",
+            "RichMatchers",
+            "custom:rich".to_string(),
+            vec![
+                json!({"action": "sniff", "domain": ["example.com"]}),
+                json!({"action": "resolve", "server": "dns-local"}),
+                json!({"action": "route", "domain": ["example.com"], "domain_suffix": ["openai.com"], "domain_keyword": ["claude"]}),
+                json!({"action": "route", "domain_regex": ["^api\\.(a|b)\\.example\\.com$"]}),
+                json!({"action": "direct", "ip_cidr": ["127.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10"], "ip_is_private": true}),
+                json!({"action": "route", "port": [443, "8443"], "port_range": "9000:9100"}),
+                json!({"action": "route", "network": "tcp", "source_ip_cidr": ["10.0.0.0/8"], "source_ip_is_private": true}),
+                json!({"action": "route", "source_port": 12345, "source_port_range": "2000:2010"}),
+                json!({"action": "route", "process_name": ["curl.exe"], "process_path": ["C:\\Windows\\curl.exe"], "process_path_regex": ".*curl\\.exe$"}),
+                json!({"action": "reject", "invert": true, "domain_suffix": ["allowed.example"]}),
+                json!({"action": "route", "invert": true, "domain_suffix": ["a.example"], "port": [443]}),
+                json!({"action": "route", "ip_version": 4}),
+                json!({"action": "route", "ip_version": 6}),
+                json!({"action": "route"}),
+            ],
+        );
+
+        let generated = generate_mihomo_config_with_presets(
+            &all_rows,
+            &custom_presets,
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect("combined preset document generates");
+        assert_no_system_mutation(&generated.json).expect("no forbidden top-level keys");
+        backend
+            .check_config(&generated.json)
+            .unwrap_or_else(|error| {
+                panic!("LIVE presets + starters + rich matchers: mihomo -t refuses it: {error}")
+            });
+    }
+
+    #[test]
+    fn mihomo_live_traffic_proves_bypass_lan_direct_and_proxy_all_isolation() {
+        if std::env::var("MANYPROXY_LIVE_CHECK").unwrap_or_default() != "1" {
+            return;
+        }
+        let Ok(binary) = std::env::var("MANYPROXY_MIHOMO_BIN") else {
+            return;
+        };
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let target = TcpListener::bind("127.0.0.1:0").expect("loopback target binds");
+        let target_port = target.local_addr().expect("target addr").port();
+        let socks_trap = TcpListener::bind("127.0.0.1:0").expect("socks5 trap binds");
+        let socks_port = socks_trap.local_addr().expect("socks5 addr").port();
+
+        let target_thread = std::thread::spawn(move || {
+            let mut hits = 0usize;
+            let _ = target.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut last_activity = Instant::now();
+            while hits < 1 && Instant::now() < deadline {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        );
+                        let _ = stream.shutdown(Shutdown::Both);
+                        hits += 1;
+                        last_activity = Instant::now();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if hits > 0 && last_activity.elapsed() > Duration::from_millis(500) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            hits
+        });
+
+        let socks_thread = std::thread::spawn(move || {
+            let mut targets: Vec<String> = Vec::new();
+            let _ = socks_trap.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut last_activity = Instant::now();
+            while targets.len() < 3 && Instant::now() < deadline {
+                match socks_trap.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut hello = [0u8; 262];
+                        let Ok(n) = stream.read(&mut hello) else {
+                            continue;
+                        };
+                        if n < 2 || hello[0] != 0x05 {
+                            continue;
+                        }
+                        if stream.write_all(&[0x05, 0x00]).is_err() {
+                            continue;
+                        }
+                        let mut req = [0u8; 262];
+                        let Ok(rn) = stream.read(&mut req) else {
+                            continue;
+                        };
+                        if rn < 7 || req[0] != 0x05 || req[1] != 0x01 {
+                            continue;
+                        }
+                        let dest = match req[3] {
+                            0x01 if rn >= 10 => {
+                                format!(
+                                    "{}.{}.{}.{}:{}",
+                                    req[4],
+                                    req[5],
+                                    req[6],
+                                    req[7],
+                                    u16::from_be_bytes([req[8], req[9]])
+                                )
+                            }
+                            0x03 if rn >= 7 => {
+                                let len = usize::from(req[4]);
+                                if 5 + len + 2 <= rn {
+                                    let host =
+                                        String::from_utf8_lossy(&req[5..5 + len]).into_owned();
+                                    let port = u16::from_be_bytes([req[5 + len], req[6 + len]]);
+                                    format!("{host}:{port}")
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => continue,
+                        };
+                        targets.push(dest);
+                        last_activity = Instant::now();
+                        let _ = stream.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+                        let mut http_req = [0u8; 512];
+                        let _ = stream.read(&mut http_req);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        );
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !targets.is_empty()
+                            && last_activity.elapsed() > Duration::from_millis(500)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            targets
+        });
+
+        let pick_port = || -> u16 {
+            let probe = TcpListener::bind("127.0.0.1:0").expect("ephemeral probe binds");
+            probe.local_addr().expect("probe addr").port()
+        };
+        let port_a = pick_port();
+        let port_b = pick_port();
+        let mut port_c = pick_port();
+        while port_c == port_a || port_c == port_b {
+            port_c = pick_port();
+        }
+
+        let mut row_a = fixture(
+            "live-a",
+            "RoutedA",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_a,
+        );
+        row_a.preset_id = None;
+        let mut row_b = fixture(
+            "live-b",
+            "PinnedB",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_b,
+        );
+        row_b.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        let mut row_c = fixture(
+            "live-c",
+            "RouteOverrideC",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_c,
+        );
+        row_c.preset_id = Some("live-route-local".to_string());
+
+        let custom_presets = HashMap::from([(
+            "live-route-local".to_string(),
+            vec![json!({"action": "route", "ip_cidr": ["127.0.0.1/32"]})],
+        )]);
+
+        let generated = generate_mihomo_config_with_presets(
+            &[row_a, row_b, row_c],
+            &custom_presets,
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect("live preset config generates");
+        let mut doc = generated.value();
+        // Enable info logging on the test instance so mihomo logs the matched rule and proxy.
+        doc["log-level"] = json!("info");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "manyproxy-m9-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("temp dir creates");
+        let cfg_path = temp_dir.join("config.json");
+        std::fs::write(&cfg_path, serde_json::to_string(&doc).expect("serializes"))
+            .expect("config writes");
+
+        let mut child = std::process::Command::new(&binary)
+            .arg("-d")
+            .arg(&temp_dir)
+            .arg("-f")
+            .arg(&cfg_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("mihomo spawns");
+
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let log_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawn_reader = |reader: Box<dyn std::io::Read + Send>,
+                            sink: Arc<Mutex<Vec<String>>>| {
+            std::thread::spawn(move || {
+                use std::io::BufRead as _;
+                let buf = std::io::BufReader::new(reader);
+                for line in buf.lines().map_while(Result::ok) {
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push(line);
+                    }
+                }
+            });
+        };
+        spawn_reader(Box::new(stdout), Arc::clone(&log_lines));
+        spawn_reader(Box::new(stderr), Arc::clone(&log_lines));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_deadline {
+            let ready = log_lines
+                .lock()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .any(|line| line.contains("Initial configuration complete"))
+                })
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // 1. Port A (BypassLan) -> 127.0.0.1:target_port (matches BypassLan DIRECT, hits target directly).
+        // 2. Port B (ProxyAll)  -> 127.0.0.1:target_port (pinned to out-live-b, hits socks_trap, never DIRECT).
+        // 3. Port C (route 127.0.0.1/32) -> 127.0.0.1:target_port (matches route rule -> out-live-c, hits socks_trap, never DIRECT).
+        // 4. Port A (BypassLan) -> 192.0.2.1:80 (RFC 5737 non-private IP: misses BypassLan, hits terminal IN-PORT -> out-live-a via socks_trap, never DIRECT).
+        let requests: [(u16, &str, &str); 4] = [
+            (port_a, "127.0.0.1", "http"),
+            (port_b, "127.0.0.1", "http"),
+            (port_c, "127.0.0.1", "http"),
+            (port_a, "192.0.2.1", "connect"),
+        ];
+        for (port, host, mode) in requests {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .unwrap_or_else(|err| panic!("connect to mixed port {port}: {err}"));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let req = if mode == "http" {
+                format!(
+                    "GET http://{host}:{target_port}/ping HTTP/1.1\r\nHost: {host}:{target_port}\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!("CONNECT {host}:80 HTTP/1.1\r\nHost: {host}:80\r\n\r\n")
+            };
+            let _ = stream.write_all(req.as_bytes());
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
+        let log_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < log_deadline {
+            let done = log_lines
+                .lock()
+                .map(|lines| lines.iter().filter(|line| line.contains("using ")).count() >= 4)
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let direct_hits = target_thread.join().expect("target thread joins");
+        let socks_targets = socks_thread.join().expect("socks thread joins");
+
+        assert_eq!(
+            direct_hits, 1,
+            "only port A (BypassLan) dials 127.0.0.1:{target_port} directly; ports B/C/A-unmatched must never hit target directly"
+        );
+        assert!(
+            socks_targets.contains(&format!("127.0.0.1:{target_port}")),
+            "socks5 trap must observe proxied dials to 127.0.0.1:{target_port}, got {socks_targets:?}"
+        );
+        assert!(
+            socks_targets.contains(&"192.0.2.1:80".to_string()),
+            "port A unmatched destination 192.0.2.1:80 must dial out-live-a via socks5 trap (never DIRECT), got {socks_targets:?}"
+        );
+
+        let lines = log_lines.lock().expect("log lock").clone();
+        let target_needle = format!("127.0.0.1:{target_port}");
+        let has_a_direct = lines.iter().any(|line| {
+            line.contains(&target_needle) && line.contains("DIRECT") && line.contains("127.0.0.0/8")
+        });
+        let has_b_out = lines.iter().any(|line| {
+            line.contains(&target_needle)
+                && line.contains("using out-live-b")
+                && !line.contains("DIRECT")
+        });
+        let has_c_out = lines.iter().any(|line| {
+            line.contains(&target_needle)
+                && line.contains("match ")
+                && line.contains("using out-live-c")
+                && line.contains("127.0.0.1/32")
+                && !line.contains("DIRECT")
+        });
+        let has_a_unmatched_out = lines.iter().any(|line| {
+            line.contains("192.0.2.1:80")
+                && line.contains(&format!("InPort({port_a})"))
+                && line.contains("using out-live-a")
+                && !line.contains("DIRECT")
+        });
+        assert!(
+            has_a_direct,
+            "port A ({port_a}) must match BypassLan DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_b_out,
+            "port B ({port_b}) must dial PinnedB (out-live-b) without leaking to DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_c_out,
+            "port C ({port_c}) must match route rule and dial RouteOverrideC (out-live-c) without leaking to DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_a_unmatched_out,
+            "port A ({port_a}) non-matching 192.0.2.1:80 must dial RoutedA (out-live-a) without leaking to DIRECT; logs: {lines:?}"
+        );
     }
 
     #[test]

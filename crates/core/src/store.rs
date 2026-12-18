@@ -5912,47 +5912,49 @@ impl Store {
             Err(_) => return Err(StoreError::NotFound(config_id.to_string())),
         };
         if let Some(preset) = preset_id {
-            let rowid_preset: i64 = preset.parse().unwrap_or(-1);
-            let rule_count: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM route_presets WHERE id = ?1",
-                params![rowid_preset],
-                |row| row.get(0),
-            )?;
-            if rule_count == 0 {
-                return Err(StoreError::NotFound(preset.to_string()));
-            }
+            if crate::preset::DefaultPreset::from_id(preset).is_none() {
+                let rowid_preset: i64 = preset.parse().unwrap_or(-1);
+                let rule_count: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM route_presets WHERE id = ?1",
+                    params![rowid_preset],
+                    |row| row.get(0),
+                )?;
+                if rule_count == 0 {
+                    return Err(StoreError::NotFound(preset.to_string()));
+                }
 
-            let rules_json: String = self.conn.query_row(
-                "SELECT rules_json FROM route_presets WHERE id = ?1",
-                params![rowid_preset],
-                |row| row.get(0),
-            )?;
-            let empty = serde_json::from_str::<serde_json::Value>(&rules_json)
-                .ok()
-                .and_then(|value| value.as_array().cloned())
-                .is_some_and(|rules| rules.is_empty());
-            if empty {
-                return Err(StoreError::Invalid(vec![FieldError::new(
-                    "preset",
-                    "preset has no rules yet — refresh it before attaching",
-                )]));
-            }
-
-            // T-12 attachment-time validation: every `rule_set` reference must
-            // name a staged set at the moment the preset attaches to a row.
-            // Same loudness taste as unknown exits — loud here, loud again at
-            // config generation, never silent.
-            let staged = self.staged_rule_set_names()?;
-            let rules: Vec<serde_json::Value> =
-                serde_json::from_str::<serde_json::Value>(&rules_json)
+                let rules_json: String = self.conn.query_row(
+                    "SELECT rules_json FROM route_presets WHERE id = ?1",
+                    params![rowid_preset],
+                    |row| row.get(0),
+                )?;
+                let empty = serde_json::from_str::<serde_json::Value>(&rules_json)
                     .ok()
                     .and_then(|value| value.as_array().cloned())
-                    .unwrap_or_default();
-            if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
-                return Err(StoreError::Invalid(vec![FieldError::new(
-                    "preset",
-                    error.message,
-                )]));
+                    .is_some_and(|rules| rules.is_empty());
+                if empty {
+                    return Err(StoreError::Invalid(vec![FieldError::new(
+                        "preset",
+                        "preset has no rules yet — refresh it before attaching",
+                    )]));
+                }
+
+                // T-12 attachment-time validation: every `rule_set` reference must
+                // name a staged set at the moment the preset attaches to a row.
+                // Same loudness taste as unknown exits — loud here, loud again at
+                // config generation, never silent.
+                let staged = self.staged_rule_set_names()?;
+                let rules: Vec<serde_json::Value> =
+                    serde_json::from_str::<serde_json::Value>(&rules_json)
+                        .ok()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default();
+                if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
+                    return Err(StoreError::Invalid(vec![FieldError::new(
+                        "preset",
+                        error.message,
+                    )]));
+                }
             }
         }
         let tx = self.conn.transaction()?;
@@ -5964,11 +5966,13 @@ impl Store {
             return Err(StoreError::NotFound(config_id.to_string()));
         }
         if let Some(preset) = preset_id {
-            let now = now_unix();
-            let _ = tx.execute(
-                "UPDATE route_presets SET last_used_at = ?1 WHERE id = ?2",
-                params![now, preset.parse::<i64>().unwrap_or(-1)],
-            );
+            if crate::preset::DefaultPreset::from_id(preset).is_none() {
+                let now = now_unix();
+                let _ = tx.execute(
+                    "UPDATE route_presets SET last_used_at = ?1 WHERE id = ?2",
+                    params![now, preset.parse::<i64>().unwrap_or(-1)],
+                );
+            }
         }
         tx.commit()?;
         self.get(config_id)?
@@ -6263,6 +6267,7 @@ impl Store {
             )]));
         }
         let removed = tx.execute("DELETE FROM route_presets WHERE id = ?1", params![rowid])?;
+        Self::reset_global_preset_if_deleted(&tx, id)?;
         tx.commit()?;
         Ok(removed > 0)
     }
@@ -6281,6 +6286,7 @@ impl Store {
             params![id],
         )?;
         let removed = tx.execute("DELETE FROM route_presets WHERE id = ?1", params![rowid])?;
+        Self::reset_global_preset_if_deleted(&tx, id)?;
         tx.commit()?;
         Ok(removed > 0)
     }
@@ -7613,6 +7619,7 @@ impl Store {
                 Self::META_RESTORE_RUNNING,
                 Self::META_RUNNING_IDS,
                 Self::META_SUBS_AUTO_REFRESH,
+                Self::META_GLOBAL_PRESET,
             ] {
                 if let Some(v) = self.get_meta(key)? {
                     meta.insert(key.to_string(), serde_json::Value::String(v));
@@ -8011,6 +8018,7 @@ impl Store {
             Self::META_RESTORE_RUNNING,
             Self::META_RUNNING_IDS,
             Self::META_SUBS_AUTO_REFRESH,
+            Self::META_GLOBAL_PRESET,
         ] {
             if let Some(v) = meta_json.get(key).and_then(|v| v.as_str()) {
                 if key == Self::META_RUNNING_IDS {
@@ -8022,6 +8030,22 @@ impl Store {
 
                 if key == Self::META_SUBS_AUTO_REFRESH && v != "0" && v != "1" {
                     return Err(invalid("meta.subs_auto_refresh is corrupt".to_string()));
+                }
+
+                if key == Self::META_GLOBAL_PRESET {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 128
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(invalid("meta.global_preset_id is corrupt".to_string()));
+                    }
+                    if crate::preset::DefaultPreset::from_id(trimmed).is_some()
+                        || preset_rows.iter().any(|p| p.id.to_string() == trimmed)
+                    {
+                        meta_rows.push((key.to_string(), trimmed.to_string()));
+                    }
+                    continue;
                 }
                 meta_rows.push((key.to_string(), v.to_string()));
             }
@@ -8525,6 +8549,71 @@ impl Store {
 
     pub fn set_subs_auto_refresh_enabled(&mut self, on: bool) -> Result<(), StoreError> {
         self.set_meta(Self::META_SUBS_AUTO_REFRESH, if on { "1" } else { "0" })
+    }
+
+    pub const META_GLOBAL_PRESET: &str = "global_preset_id";
+
+    fn reset_global_preset_if_deleted(
+        conn: &Connection,
+        deleted_id: &str,
+    ) -> Result<(), StoreError> {
+        if let Some(current) = Self::meta_value(conn, Self::META_GLOBAL_PRESET)? {
+            if current.trim() == deleted_id {
+                Self::meta_write(
+                    conn,
+                    Self::META_GLOBAL_PRESET,
+                    crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn global_preset_id(&self) -> Result<String, StoreError> {
+        let Some(stored) = self.get_meta(Self::META_GLOBAL_PRESET)? else {
+            return Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string());
+        };
+        let trimmed = stored.trim();
+        if trimmed.is_empty() {
+            return Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string());
+        }
+        if crate::preset::DefaultPreset::from_id(trimmed).is_some() {
+            return Ok(trimmed.to_string());
+        }
+        if self.get_preset(trimmed)?.is_some() {
+            return Ok(trimmed.to_string());
+        }
+        Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string())
+    }
+
+    pub fn set_global_preset_id(&mut self, id: &str) -> Result<(), StoreError> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Preset(
+                "global preset id must not be empty".to_string(),
+            ));
+        }
+        if crate::preset::DefaultPreset::from_id(trimmed).is_some() {
+            return self.set_meta(Self::META_GLOBAL_PRESET, trimmed);
+        }
+        let Some(preset) = self.get_preset(trimmed)? else {
+            return Err(StoreError::Preset(format!("unknown preset \"{trimmed}\"")));
+        };
+        let rules = preset.rules().map_err(StoreError::Preset)?;
+        if rules.is_empty() {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "preset",
+                "preset has no rules yet — add rules or refresh it before setting it as global default",
+            )]));
+        }
+        let staged = self.staged_rule_set_names()?;
+        if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "preset",
+                error.message,
+            )]));
+        }
+        self.set_meta(Self::META_GLOBAL_PRESET, trimmed)
     }
 
     fn group_skip_key(group: &str) -> String {
@@ -16785,7 +16874,9 @@ mod tests {
 
     #[test]
     fn t48_preset_attach_generate_deleted_id_integration() {
-        use crate::engine::{generate_mihomo_config, outbound_tag};
+        use crate::engine::{
+            generate_mihomo_config, generate_mihomo_config_with_presets, outbound_tag,
+        };
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let row = t48_seed_vless(&mut store, "Row");
         let preset = store
@@ -16794,10 +16885,6 @@ mod tests {
         store
             .set_config_preset(&row.id, Some(&preset.id))
             .expect("attach works");
-        // A mihomo document routes each listener through its own proxy and
-        // `rules` is the fixed MATCH,REJECT backstop, so an attached preset
-        // reaches the engine as no rule at all. The store still records the
-        // attachment; the document must not pretend to honour it.
         let rules_map = store.preset_rules_map().expect("rules map reads");
         assert_eq!(
             rules_map.get(&preset.id).map(Vec::len),
@@ -16810,17 +16897,27 @@ mod tests {
             Some(preset.id.as_str()),
             "the row records the attachment"
         );
-        let generated = generate_mihomo_config(&rows).expect("attached set generates");
+        let generated = generate_mihomo_config_with_presets(
+            &rows,
+            &rules_map,
+            &store.global_preset_id().expect("global preset"),
+        )
+        .expect("attached set generates with store rules");
         let document = generated.value();
-        assert_eq!(
-            document["rules"],
-            serde_json::json!(["MATCH,REJECT"]),
-            "no preset rule reaches the mihomo document"
+        let rules = document["rules"].as_array().expect("rules array");
+        assert!(
+            rules.iter().any(|r| {
+                r.as_str()
+                    .is_some_and(|s| s.contains("DOMAIN,example.com") && s.ends_with(",out-1"))
+            }) && rules.iter().any(|r| {
+                r.as_str()
+                    .is_some_and(|s| s.contains("DST-PORT,25") && s.ends_with(",REJECT"))
+            }),
+            "attached preset rules compile into the mihomo document: {rules:?}"
         );
-        assert_eq!(
-            document["listeners"][0]["proxy"],
-            serde_json::json!(outbound_tag(&row.id)),
-            "the row keeps its own listener"
+        assert!(
+            document["listeners"][0].get("proxy").is_none(),
+            "routed listener omits static proxy pin so mihomo consults rules"
         );
         assert!(
             store.delete_preset(&preset.id).is_err(),
@@ -16853,6 +16950,12 @@ mod tests {
         let rows = store.list().expect("list works");
         assert_eq!(rows[0].preset_id, None, "swept clean");
         assert!(store.preset_rules_map().is_ok(), "swept map reads");
+        let after_sweep = generate_mihomo_config(&rows).expect("swept set generates");
+        assert_eq!(
+            after_sweep.value()["listeners"][0]["proxy"],
+            serde_json::json!(outbound_tag(&row.id)),
+            "swept row keeps its own listener"
+        );
     }
 
     #[test]
@@ -19587,6 +19690,148 @@ mod tests {
             store.get_meta(Store::META_GEOMETRY).expect("meta read"),
             None,
             "a non-finite rectangle leaves no row behind"
+        );
+    }
+
+    #[test]
+    fn m9_global_preset_defaults_validates_resets_on_delete_and_roundtrips_export() {
+        use crate::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
+
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        assert_eq!(
+            store.global_preset_id().expect("default global preset"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "absent meta defaults to BypassLan"
+        );
+
+        store
+            .set_global_preset_id(GLOBAL_PRESET_PROXY_ALL_ID)
+            .expect("ProxyAll writes");
+        assert_eq!(
+            store.global_preset_id().expect("ProxyAll reads"),
+            GLOBAL_PRESET_PROXY_ALL_ID
+        );
+
+        let custom = store
+            .create_preset("Office", "manual", None, &t37_rules_json())
+            .expect("custom preset creates");
+        store
+            .set_global_preset_id(&custom.id)
+            .expect("custom preset writes");
+        assert_eq!(
+            store.global_preset_id().expect("custom preset reads"),
+            custom.id
+        );
+
+        let empty = store
+            .create_preset("Empty", "manual", None, &[])
+            .expect("empty preset creates");
+        assert!(
+            matches!(store.set_global_preset_id(""), Err(StoreError::Preset(_))),
+            "empty id rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id("builtin:nope"),
+                Err(StoreError::Preset(_))
+            ),
+            "unknown builtin rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id("999999"),
+                Err(StoreError::Preset(_))
+            ),
+            "missing custom preset rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id(&empty.id),
+                Err(StoreError::Invalid(_))
+            ),
+            "empty custom preset rejected"
+        );
+
+        // Export + restore preserves custom global_preset_id.
+        let payload = store.export_library_json().expect("export works");
+        let mut restored = Store::open_in_memory().expect("target opens");
+        restored
+            .restore_library_json(&payload)
+            .expect("restore works");
+        assert_eq!(
+            restored.global_preset_id().expect("restored global preset"),
+            custom.id,
+            "export/restore preserves custom global_preset_id"
+        );
+
+        // Deleting the custom preset via delete_preset_detaching resets global_preset_id to BypassLan.
+        assert!(restored
+            .delete_preset_detaching(&custom.id)
+            .expect("delete_preset_detaching works"));
+        assert_eq!(
+            restored
+                .global_preset_id()
+                .expect("reset after detaching delete"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "deleting global custom preset resets to BypassLan"
+        );
+
+        // Same for delete_preset.
+        let custom2 = restored
+            .create_preset("Office2", "manual", None, &t37_rules_json())
+            .expect("second preset creates");
+        restored
+            .set_global_preset_id(&custom2.id)
+            .expect("set second global");
+        assert!(restored
+            .delete_preset(&custom2.id)
+            .expect("delete_preset works"));
+        assert_eq!(
+            restored.global_preset_id().expect("reset after delete"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "delete_preset also resets global_preset_id to BypassLan"
+        );
+
+        // Dangling custom UUID planted directly in meta falls back cleanly to BypassLan.
+        restored
+            .set_meta(Store::META_GLOBAL_PRESET, "424242")
+            .expect("plant dangling");
+        assert_eq!(
+            restored.global_preset_id().expect("dangling fallback"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "missing custom preset falls back to BypassLan"
+        );
+    }
+
+    #[test]
+    fn m9_set_config_preset_accepts_builtin_ids() {
+        use crate::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
+
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let row = t37_seed_row(&mut store, "Row");
+
+        let bypass = store
+            .set_config_preset(&row.id, Some(GLOBAL_PRESET_BYPASS_LAN_ID))
+            .expect("attach BypassLan builtin");
+        assert_eq!(
+            bypass.preset_id.as_deref(),
+            Some(GLOBAL_PRESET_BYPASS_LAN_ID)
+        );
+
+        let proxy_all = store
+            .set_config_preset(&row.id, Some(GLOBAL_PRESET_PROXY_ALL_ID))
+            .expect("attach ProxyAll builtin");
+        assert_eq!(
+            proxy_all.preset_id.as_deref(),
+            Some(GLOBAL_PRESET_PROXY_ALL_ID)
+        );
+
+        assert!(
+            matches!(
+                store.set_config_preset(&row.id, Some("builtin:bogus")),
+                Err(StoreError::NotFound(_))
+            ),
+            "unknown builtin id still fails"
         );
     }
 
