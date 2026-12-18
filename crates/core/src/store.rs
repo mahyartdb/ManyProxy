@@ -43,6 +43,7 @@ pub const VALID_PROTOCOLS: &[&str] = &[
     "mieru",
     "juicity",
     "trusttunnel",
+    "openvpn",
 ];
 
 pub const AUTO_PORT_START: u16 = 10801;
@@ -1592,8 +1593,9 @@ fn decode_bind_host_extras(raw: &str) -> Vec<String> {
 }
 
 fn canonical_protocol(raw: &str) -> Option<String> {
-    // The enum knows openvpn, tailscale and masque; the store does not offer
-    // them yet, and an unstorable protocol must stay an "unknown protocol".
+    // The enum still knows tailscale and masque beyond this list; the store
+    // does not offer them yet, and an unstorable protocol must stay an
+    // "unknown protocol".
     Protocol::parse(raw)
         .map(Protocol::as_str)
         .filter(|protocol| VALID_PROTOCOLS.contains(protocol))
@@ -1616,6 +1618,7 @@ pub fn protocol_params_template(protocol: &str) -> String {
         "wireguard" | "amneziawg" => 51820,
         "ssh" => 22,
         "socks" => 1080,
+        "openvpn" => 1194,
         _ => 443,
     };
     let mut params = serde_json::Map::new();
@@ -1663,6 +1666,10 @@ pub fn protocol_params_template(protocol: &str) -> String {
             blank(&mut params, "password");
         }
         "noise" => blank(&mut params, "key"),
+        "openvpn" => {
+            blank(&mut params, "proto");
+            blank(&mut params, "ca");
+        }
         _ => {}
     }
     serde_json::Value::Object(params).to_string()
@@ -1752,6 +1759,8 @@ fn fold_tls_details(
             "allowInsecure",
             "allow_insecure",
             "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
         ],
         fold.insecure,
     );
@@ -2452,6 +2461,8 @@ pub fn fold_tls_forced_into_params(params_raw: &str, fold: &TlsForcedFold) -> St
             "allowInsecure",
             "allow_insecure",
             "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
         ],
         fold.insecure,
     );
@@ -4378,6 +4389,107 @@ impl WindowGeometry {
     }
 }
 
+/// The shell's panes as the user left them: each side pane's width and open
+/// state, and the console's height and open state. Nothing opens, closes or
+/// resizes on its own, so these are the only places a pane's shape comes
+/// from besides its default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneLayout {
+    pub nav_width: f32,
+    pub nav_open: bool,
+    pub inspector_width: f32,
+    pub inspector_open: bool,
+    pub console_open: bool,
+    pub console_height: f32,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl PaneLayout {
+    pub const NAV_WIDTH_DEFAULT: f32 = 220.;
+    pub const NAV_WIDTH_MIN: f32 = 176.;
+    pub const NAV_WIDTH_MAX: f32 = 320.;
+    pub const INSPECTOR_WIDTH_DEFAULT: f32 = 300.;
+    pub const INSPECTOR_WIDTH_MIN: f32 = 260.;
+    pub const INSPECTOR_WIDTH_MAX: f32 = 420.;
+    pub const CONSOLE_HEIGHT_DEFAULT: f32 = 240.;
+    pub const CONSOLE_HEIGHT_MIN: f32 = 160.;
+    pub const CONSOLE_HEIGHT_MAX: f32 = 480.;
+
+    pub const DEFAULT: PaneLayout = PaneLayout {
+        nav_width: Self::NAV_WIDTH_DEFAULT,
+        nav_open: true,
+        inspector_width: Self::INSPECTOR_WIDTH_DEFAULT,
+        inspector_open: false,
+        console_open: false,
+        console_height: Self::CONSOLE_HEIGHT_DEFAULT,
+    };
+
+    /// Canonical meta payload, one number or flag per field.
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"nav_width\":{},\"nav_open\":{},\"inspector_width\":{},\"inspector_open\":{},\"console_open\":{},\"console_height\":{}}}",
+            self.nav_width,
+            self.nav_open,
+            self.inspector_width,
+            self.inspector_open,
+            self.console_open,
+            self.console_height
+        )
+    }
+
+    /// Clamps every width into its pane's range, so a hand-edited or stale
+    /// row can only reshape a pane, never push it off screen.
+    pub fn clamped(self) -> Self {
+        Self {
+            nav_width: finite_or(self.nav_width, Self::NAV_WIDTH_DEFAULT)
+                .clamp(Self::NAV_WIDTH_MIN, Self::NAV_WIDTH_MAX),
+            inspector_width: finite_or(self.inspector_width, Self::INSPECTOR_WIDTH_DEFAULT)
+                .clamp(Self::INSPECTOR_WIDTH_MIN, Self::INSPECTOR_WIDTH_MAX),
+            console_height: finite_or(self.console_height, Self::CONSOLE_HEIGHT_DEFAULT)
+                .clamp(Self::CONSOLE_HEIGHT_MIN, Self::CONSOLE_HEIGHT_MAX),
+            ..self
+        }
+    }
+
+    /// Tolerant read: a missing, unparsable or incomplete object reads as
+    /// the defaults. A present field keeps its value; an absent one does not.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(raw.trim()) else {
+            return None;
+        };
+        let number = |key: &str| {
+            map.get(key)
+                .and_then(|value| value.as_f64())
+                .map(|value| value as f32)
+        };
+        let flag = |key: &str| map.get(key).and_then(|value| value.as_bool());
+        Some(
+            Self {
+                nav_width: number("nav_width")?,
+                nav_open: flag("nav_open")?,
+                inspector_width: number("inspector_width")?,
+                inspector_open: flag("inspector_open")?,
+                console_open: flag("console_open")?,
+                console_height: number("console_height")?,
+            }
+            .clamped(),
+        )
+    }
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 pub struct Store {
     conn: Connection,
 
@@ -5800,47 +5912,49 @@ impl Store {
             Err(_) => return Err(StoreError::NotFound(config_id.to_string())),
         };
         if let Some(preset) = preset_id {
-            let rowid_preset: i64 = preset.parse().unwrap_or(-1);
-            let rule_count: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM route_presets WHERE id = ?1",
-                params![rowid_preset],
-                |row| row.get(0),
-            )?;
-            if rule_count == 0 {
-                return Err(StoreError::NotFound(preset.to_string()));
-            }
+            if crate::preset::DefaultPreset::from_id(preset).is_none() {
+                let rowid_preset: i64 = preset.parse().unwrap_or(-1);
+                let rule_count: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM route_presets WHERE id = ?1",
+                    params![rowid_preset],
+                    |row| row.get(0),
+                )?;
+                if rule_count == 0 {
+                    return Err(StoreError::NotFound(preset.to_string()));
+                }
 
-            let rules_json: String = self.conn.query_row(
-                "SELECT rules_json FROM route_presets WHERE id = ?1",
-                params![rowid_preset],
-                |row| row.get(0),
-            )?;
-            let empty = serde_json::from_str::<serde_json::Value>(&rules_json)
-                .ok()
-                .and_then(|value| value.as_array().cloned())
-                .is_some_and(|rules| rules.is_empty());
-            if empty {
-                return Err(StoreError::Invalid(vec![FieldError::new(
-                    "preset",
-                    "preset has no rules yet — refresh it before attaching",
-                )]));
-            }
-
-            // T-12 attachment-time validation: every `rule_set` reference must
-            // name a staged set at the moment the preset attaches to a row.
-            // Same loudness taste as unknown exits — loud here, loud again at
-            // config generation, never silent.
-            let staged = self.staged_rule_set_names()?;
-            let rules: Vec<serde_json::Value> =
-                serde_json::from_str::<serde_json::Value>(&rules_json)
+                let rules_json: String = self.conn.query_row(
+                    "SELECT rules_json FROM route_presets WHERE id = ?1",
+                    params![rowid_preset],
+                    |row| row.get(0),
+                )?;
+                let empty = serde_json::from_str::<serde_json::Value>(&rules_json)
                     .ok()
                     .and_then(|value| value.as_array().cloned())
-                    .unwrap_or_default();
-            if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
-                return Err(StoreError::Invalid(vec![FieldError::new(
-                    "preset",
-                    error.message,
-                )]));
+                    .is_some_and(|rules| rules.is_empty());
+                if empty {
+                    return Err(StoreError::Invalid(vec![FieldError::new(
+                        "preset",
+                        "preset has no rules yet — refresh it before attaching",
+                    )]));
+                }
+
+                // T-12 attachment-time validation: every `rule_set` reference must
+                // name a staged set at the moment the preset attaches to a row.
+                // Same loudness taste as unknown exits — loud here, loud again at
+                // config generation, never silent.
+                let staged = self.staged_rule_set_names()?;
+                let rules: Vec<serde_json::Value> =
+                    serde_json::from_str::<serde_json::Value>(&rules_json)
+                        .ok()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default();
+                if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
+                    return Err(StoreError::Invalid(vec![FieldError::new(
+                        "preset",
+                        error.message,
+                    )]));
+                }
             }
         }
         let tx = self.conn.transaction()?;
@@ -5852,11 +5966,13 @@ impl Store {
             return Err(StoreError::NotFound(config_id.to_string()));
         }
         if let Some(preset) = preset_id {
-            let now = now_unix();
-            let _ = tx.execute(
-                "UPDATE route_presets SET last_used_at = ?1 WHERE id = ?2",
-                params![now, preset.parse::<i64>().unwrap_or(-1)],
-            );
+            if crate::preset::DefaultPreset::from_id(preset).is_none() {
+                let now = now_unix();
+                let _ = tx.execute(
+                    "UPDATE route_presets SET last_used_at = ?1 WHERE id = ?2",
+                    params![now, preset.parse::<i64>().unwrap_or(-1)],
+                );
+            }
         }
         tx.commit()?;
         self.get(config_id)?
@@ -6151,6 +6267,7 @@ impl Store {
             )]));
         }
         let removed = tx.execute("DELETE FROM route_presets WHERE id = ?1", params![rowid])?;
+        Self::reset_global_preset_if_deleted(&tx, id)?;
         tx.commit()?;
         Ok(removed > 0)
     }
@@ -6169,6 +6286,7 @@ impl Store {
             params![id],
         )?;
         let removed = tx.execute("DELETE FROM route_presets WHERE id = ?1", params![rowid])?;
+        Self::reset_global_preset_if_deleted(&tx, id)?;
         tx.commit()?;
         Ok(removed > 0)
     }
@@ -7501,6 +7619,7 @@ impl Store {
                 Self::META_RESTORE_RUNNING,
                 Self::META_RUNNING_IDS,
                 Self::META_SUBS_AUTO_REFRESH,
+                Self::META_GLOBAL_PRESET,
             ] {
                 if let Some(v) = self.get_meta(key)? {
                     meta.insert(key.to_string(), serde_json::Value::String(v));
@@ -7899,6 +8018,7 @@ impl Store {
             Self::META_RESTORE_RUNNING,
             Self::META_RUNNING_IDS,
             Self::META_SUBS_AUTO_REFRESH,
+            Self::META_GLOBAL_PRESET,
         ] {
             if let Some(v) = meta_json.get(key).and_then(|v| v.as_str()) {
                 if key == Self::META_RUNNING_IDS {
@@ -7910,6 +8030,22 @@ impl Store {
 
                 if key == Self::META_SUBS_AUTO_REFRESH && v != "0" && v != "1" {
                     return Err(invalid("meta.subs_auto_refresh is corrupt".to_string()));
+                }
+
+                if key == Self::META_GLOBAL_PRESET {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 128
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(invalid("meta.global_preset_id is corrupt".to_string()));
+                    }
+                    if crate::preset::DefaultPreset::from_id(trimmed).is_some()
+                        || preset_rows.iter().any(|p| p.id.to_string() == trimmed)
+                    {
+                        meta_rows.push((key.to_string(), trimmed.to_string()));
+                    }
+                    continue;
                 }
                 meta_rows.push((key.to_string(), v.to_string()));
             }
@@ -8413,6 +8549,71 @@ impl Store {
 
     pub fn set_subs_auto_refresh_enabled(&mut self, on: bool) -> Result<(), StoreError> {
         self.set_meta(Self::META_SUBS_AUTO_REFRESH, if on { "1" } else { "0" })
+    }
+
+    pub const META_GLOBAL_PRESET: &str = "global_preset_id";
+
+    fn reset_global_preset_if_deleted(
+        conn: &Connection,
+        deleted_id: &str,
+    ) -> Result<(), StoreError> {
+        if let Some(current) = Self::meta_value(conn, Self::META_GLOBAL_PRESET)? {
+            if current.trim() == deleted_id {
+                Self::meta_write(
+                    conn,
+                    Self::META_GLOBAL_PRESET,
+                    crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn global_preset_id(&self) -> Result<String, StoreError> {
+        let Some(stored) = self.get_meta(Self::META_GLOBAL_PRESET)? else {
+            return Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string());
+        };
+        let trimmed = stored.trim();
+        if trimmed.is_empty() {
+            return Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string());
+        }
+        if crate::preset::DefaultPreset::from_id(trimmed).is_some() {
+            return Ok(trimmed.to_string());
+        }
+        if self.get_preset(trimmed)?.is_some() {
+            return Ok(trimmed.to_string());
+        }
+        Ok(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string())
+    }
+
+    pub fn set_global_preset_id(&mut self, id: &str) -> Result<(), StoreError> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Preset(
+                "global preset id must not be empty".to_string(),
+            ));
+        }
+        if crate::preset::DefaultPreset::from_id(trimmed).is_some() {
+            return self.set_meta(Self::META_GLOBAL_PRESET, trimmed);
+        }
+        let Some(preset) = self.get_preset(trimmed)? else {
+            return Err(StoreError::Preset(format!("unknown preset \"{trimmed}\"")));
+        };
+        let rules = preset.rules().map_err(StoreError::Preset)?;
+        if rules.is_empty() {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "preset",
+                "preset has no rules yet — add rules or refresh it before setting it as global default",
+            )]));
+        }
+        let staged = self.staged_rule_set_names()?;
+        if let Err(error) = crate::preset::validate_rule_set_refs_staged(&rules, &staged) {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "preset",
+                error.message,
+            )]));
+        }
+        self.set_meta(Self::META_GLOBAL_PRESET, trimmed)
     }
 
     fn group_skip_key(group: &str) -> String {
@@ -8946,6 +9147,28 @@ impl Store {
     pub fn set_inspector_width(&mut self, width: f32) -> Result<(), StoreError> {
         let clamped = width.clamp(Self::INSPECTOR_WIDTH_MIN, Self::INSPECTOR_WIDTH_MAX);
         self.set_meta(Self::META_INSPECTOR_WIDTH, &clamped.to_string())
+    }
+
+    /// The shell's pane widths and open states, in one meta row beside the
+    /// column layout. Absent or corrupt reads as the defaults; a stale value
+    /// clamps into its pane's range on the way out. The one thing an older
+    /// build saved was the inspector's width, under `inspector_width`, in a
+    /// narrower range: with no pane row yet, that width seeds this one.
+    pub const META_PANE_LAYOUT: &str = "pane_layout";
+
+    pub fn pane_layout(&self) -> PaneLayout {
+        match self.get_meta(Self::META_PANE_LAYOUT) {
+            Ok(Some(raw)) => PaneLayout::from_json(&raw).unwrap_or_default(),
+            _ => PaneLayout {
+                inspector_width: self.inspector_width(),
+                ..PaneLayout::default()
+            }
+            .clamped(),
+        }
+    }
+
+    pub fn set_pane_layout(&mut self, panes: PaneLayout) -> Result<(), StoreError> {
+        self.set_meta(Self::META_PANE_LAYOUT, &panes.clamped().to_json())
     }
 
     /// T-31: the kept-log ring cap, additive beside the other meta keys.
@@ -13969,7 +14192,7 @@ mod tests {
     fn t01_picker_virtual_and_pristine_rules() {
         assert_eq!(
             VALID_PROTOCOLS.len(),
-            27,
+            28,
             "picker lists exactly the canonical types"
         );
         for virtual_proto in [
@@ -14014,9 +14237,11 @@ mod tests {
         );
         assert_eq!(
             canonical_protocol("openvpn"),
-            None,
-            "enum-only protocols are not storable yet"
+            Some("openvpn".to_string()),
+            "openvpn became storable with its .ovpn import"
         );
+        assert_eq!(canonical_protocol("tailscale"), None);
+        assert_eq!(canonical_protocol("masque"), None);
 
         assert_eq!(
             pristine_template_rewrite(&vless_starter, "vless", "chain"),
@@ -14170,6 +14395,20 @@ mod tests {
             serde_json::from_str(&cleared).expect("insecure off folds");
         assert!(cleared_value.get("allowInsecure").is_none());
         assert!(cleared_value.get("insecure").is_none());
+
+        let skip_alias = "{\"security\":\"tls\",\"skip-cert-verify\":true}";
+        let cleared_skip = fold_tls_optional_into_params(
+            skip_alias,
+            &TlsOptionalFold {
+                enable: true,
+                insecure: false,
+                ..Default::default()
+            },
+        );
+        let cleared_skip_value: serde_json::Value =
+            serde_json::from_str(&cleared_skip).expect("skip-cert-verify off folds");
+        assert!(cleared_skip_value.get("skip-cert-verify").is_none());
+        assert!(cleared_skip_value.get("insecure").is_none());
 
         let mux_on = fold_mux_into_params(
             bare,
@@ -15876,14 +16115,7 @@ mod tests {
         }
         assert_eq!(
             refused_for_protocol,
-            [
-                "shadowtls",
-                "noise",
-                "juicity",
-                "openvpn",
-                "tailscale",
-                "masque"
-            ],
+            ["shadowtls", "noise", "juicity", "tailscale", "masque"],
             "the engine's UnsupportedProtocol set, in Protocol::ALL order"
         );
         let chain_refusal = rule_of("chain").expect_err("a chain row is never a hop");
@@ -16642,7 +16874,9 @@ mod tests {
 
     #[test]
     fn t48_preset_attach_generate_deleted_id_integration() {
-        use crate::engine::{generate_mihomo_config, outbound_tag};
+        use crate::engine::{
+            generate_mihomo_config, generate_mihomo_config_with_presets, outbound_tag,
+        };
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let row = t48_seed_vless(&mut store, "Row");
         let preset = store
@@ -16651,10 +16885,6 @@ mod tests {
         store
             .set_config_preset(&row.id, Some(&preset.id))
             .expect("attach works");
-        // A mihomo document routes each listener through its own proxy and
-        // `rules` is the fixed MATCH,REJECT backstop, so an attached preset
-        // reaches the engine as no rule at all. The store still records the
-        // attachment; the document must not pretend to honour it.
         let rules_map = store.preset_rules_map().expect("rules map reads");
         assert_eq!(
             rules_map.get(&preset.id).map(Vec::len),
@@ -16667,17 +16897,27 @@ mod tests {
             Some(preset.id.as_str()),
             "the row records the attachment"
         );
-        let generated = generate_mihomo_config(&rows).expect("attached set generates");
+        let generated = generate_mihomo_config_with_presets(
+            &rows,
+            &rules_map,
+            &store.global_preset_id().expect("global preset"),
+        )
+        .expect("attached set generates with store rules");
         let document = generated.value();
-        assert_eq!(
-            document["rules"],
-            serde_json::json!(["MATCH,REJECT"]),
-            "no preset rule reaches the mihomo document"
+        let rules = document["rules"].as_array().expect("rules array");
+        assert!(
+            rules.iter().any(|r| {
+                r.as_str()
+                    .is_some_and(|s| s.contains("DOMAIN,example.com") && s.ends_with(",out-1"))
+            }) && rules.iter().any(|r| {
+                r.as_str()
+                    .is_some_and(|s| s.contains("DST-PORT,25") && s.ends_with(",REJECT"))
+            }),
+            "attached preset rules compile into the mihomo document: {rules:?}"
         );
-        assert_eq!(
-            document["listeners"][0]["proxy"],
-            serde_json::json!(outbound_tag(&row.id)),
-            "the row keeps its own listener"
+        assert!(
+            document["listeners"][0].get("proxy").is_none(),
+            "routed listener omits static proxy pin so mihomo consults rules"
         );
         assert!(
             store.delete_preset(&preset.id).is_err(),
@@ -16710,6 +16950,12 @@ mod tests {
         let rows = store.list().expect("list works");
         assert_eq!(rows[0].preset_id, None, "swept clean");
         assert!(store.preset_rules_map().is_ok(), "swept map reads");
+        let after_sweep = generate_mihomo_config(&rows).expect("swept set generates");
+        assert_eq!(
+            after_sweep.value()["listeners"][0]["proxy"],
+            serde_json::json!(outbound_tag(&row.id)),
+            "swept row keeps its own listener"
+        );
     }
 
     #[test]
@@ -19220,6 +19466,99 @@ mod tests {
         }
     }
 
+    /// The shell's panes persist in one meta row, clamp into their ranges
+    /// on the way in and out, and a junk or partial row reads as defaults.
+    #[test]
+    fn pane_layout_round_trips_and_clamps() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        assert_eq!(
+            store.pane_layout(),
+            PaneLayout::default(),
+            "absent meta reads as the defaults"
+        );
+        assert_eq!(
+            store.get_meta(Store::META_PANE_LAYOUT).expect("meta read"),
+            None,
+            "the default writes no meta row"
+        );
+        // An older build saved the inspector's width alone, in a narrower
+        // range: until the pane row exists it seeds this one, clamped into
+        // the new range, and every other pane starts at its default.
+        for (saved, expected) in [(300.0, 300.0), (240.0, 260.0), (360.0, 360.0)] {
+            store
+                .set_inspector_width(saved)
+                .expect("the old key writes");
+            assert_eq!(
+                store.pane_layout(),
+                PaneLayout {
+                    inspector_width: expected,
+                    ..PaneLayout::default()
+                },
+                "the old width {saved} seeds the pane layout"
+            );
+            assert_eq!(
+                store.get_meta(Store::META_PANE_LAYOUT).expect("meta read"),
+                None,
+                "and the migration writes nothing until the panes change"
+            );
+        }
+        // Once the pane row exists it wins, and the old key is no longer read.
+        store
+            .set_pane_layout(PaneLayout {
+                inspector_width: 410.0,
+                ..PaneLayout::default()
+            })
+            .expect("panes write");
+        assert_eq!(store.pane_layout().inspector_width, 410.0);
+        store
+            .set_inspector_width(240.0)
+            .expect("the old key writes");
+        assert_eq!(
+            store.pane_layout().inspector_width,
+            410.0,
+            "the pane row outranks the old key"
+        );
+
+        let panes = PaneLayout {
+            nav_width: 300.0,
+            nav_open: false,
+            inspector_width: 410.0,
+            inspector_open: true,
+            console_open: true,
+            console_height: 320.0,
+        };
+        store.set_pane_layout(panes).expect("panes write");
+        assert_eq!(store.pane_layout(), panes, "every field round-trips");
+
+        store
+            .set_pane_layout(PaneLayout {
+                nav_width: 10.0,
+                inspector_width: 5_000.0,
+                console_height: 1.0,
+                ..PaneLayout::default()
+            })
+            .expect("wild panes write");
+        assert_eq!(
+            store.pane_layout(),
+            PaneLayout {
+                nav_width: PaneLayout::NAV_WIDTH_MIN,
+                inspector_width: PaneLayout::INSPECTOR_WIDTH_MAX,
+                console_height: PaneLayout::CONSOLE_HEIGHT_MIN,
+                ..PaneLayout::default()
+            },
+            "widths clamp into their ranges"
+        );
+
+        for (junk, why) in [
+            ("not-a-number", "junk"),
+            ("{\"nav_width\":300}", "a partial object"),
+            ("{\"nav_width\":\"wide\",\"nav_open\":true,\"inspector_width\":300,\"inspector_open\":false,\"console_open\":false,\"console_height\":240}", "a string where a number belongs"),
+        ] {
+            store.set_meta(Store::META_PANE_LAYOUT, junk).expect("junk writes");
+            assert_eq!(store.pane_layout(), PaneLayout::default(), "{why} reads as the defaults");
+        }
+    }
+
     /// T-32: the window rectangle rides the meta family as
     /// `{x,y,width,height}` logical points; an absent key writes nothing.
     #[test]
@@ -19351,6 +19690,148 @@ mod tests {
             store.get_meta(Store::META_GEOMETRY).expect("meta read"),
             None,
             "a non-finite rectangle leaves no row behind"
+        );
+    }
+
+    #[test]
+    fn m9_global_preset_defaults_validates_resets_on_delete_and_roundtrips_export() {
+        use crate::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
+
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        assert_eq!(
+            store.global_preset_id().expect("default global preset"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "absent meta defaults to BypassLan"
+        );
+
+        store
+            .set_global_preset_id(GLOBAL_PRESET_PROXY_ALL_ID)
+            .expect("ProxyAll writes");
+        assert_eq!(
+            store.global_preset_id().expect("ProxyAll reads"),
+            GLOBAL_PRESET_PROXY_ALL_ID
+        );
+
+        let custom = store
+            .create_preset("Office", "manual", None, &t37_rules_json())
+            .expect("custom preset creates");
+        store
+            .set_global_preset_id(&custom.id)
+            .expect("custom preset writes");
+        assert_eq!(
+            store.global_preset_id().expect("custom preset reads"),
+            custom.id
+        );
+
+        let empty = store
+            .create_preset("Empty", "manual", None, &[])
+            .expect("empty preset creates");
+        assert!(
+            matches!(store.set_global_preset_id(""), Err(StoreError::Preset(_))),
+            "empty id rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id("builtin:nope"),
+                Err(StoreError::Preset(_))
+            ),
+            "unknown builtin rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id("999999"),
+                Err(StoreError::Preset(_))
+            ),
+            "missing custom preset rejected"
+        );
+        assert!(
+            matches!(
+                store.set_global_preset_id(&empty.id),
+                Err(StoreError::Invalid(_))
+            ),
+            "empty custom preset rejected"
+        );
+
+        // Export + restore preserves custom global_preset_id.
+        let payload = store.export_library_json().expect("export works");
+        let mut restored = Store::open_in_memory().expect("target opens");
+        restored
+            .restore_library_json(&payload)
+            .expect("restore works");
+        assert_eq!(
+            restored.global_preset_id().expect("restored global preset"),
+            custom.id,
+            "export/restore preserves custom global_preset_id"
+        );
+
+        // Deleting the custom preset via delete_preset_detaching resets global_preset_id to BypassLan.
+        assert!(restored
+            .delete_preset_detaching(&custom.id)
+            .expect("delete_preset_detaching works"));
+        assert_eq!(
+            restored
+                .global_preset_id()
+                .expect("reset after detaching delete"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "deleting global custom preset resets to BypassLan"
+        );
+
+        // Same for delete_preset.
+        let custom2 = restored
+            .create_preset("Office2", "manual", None, &t37_rules_json())
+            .expect("second preset creates");
+        restored
+            .set_global_preset_id(&custom2.id)
+            .expect("set second global");
+        assert!(restored
+            .delete_preset(&custom2.id)
+            .expect("delete_preset works"));
+        assert_eq!(
+            restored.global_preset_id().expect("reset after delete"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "delete_preset also resets global_preset_id to BypassLan"
+        );
+
+        // Dangling custom UUID planted directly in meta falls back cleanly to BypassLan.
+        restored
+            .set_meta(Store::META_GLOBAL_PRESET, "424242")
+            .expect("plant dangling");
+        assert_eq!(
+            restored.global_preset_id().expect("dangling fallback"),
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            "missing custom preset falls back to BypassLan"
+        );
+    }
+
+    #[test]
+    fn m9_set_config_preset_accepts_builtin_ids() {
+        use crate::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
+
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let row = t37_seed_row(&mut store, "Row");
+
+        let bypass = store
+            .set_config_preset(&row.id, Some(GLOBAL_PRESET_BYPASS_LAN_ID))
+            .expect("attach BypassLan builtin");
+        assert_eq!(
+            bypass.preset_id.as_deref(),
+            Some(GLOBAL_PRESET_BYPASS_LAN_ID)
+        );
+
+        let proxy_all = store
+            .set_config_preset(&row.id, Some(GLOBAL_PRESET_PROXY_ALL_ID))
+            .expect("attach ProxyAll builtin");
+        assert_eq!(
+            proxy_all.preset_id.as_deref(),
+            Some(GLOBAL_PRESET_PROXY_ALL_ID)
+        );
+
+        assert!(
+            matches!(
+                store.set_config_preset(&row.id, Some("builtin:bogus")),
+                Err(StoreError::NotFound(_))
+            ),
+            "unknown builtin id still fails"
         );
     }
 

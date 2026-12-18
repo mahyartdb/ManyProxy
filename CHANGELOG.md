@@ -4,17 +4,60 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Routing presets are applied. A config's rules now reach mihomo: its own preset if it has one, else the global default. Two global defaults ship: `Bypass LAN & localhost` sends local addresses direct and everything else through the config's proxy, and `Proxy all` sends everything through the proxy. Five one-click starters cover AI and dev tools, streaming, social, local network and tracker blocking, and the New preset dialog fills a draft from any of them in one click. A config can also override the default from its right-click menu or the inspector. A multi-hop chain refuses a preset with direct rules and says to use `Proxy all`, because a direct rule would skip the chain's later hops.
+- Subscription URLs and the release feed can be `https://`. The fetch transport speaks TLS, and every guard it had is unchanged: redirects are followed by hand with the policy checked at every hop, the body stays capped, and the address dialled is the one the policy validated.
+- The row menu acts on the whole selection when the right-clicked row is part of one, and gains `Test`, `Edit` and `Delete`.
+- If the last exit was not clean, the next launch says so once, naming how many configs were still marked serving.
+- Configs that are serving are re-tested every 60 seconds while the window shows, so their health figures stay current without a press. Rows on a crashed shard are skipped.
+- A panic writes a crash report into the app-data folder before the app goes down.
+- The config dialog guides each protocol's fields again: constrained choices for network, TLS and transport, per-protocol blocks with their fields, WireGuard and AmneziaWG key generation and UUID generation, the chain hop picker validating hops exactly as the store does, and a help line on every field. The Advanced JSON editor stays beside it, and edits in either fold into the other.
+- The row menu gains `Move to group`, also in the command palette. Choosing the group the row is already in changes nothing.
+- The window, the taskbar and the tray carry the app icon.
+
+### Changed
+
+- The top bar repeats nothing: the window title and the library count are gone from it, and the one count it shows is how many configs the current view holds. `Start` or `Stop` sits with the bar's actions and follows the selection; the filter row shows `Clear` only while a filter is active.
+- The Endpoint column shows the address, host first. Endpoints sort numerically, and the Health and Traffic headers sort by their live figures.
+- Each config's state is a round dot: bright while serving, dim while stopped, a spinner while starting, red when failed.
+- The Traffic column names its figures `TX` and `RX`, and a stopped row shows its zeros.
+- The source strip shows a quota bar with its figures.
+- A confirm that acts on four or more configs states the count instead of listing every name.
+- The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. Some library-formatting helpers in core still hold their words directly.
+- The window remembers its size and place between launches. It is saved once it holds still, never while maximised, and comes back clamped to the display.
+- A data folder that refuses a write raises one standing banner naming the folder, until a write succeeds.
+- Pressing a connection's endpoint in the console copies that endpoint.
+- Deleting a config whose engine refused to stop keeps the config in the library, still serving, and says the delete failed; the row is no longer removed behind a refused stop.
+- The stopped mark's stroke in light mode is a step darker so it meets the 3:1 contrast floor against the paper.
+
+### Fixed
+
+- Share links import with every alias they carry: a VMess link's header type, insecure flag and transport, a VLESS link's packet encoding, WebSocket early data, certificate pinning and Snell fields all reach mihomo, and tracking parameters a link carries no longer stop a config from starting. OpenVPN and AmneziaWG files import and start.
+- The search field's clear button empties the search immediately; it was drawn but did nothing.
+- The subscriptions manager keeps what you typed when you close and reopen it; only pasting an address starts the form over.
+
+### Added
+
+- Settings is a page in the window, opened from `Settings` at the bottom of the left nav, from `Ctrl+,`, or from the command palette. It has four sections: Appearance, Behaviour, Network and Shortcuts, and a search field that narrows it to the settings whose words match. A change is saved as you make it. Appearance holds the appearance (System, Light or Dark), the accent colour in seven presets, the text size from 100% to 150% in steps of 5%, and the row density. Behaviour holds the tray icon, what the close button does, `Restore on launch`, and how many log lines the console keeps. With the tray icon off, closing the window always quits, and `Close button` says so until the icon is back on. Network holds the test URL and the test timeout. Shortcuts lists every command, each beside the key it has. This version has no client that could read a release feed, so Settings offers no update check and its footer carries the version only.
+- The window now lives in the notification area. With the tray icon on, closing the window keeps every config serving and hides the window; double-click the icon or choose `Show` to bring it back. Its menu is `Show`, `Start all`, `Stop all` and `Quit`, and its tooltip is the same `3 serving` the engine bar shows. With the tray icon off, closing quits. With either, quitting while configs are serving asks first and names each one, and the answer is on `Cancel`.
+- `Restore on launch` now needs a config's own `Start with ManyProxy` switch as well as the app-wide setting. Starting a config turns its switch on and stopping turns it off, so the switch records what you mean to keep serving. A config you stopped before closing is not brought back, and launching never turns a switch back on.
+- `manyproxy://add/` links open ManyProxy from a browser, a chat or the Run box. A link arrives from outside the app, so it opens the import preview and nothing is added until you confirm. Opening ManyProxy a second time brings the window you already have back instead of starting a second copy.
+- The command palette (`Ctrl+K`) lists every command, the selected configs' commands first. A command that needs a selected config is never greyed out: it says what it needs, and choosing it with nothing selected tells you what to select in the status line.
+- Routing presets open from the nav. The manager lists each preset with how many rules it has and how many configs use it; a preset can be created, edited, removed, attached to a config and detached. Removing one asks first and detaches it from every config that used it. A preset's rules are edited one rule at a time: each has an action chosen from a fixed list and fields for what it matches. Their rules are kept and shown but not applied yet, and the manager, the attach picker and the inspector each say so.
+
 ### Changed
 
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
 - The three engines (sing-box, the AmneziaWG fork of it, and Xray) are replaced by one, mihomo. Every protocol they served is still served, and Mieru and TrustTunnel are served too. The engine files in the release ZIP go from about 81 MB to about 22 MB. On first start after the upgrade, ManyProxy closes any engine process the previous version left running, and the three old executables can be deleted.
 - Chains no longer reserve a bridge port behind each hop. A chain is one config with one endpoint.
-- Routing presets can still be imported, edited and attached, but their rules are not applied yet: every config uses its own connection. The preset manager and the attach dialog say so. Making presets apply is planned.
 - VLESS configs that use `encryption` connect much less often than before. Import and start still work; expect most connection attempts through such a config to fail.
 - A config of the custom-config kind, which held a hand-written sing-box or Xray config, is accepted by ManyProxy but fails the engine's config check: mihomo does not read that format. The config stays in the library and can be deleted or exported.
+- The library now builds against the same version of the Windows API bindings as the engine's dependencies, so a dependency update can no longer leave the two out of step.
 
 ### Fixed
 
+- The README and the user guide no longer describe a `Check for updates` switch, a Settings > Updates section, an About dialog or an action-bar overflow that this build does not have; `Restore on launch` is described as what it does. The README's shortcut table now lists `Ctrl+Shift+B` and `Ctrl+,`.
 - A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
 - The accent presets kept every primary button at one lightness, which left the Teal and Amber labels unreadable in Light and Indigo and Violet below contrast in Dark. Each accent now sets its fill lightness per appearance so the label stays legible at rest, on hover and when pressed.
 

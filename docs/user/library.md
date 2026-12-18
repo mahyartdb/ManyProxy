@@ -10,9 +10,8 @@ The library is ManyProxy's home: every stored config, listed in one table.
   dot and a refresh arrow. `Routing presets` and `Settings` are pinned at the
   bottom. Clicking any entry narrows the library to that scope; `All configs`
   brings everything back.
-- **Action bar.** The view title with its count, then `Import`, `Add`, the
-  command palette (`Ctrl+K`), and a `⋯` overflow carrying Export, About, and
-  `Check for updates`.
+- **Action bar.** The library total, then `Import`, `Add`, `Columns` and the
+  command palette (`Ctrl+K`).
 - **Filter row.** Search (`Ctrl+F`), Status, Protocol, and a Filter popover for
   latency, bind, port range and custom endpoints. The `N of M` readout is
   always visible: `1000 of 1000` with no filter, `10 of 1000` after one. The
@@ -58,3 +57,25 @@ a group to move just that row. Inside a source's scope the strip above the
 table shows its freshness, quota, and traffic, with `↻` to refresh that source.
 `Ctrl+R` refreshes whatever scope you are in; `All configs` refuses with a
 reason rather than guessing.
+
+## Routing presets
+
+A routing preset is a named set of routing rules that you can attach to a
+config. Open the manager from `Routing presets` at the bottom of the left nav.
+
+To make one, choose `New preset`, give it a name, and add its rules with
+`Add rule`: pick what the rule does, fill in what it should match, and choose
+`Save rule`. A preset that came to you as a `throne://route` link or as JSON
+can be pasted in instead; `Add its rules` takes its rules, and `Add preset`
+keeps the preset. Each preset in the list shows how many rules it has and how
+many configs use it, with `Edit` and `Remove` beside it. `Remove` asks first,
+and detaches the preset from every config that used it.
+
+To attach a preset to a config, select the config and choose `Attach` next to
+`Preset · none` in the inspector, or `Routing preset…` from the config's
+right-click menu. The inspector then names the preset, and `Change` opens the
+picker again, where you can choose another one or `Detach`.
+
+Routing presets are kept and shown, but their rules are not applied yet: every
+config uses its own connection until a later release applies them. The
+manager, the attach picker and the inspector each say so.

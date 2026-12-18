@@ -4908,6 +4908,31 @@ mod tests {
         assert_eq!(logs.all().len(), 1, "the ring accepts pushes after clear");
     }
 
+    /// bug15: a tail view knows there is fresh output only through
+    /// `push_seq`, so it must count every push even once the ring evicts at
+    /// its cap. The oldest retained record is the push that filled the ring.
+    #[test]
+    fn bug15_log_tail_gate_uses_push_seq_past_ring_cap() {
+        let mut logs = LogStore::with_capacity(8);
+        let tags = LogTagIndex::default();
+        let total = 8 + 50;
+        for i in 0..total {
+            logs.push_raw(&format!("info line {i}"), &tags);
+        }
+        assert_eq!(
+            logs.push_seq(),
+            total as u64,
+            "every push moves the sequence"
+        );
+        assert_eq!(logs.all().len(), 8, "the ring stays at the cap");
+        let oldest = logs
+            .all()
+            .front()
+            .map(|record| record.message.clone())
+            .expect("the ring holds records");
+        assert_eq!(oldest, "info line 50", "the cap evicted the oldest 50");
+    }
+
     #[test]
     fn health_has_samples_is_false_before_the_first_probe() {
         let mut store = HealthStore::default();

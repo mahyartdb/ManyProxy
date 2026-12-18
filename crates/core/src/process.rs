@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn spawned_child_is_in_the_app_job() {
         use std::os::windows::io::AsRawHandle as _;
-        use windows::Win32::Foundation::{BOOL, HANDLE};
+        use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::IsProcessInJob;
 
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
@@ -146,10 +146,10 @@ mod tests {
         spawn_hidden(&mut cmd);
         let mut child = spawn_tied(&mut cmd).expect("child spawns and joins the app job");
         let job = app_job().expect("job object exists");
-        let mut in_job = BOOL(0);
+        let mut in_job = windows::core::BOOL::default();
         // SAFETY: the job lives for the process and the child is still
         // running, so both handles stay valid for the call.
-        unsafe { IsProcessInJob(HANDLE(child.as_raw_handle()), job, &mut in_job) }
+        unsafe { IsProcessInJob(HANDLE(child.as_raw_handle()), Some(job), &mut in_job) }
             .expect("IsProcessInJob succeeds");
         assert_ne!(in_job.0, 0, "child is in the app job");
         let _ = child.kill();

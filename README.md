@@ -42,12 +42,12 @@ plus Sigstore provenance and SBOM attestations; see
 
 ### Updating
 
-ManyProxy checks for a newer release once a week at launch and shows
-`Update available - Tools > Check for updates` in the status bar; clicking it
-opens the update dialog. Turn the weekly check off in **Settings > Updates**.
-
-There is no auto-update. Replace the folder by hand with the new release (keep
-or move `data\` if you want to keep the old library).
+This build does not check for updates: it never reads a release feed, and
+Settings has no update switch. To update, compare your version (the footer of
+Settings) with
+[GitHub Releases](https://github.com/mahyartdb/ManyProxy/releases), then
+replace the folder by hand with the new release (keep or move `data\` if you
+want to keep the old library).
 
 ## Where data lives
 
@@ -121,9 +121,12 @@ What runs at the next launch is decided by two switches: the app-wide
 | Copy URLs | `Ctrl-U` |
 | Command palette | `Ctrl-K` |
 | Update the current scope | `Ctrl-R` |
+| Show or hide the left nav | `Ctrl-Shift-B` |
+| Settings | `Ctrl-,` |
 
-The same list appears in the About dialog and Settings > Shortcuts. The command palette lists 32 of the 45 actions; the rest are the palette itself, the console tab keys, and single-row verbs that live in the row menu. Every action's shortcut is in this table.
-palette lists most actions; every action's shortcut is in this table.
+The same list is in Settings > Shortcuts, drawn from the same table as the
+command palette. The palette lists 30 of the 32 commands; the other two are
+the palette itself and Select all, which the table takes directly.
 
 ## What ManyProxy does not do
 
@@ -131,11 +134,10 @@ No system proxy switching, no TUN / virtual interface, no OS DNS rewrite, no
 routing-rule editor, no admin/elevation path, no auto-update that replaces
 binaries, no telemetry, and no silent binary downloads. The network traffic the
 app originates is a subscription fetch (yours, or the automatic refresh of a
-subscription that has auto-refresh on), the GitHub release feed (once a week at
-launch, or when you press **Check for updates**; Settings > Updates can turn the
-weekly read off), explicit `throne://remoteroute/` fetches, and probes through
-your own endpoints to the visible test URL. These are durable constraints,
-covered by the `assert_no_system_mutation` test family.
+subscription that has auto-refresh on), explicit `throne://remoteroute/`
+fetches, and probes through your own endpoints to the visible test URL. It
+reads no release feed. These are durable constraints, covered by the
+`assert_no_system_mutation` test family.
 
 ## Troubleshooting
 

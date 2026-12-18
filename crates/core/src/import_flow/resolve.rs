@@ -60,6 +60,17 @@ pub enum ImportFileRead {
     Refused(&'static str),
 }
 
+impl std::fmt::Debug for ImportFileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The text is file content, so a debug print never echoes it.
+            Self::Text(_) => f.write_str("Text(<content>)"),
+            Self::Unreadable => f.write_str("Unreadable"),
+            Self::Refused(reason) => write!(f, "Refused({reason})"),
+        }
+    }
+}
+
 pub fn read_import_file(path: &std::path::Path) -> ImportFileRead {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -71,12 +82,24 @@ pub fn read_import_file(path: &std::path::Path) -> ImportFileRead {
     if let Some(reason) = reject_file_bytes(&bytes) {
         return ImportFileRead::Refused(reason);
     }
-    match String::from_utf8(bytes) {
-        Ok(content) => ImportFileRead::Text(content),
-        Err(_) => ImportFileRead::Unreadable,
+    let Ok(content) = String::from_utf8(bytes) else {
+        return ImportFileRead::Unreadable;
+    };
+    // A dropped file that is not a config kind ManyProxy can import (links,
+    // a WireGuard/AmneziaWG conf, an OpenVPN config) is refused by kind, not
+    // handed to the link parser: "Line 1 is not a link kind…" is the paste
+    // refusal and reads wrong for a dropped file.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !file_is_importable_kind(&name, &content) {
+        return ImportFileRead::Refused(
+            "not a kind ManyProxy can import (share links, a WireGuard/AmneziaWG .conf, or an OpenVPN .ovpn — paste the link text instead)",
+        );
     }
+    ImportFileRead::Text(content)
 }
-
 #[cfg(any(test, feature = "test-support"))]
 pub fn first_import_failure_reason(text: &str, file_hint: Option<&str>) -> Option<String> {
     if text.trim().is_empty() {
@@ -216,5 +239,118 @@ mod tests {
         ];
         let (merged, _, _) = merge_browse_results("one\n\ntwo\n", &files);
         assert_eq!(typed_prefix(&merged, &files), Some("one\n\ntwo\n"));
+    }
+
+    /// A dropped file that is prose — no links, no conf sections, no ovpn
+    /// directives — is refused by kind, not parsed as links.
+    #[test]
+    fn a_prose_drop_is_refused_by_kind() {
+        let dir = std::env::temp_dir();
+        let prose = dir.join(format!("manyproxy-t07-prose-{}", std::process::id()));
+        std::fs::write(&prose, "Dear reader,\n\nnothing in this file parses.\n")
+            .expect("the prose file writes");
+        match read_import_file(&prose) {
+            ImportFileRead::Refused(reason) => {
+                assert!(
+                    reason.contains("not a kind ManyProxy can import"),
+                    "names the refusal: {reason}"
+                );
+                assert!(
+                    reason.contains(".conf") && reason.contains(".ovpn"),
+                    "says what is supported: {reason}"
+                );
+            }
+            other => panic!("prose is Refused, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&prose);
+    }
+
+    /// A file holding links, a conf, or an ovpn config still reads as Text.
+    #[test]
+    fn every_importable_kind_still_reads_as_text() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let cases: Vec<(&str, &str)> = vec![
+            ("links.txt", "vless://11111111-2222-4333-8444-555555555555@a.example.com:443#one"),
+            ("wg.conf", WG_A),
+            (
+                "host.ovpn",
+                "client\ndev tun\nproto udp\nremote 203.0.113.9 1194\n\n<ca>\n-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n</ca>\n",
+            ),
+        ];
+        for (name, content) in cases {
+            let path = dir.join(format!("manyproxy-t07-kind-{pid}-{name}"));
+            std::fs::write(&path, content).expect("the fixture writes");
+            assert!(
+                matches!(read_import_file(&path), ImportFileRead::Text(_)),
+                "{name} reads as Text"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Every guard `read_import_file` holds: a missing file is Unreadable,
+    /// image bytes / a NUL byte / non-UTF-8 text are Refused with a reason,
+    /// and a plain UTF-8 file reads as Text. Files live under the system
+    /// temp dir and each case cleans up after itself.
+    #[test]
+    fn t07_read_import_file_guards() {
+        let dir = std::env::temp_dir();
+        let mut paths = Vec::new();
+
+        let missing = dir.join(format!("manyproxy-t07-missing-{}", std::process::id()));
+        paths.push(missing.clone());
+        assert!(
+            matches!(read_import_file(&missing), ImportFileRead::Unreadable),
+            "a file that is not there is Unreadable"
+        );
+
+        let png = dir.join(format!("manyproxy-t07-image-{}", std::process::id()));
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest-of-image").expect("the png bytes write");
+        paths.push(png.clone());
+        match read_import_file(&png) {
+            ImportFileRead::Refused(reason) => assert_eq!(
+                reason,
+                "image file (paste the link text instead — this build has no image/QR scan)"
+            ),
+            other => panic!("an image file is Refused, got {other:?}"),
+        }
+
+        let nul = dir.join(format!("manyproxy-t07-nul-{}", std::process::id()));
+        std::fs::write(&nul, b"valid config\x00with a nul").expect("the nul bytes write");
+        paths.push(nul.clone());
+        match read_import_file(&nul) {
+            ImportFileRead::Refused(reason) => {
+                assert_eq!(reason, "binary file (NUL byte — not config text)")
+            }
+            other => panic!("a NUL byte is Refused, got {other:?}"),
+        }
+
+        let latin1 = dir.join(format!("manyproxy-t07-utf8-{}", std::process::id()));
+        std::fs::write(&latin1, [0xC3, 0x28]).expect("the bytes write");
+        paths.push(latin1.clone());
+        match read_import_file(&latin1) {
+            ImportFileRead::Refused(reason) => assert_eq!(reason, "file is not UTF-8 text"),
+            other => panic!("non-UTF-8 bytes are Refused, got {other:?}"),
+        }
+
+        let text = dir.join(format!("manyproxy-t07-text-{}", std::process::id()));
+        std::fs::write(
+            &text,
+            "vless://11111111-2222-4333-8444-555555555555@example.com:443#edge",
+        )
+        .expect("the text writes");
+        paths.push(text.clone());
+        match read_import_file(&text) {
+            ImportFileRead::Text(content) => assert_eq!(
+                content,
+                "vless://11111111-2222-4333-8444-555555555555@example.com:443#edge"
+            ),
+            other => panic!("a plain text file reads as Text, got {other:?}"),
+        }
+
+        for path in paths {
+            std::fs::remove_file(path).ok();
+        }
     }
 }

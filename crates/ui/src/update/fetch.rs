@@ -1,171 +1,93 @@
-use crate::*;
+//! The fetch layer: one request for a subscription body.
+//!
+//! Belongs: the transport, the redirect loop, the resolver deadline and the
+//! request's own errors. Not here: what a body means (`manyproxy_core::
+//! import_subscription_body`), what a refresh does to the library
+//! (`Store::refresh_with_body_running`), or when one runs (the worker).
+//!
+//! The URL parsing, the redirect handling and the resolver deadline were the
+//! old interface's too (`update/fetch.rs`, over gpui's `http_client` and
+//! `http::Uri`). The policy they answer to is core's: `subscription_fetch_
+//! policy` and `subscription_fetch_policy_resolved` gate every hop, and
+//! `SUBSCRIPTION_MAX_BYTES`, `SUBSCRIPTION_TIMEOUT_SECS` and
+//! `SUBSCRIPTION_MAX_REDIRECTS` bound the request.
+//!
+//! The transport is `ureq` with rustls, configured so ureq itself never
+//! resolves, connects or follows: the resolver hands back the addresses the
+//! policy already validated, redirects are followed by hand in
+//! [`fetch_with`], and every hop re-runs the gates.
 
-#[derive(Debug, Clone)]
-pub struct FetchedSubscription {
-    pub body: String,
-    pub userinfo: Option<store::SubscriptionQuota>,
-}
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// T-12: everything one confirmed `.srs` download needs, resolved when the
-/// user clicks **Download** on the per-file confirm dialog. The type is
-/// constructed only in the confirm handler — staging a download without the
-/// on-screen explicit confirm is not expressible.
+use crate::t;
+use crate::tf;
+use manyproxy_core::{
+    parse_subscription_userinfo, subscription_fetch_policy, subscription_fetch_policy_resolved,
+    subscription_url_host, SubscriptionFetchPolicy, APP_VERSION, SUBSCRIPTION_MAX_BYTES,
+    SUBSCRIPTION_MAX_REDIRECTS, SUBSCRIPTION_TIMEOUT_SECS,
+};
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver as UreqResolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::{Agent, Error as UreqError};
+
+/// One answer: the body as text, and the quota the server reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleSetDownloadGrant {
-    pub name: String,
-    pub file_name: String,
-    pub url: String,
-    pub dir: PathBuf,
+pub struct Fetched {
+    pub body: String,
+    pub quota: Option<manyproxy_core::SubscriptionQuota>,
 }
 
-/// Shared T-08 subscription fetch pipeline: policy gates before any network at
-/// every hop, `ManyProxy/<version>` UA, no-follow redirect loop, 20 s timeout,
-/// 8 MiB cap. T-12's `.srs` staging fetch routes through this exact pipeline so
-/// rule-set downloads get byte-identical transport policy (parity is literal).
-pub struct FetchedHttp {
-    pub body: Vec<u8>,
-    pub userinfo: Option<store::SubscriptionQuota>,
+/// Why a request brought nothing back. Each is a sentence the user can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    /// Core's policy refused the URL before anything was sent.
+    Blocked(String),
+    /// The transport cannot speak the URL's scheme.
+    Unsupported(String),
+    /// The request went out and no answer came, or a broken one did.
+    Failed(String),
 }
 
-pub async fn fetch_http_body(
-    client: Arc<dyn HttpClient>,
-    url: &str,
-    resolver: SubscriptionHostResolver,
-) -> Result<FetchedHttp, String> {
-    use futures::AsyncReadExt as _;
-    const MAX_BYTES: usize = store::SUBSCRIPTION_MAX_BYTES;
-    const TIMEOUT_SECS: u64 = store::SUBSCRIPTION_TIMEOUT_SECS;
-    const MAX_REDIRECTS: usize = store::SUBSCRIPTION_MAX_REDIRECTS;
-    let mut current = url.trim().to_string();
-    for _ in 0..=MAX_REDIRECTS {
-        if let store::SubscriptionFetchPolicy::Block { reason } =
-            store::subscription_fetch_policy(&current)
-        {
-            return Err(reason.to_string());
+impl FetchError {
+    pub fn message(&self) -> String {
+        match self {
+            FetchError::Blocked(reason) => (*reason).clone(),
+            FetchError::Unsupported(scheme) => tf!("fetch.unsupported", scheme = scheme),
+            FetchError::Failed(reason) => (*reason).clone(),
         }
-        if let Some(host) = store::subscription_url_host(&current) {
-            let resolved = resolve_subscription_addresses(host, resolver).await;
-            if let store::SubscriptionFetchPolicy::Block { reason } =
-                store::subscription_fetch_policy_resolved(&current, &resolved)
-            {
-                return Err(reason.to_string());
-            }
-        }
-        let request = http_client::http::Request::builder()
-            .uri(current.as_str())
-            .header("user-agent", user_agent_header())
-            .follow_redirects(http_client::RedirectPolicy::NoFollow)
-            .timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
-            .body(AsyncBody::empty())
-            .map_err(|_| "subscription request failed".to_string())?;
-        let mut response = client
-            .send(request)
-            .await
-            .map_err(|_| "subscription fetch failed".to_string())?;
-        if is_fetch_redirect(response.status()) {
-            match fetch_redirect_location(response.headers(), &current) {
-                Some(next) => {
-                    current = next;
-                    continue;
-                }
-                None => return Err("subscription fetch failed (bad redirect)".to_string()),
-            }
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "subscription fetch failed (status {})",
-                response.status().as_u16()
-            ));
-        }
-
-        let userinfo = response
-            .headers()
-            .get("subscription-userinfo")
-            .and_then(|value| value.to_str().ok())
-            .and_then(store::parse_subscription_userinfo);
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 65_536];
-        loop {
-            let n = response
-                .body_mut()
-                .read(&mut chunk)
-                .await
-                .map_err(|_| "subscription fetch failed".to_string())?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > MAX_BYTES {
-                return Err("subscription body too large".to_string());
-            }
-        }
-        return Ok(FetchedHttp {
-            body: buf,
-            userinfo,
-        });
     }
-    Err("subscription fetch failed (too many redirects)".to_string())
 }
 
-pub async fn fetch_subscription_body(
-    client: Arc<dyn HttpClient>,
-    url: &str,
-    resolver: SubscriptionHostResolver,
-) -> Result<FetchedSubscription, String> {
-    let fetched = fetch_http_body(client, url, resolver).await?;
-    String::from_utf8(fetched.body)
-        .map(|body| FetchedSubscription {
-            body,
-            userinfo: fetched.userinfo,
-        })
-        .map_err(|_| "subscription body is not UTF-8".to_string())
-}
+/// A function that resolves a host, so a test can hand in its own.
+pub type Resolver = fn(&str) -> Result<Vec<IpAddr>, String>;
 
-/// T-12: the confirmed rule-set download rides the same pipeline; `.srs` is
-/// binary, so the body stays bytes (never UTF-8-validated like subscriptions).
-pub async fn fetch_rule_set_body(
-    client: Arc<dyn HttpClient>,
-    url: &str,
-    resolver: SubscriptionHostResolver,
-) -> Result<Vec<u8>, String> {
-    Ok(fetch_http_body(client, url, resolver).await?.body)
-}
-
-pub type SubscriptionHostResolver = fn(&str) -> Result<Vec<std::net::IpAddr>, String>;
-
-pub fn resolve_subscription_host(host: &str) -> Result<Vec<std::net::IpAddr>, String> {
-    use std::net::ToSocketAddrs as _;
+/// `std`'s resolver, as the fetch uses it.
+pub fn resolve_subscription_host(host: &str) -> Result<Vec<IpAddr>, String> {
     (host, 0u16)
         .to_socket_addrs()
         .map(|addrs| addrs.map(|addr| addr.ip()).collect())
-        .map_err(|_| "subscription host does not resolve".to_string())
-}
-
-pub async fn resolve_subscription_addresses(
-    host: String,
-    resolver: SubscriptionHostResolver,
-) -> Vec<std::net::IpAddr> {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let resolved = resolve_host_within(&host, resolver, SUBSCRIPTION_RESOLVE_TIMEOUT);
-        let _ = tx.send(resolved);
-    });
-    rx.await.unwrap_or_default()
+        .map_err(|_| "subscription host does not resolve".to_owned())
 }
 
 /// A lookup that has not answered by now is treated as unresolved, which the
-/// fetch policy turns into a refusal; a black-holed resolver must never hold
-/// a subscription refresh open.
-const SUBSCRIPTION_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// policy turns into a refusal: a black-holed resolver must never hold a
+/// refresh open.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn resolve_host_within(
-    host: &str,
-    resolver: SubscriptionHostResolver,
-    timeout: std::time::Duration,
-) -> Vec<std::net::IpAddr> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    if resolver_worker()
-        .send((host.to_string(), resolver, tx))
+/// Resolves `host` on `resolver`, giving up at `timeout`.
+///
+/// `std`'s resolver cannot be cancelled, so one shared worker owns every
+/// lookup and the caller stops waiting at its deadline: a stall costs no
+/// threads, however many refreshes hang behind it.
+pub fn resolve_host_within(host: &str, resolver: Resolver, timeout: Duration) -> Vec<IpAddr> {
+    let (tx, rx) = mpsc::channel();
+    if resolver_sender()
+        .send((host.to_owned(), resolver, tx))
         .is_err()
     {
         return Vec::new();
@@ -173,20 +95,12 @@ fn resolve_host_within(
     rx.recv_timeout(timeout).unwrap_or_default()
 }
 
-type ResolveRequest = (
-    String,
-    SubscriptionHostResolver,
-    std::sync::mpsc::Sender<Vec<std::net::IpAddr>>,
-);
+type ResolveRequest = (String, Resolver, mpsc::Sender<Vec<IpAddr>>);
 
-/// std's resolver cannot be cancelled, so the thread inside a hung lookup
-/// would never exit. One shared worker owns every lookup and the per-call
-/// waiter stops at its deadline, so a stall costs no threads.
-fn resolver_worker() -> &'static std::sync::mpsc::Sender<ResolveRequest> {
-    static WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<ResolveRequest>> =
-        std::sync::OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<ResolveRequest>();
+fn resolver_sender() -> &'static mpsc::Sender<ResolveRequest> {
+    static SENDER: std::sync::OnceLock<mpsc::Sender<ResolveRequest>> = std::sync::OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ResolveRequest>();
         std::thread::spawn(move || {
             while let Ok((host, resolver, reply)) = rx.recv() {
                 let addrs = resolver(&host).unwrap_or_default();
@@ -197,47 +111,259 @@ fn resolver_worker() -> &'static std::sync::mpsc::Sender<ResolveRequest> {
     })
 }
 
-/// Every outbound fetch-layer request carries `User-Agent: ManyProxy/<APP_VERSION>`.
-/// A static, per-release identifier with zero device identity: Throne's
-/// `x-hwid`/`x-device-*` header family is device fingerprinting, and this
-/// function must never gain any hostname/MAC/ID component.
+/// Every request carries `User-Agent: ManyProxy/<version>`: a static,
+/// per-release identifier and no device identity.
 pub fn user_agent_header() -> String {
-    format!("ManyProxy/{}", APP_VERSION)
+    format!("ManyProxy/{APP_VERSION}")
 }
 
-pub fn is_fetch_redirect(status: http_client::http::StatusCode) -> bool {
-    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+pub fn is_fetch_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Fetches `url`: policy gate and resolve at every hop, redirects followed by
+/// hand, the body capped, the whole request bounded by core's timeout.
+pub fn fetch_subscription(url: &str) -> Result<Fetched, FetchError> {
+    fetch_with(url, resolve_subscription_host, get)
+}
+
+/// One hop's answer: the status, the `Location` header if any, the
+/// `Subscription-Userinfo` header if any, and the body.
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub location: Option<String>,
+    pub userinfo: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// The redirect loop, with its resolver and its transport as arguments so a
+/// test drives every branch without a network. The transport is `FnMut`, so
+/// a test's recording transport may keep a log.
+fn fetch_with(
+    url: &str,
+    resolver: Resolver,
+    mut transport: impl FnMut(&str, &[IpAddr]) -> Result<Response, FetchError>,
+) -> Result<Fetched, FetchError> {
+    let deadline = Instant::now() + Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS);
+    let mut current = url.trim().to_owned();
+    for _ in 0..=SUBSCRIPTION_MAX_REDIRECTS {
+        if let Some(scheme) = unsupported_scheme(&current) {
+            return Err(FetchError::Unsupported(scheme));
+        }
+        if let SubscriptionFetchPolicy::Block { reason } = subscription_fetch_policy(&current) {
+            return Err(FetchError::Blocked(reason.to_owned()));
+        }
+        let resolved = subscription_url_host(&current)
+            .map(|host| resolve_host_within(&host, resolver, RESOLVE_TIMEOUT))
+            .unwrap_or_default();
+        if let SubscriptionFetchPolicy::Block { reason } =
+            subscription_fetch_policy_resolved(&current, &resolved)
+        {
+            return Err(FetchError::Blocked(reason.to_owned()));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(FetchError::Failed(t!("fetch.timed-out").to_owned()));
+        };
+        if remaining.is_zero() {
+            return Err(FetchError::Failed(t!("fetch.timed-out").to_owned()));
+        }
+        let response = transport(&current, &resolved)?;
+        if is_fetch_redirect(response.status) {
+            match response
+                .location
+                .as_deref()
+                .and_then(|location| resolve_fetch_redirect(&current, location))
+            {
+                Some(next) => {
+                    current = next;
+                    continue;
+                }
+                None => {
+                    return Err(FetchError::Failed(
+                        t!("fetch.failed.bad-redirect").to_owned(),
+                    ));
+                }
+            }
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(FetchError::Failed(tf!(
+                "fetch.failed.status",
+                status = response.status
+            )));
+        }
+        let body = String::from_utf8(response.body)
+            .map_err(|_| FetchError::Failed(t!("fetch.body-not-utf8").to_owned()))?;
+        return Ok(Fetched {
+            body,
+            quota: response
+                .userinfo
+                .as_deref()
+                .and_then(parse_subscription_userinfo),
+        });
+    }
+    Err(FetchError::Failed(
+        t!("fetch.failed.too-many-redirects").to_owned(),
+    ))
+}
+
+/// The scheme of a URL the transport cannot speak, lower-cased. `ureq` speaks
+/// both `http` and `https`; every other scheme is refused before any socket.
+fn unsupported_scheme(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    (!matches!(scheme.as_str(), "http" | "https")).then_some(scheme)
+}
+
+/// A resolver that never looks a host up: it hands back the addresses the
+/// policy gate already validated, so a second DNS lookup cannot swap the
+/// target between the gate and the socket. The port comes from the hop's URI.
+struct PinnedResolver {
+    resolved: Arc<Mutex<Vec<IpAddr>>>,
+}
+
+impl std::fmt::Debug for PinnedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedResolver").finish()
+    }
+}
+
+impl UreqResolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, UreqError> {
+        let port = uri
+            .port_u16()
+            .or_else(|| match uri.scheme_str() {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            })
+            .ok_or(UreqError::BadUri("url has no port to dial".to_owned()))?;
+        let ips = self
+            .resolved
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let mut addrs = UreqResolver::empty(self);
+        for ip in ips {
+            addrs.push(SocketAddr::new(ip, port));
+        }
+        if addrs.is_empty() {
+            return Err(UreqError::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+
+/// One HTTP GET through `ureq` (rustls for `https`, plain TCP for `http`),
+/// to the addresses the policy allowed. Both schemes ride the same agent:
+/// rustls wraps only what the hop's scheme asks for.
+fn get(url: &str, resolved: &[IpAddr]) -> Result<Response, FetchError> {
+    let failed = |what: String| FetchError::Failed(tf!("fetch.failed", what = what));
+    if resolved.is_empty() {
+        return Err(failed(t!("fetch.no-address").to_owned()));
+    }
+    let pinned = Arc::new(Mutex::new(resolved.to_vec()));
+    let connector = DefaultConnector::default();
+    let agent = Agent::with_parts(
+        transport_config(),
+        connector,
+        PinnedResolver { resolved: pinned },
+    );
+    let mut response = agent
+        .get(url)
+        .header("user-agent", user_agent_header())
+        .call()
+        .map_err(|error| failed(ureq_error_text(&error)))?;
+    let userinfo = response
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let status = response.status().as_u16();
+    // The limit reads one byte past the cap, so an oversized body is refused
+    // here rather than buffered whole.
+    let body: Vec<u8> = response
+        .body_mut()
+        .with_config()
+        .limit(SUBSCRIPTION_MAX_BYTES as u64)
+        .read_to_vec()
+        .map_err(|error| failed(ureq_error_text(&error)))?;
+    Ok(Response {
+        status,
+        location,
+        userinfo,
+        body,
+    })
+}
+
+/// The agent's bounds: no redirect of its own (the loop above owns those), no
+/// 4xx/5xx as errors (the loop says the code), and the whole hop inside the
+/// budget the redirect loop computed.
+fn transport_config() -> Config {
+    Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
+        .timeout_recv_response(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
+        .timeout_recv_body(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
+        .build()
+}
+
+fn ureq_error_text(error: &UreqError) -> String {
+    match error {
+        UreqError::StatusCode(status) => tf!("fetch.failed.status", status = status),
+        UreqError::Timeout(_) => t!("fetch.timed-out").to_owned(),
+        UreqError::HostNotFound => t!("fetch.no-address").to_owned(),
+        UreqError::BodyExceedsLimit(_) => t!("fetch.body-too-large").to_owned(),
+        other => format!("ureq: {other}"),
+    }
+}
+
+/// The `Location` of a redirect, resolved against the URL that was fetched.
+/// Dot-relative, root-relative, query-only and protocol-relative references
+/// all resolve; a reference with another scheme is refused.
 pub fn resolve_fetch_redirect(current_url: &str, location: &str) -> Option<String> {
     let base = parse_http_url(current_url.trim())?;
-    // HTTP never sends the fragment, and `http::Uri` rejects one on the next
-    // request, so the reference is resolved without it.
+    // A fragment never goes back to the server, and the next request would
+    // refuse one anyway: the reference is resolved without it.
     let reference = location.trim().split('#').next().unwrap_or("");
     if reference.is_empty() {
         return None;
     }
-
     if let Some(scheme) = reference_scheme(reference) {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return None;
         }
-        // Keep the server's original spelling for absolute references.
-        return parse_http_url(reference).map(|_| reference.to_string());
+        return parse_http_url(reference).map(|_| reference.to_owned());
     }
-
     if let Some(network_path) = reference.strip_prefix("//") {
         let (authority, path, query) = split_authority(network_path)?;
-        let path = remove_dot_segments(path);
-        return Some(build_url(base.scheme, authority, &path, query));
+        return Some(build_url(
+            base.scheme,
+            authority,
+            &remove_dot_segments(path),
+            query,
+        ));
     }
-
     if reference.starts_with('/') {
         let (path, query) = split_path_query(reference);
-        let path = remove_dot_segments(path);
-        return Some(build_url(base.scheme, base.authority, &path, query));
+        return Some(build_url(
+            base.scheme,
+            base.authority,
+            &remove_dot_segments(path),
+            query,
+        ));
     }
-
     if let Some(query) = reference.strip_prefix('?') {
         return Some(build_url(
             base.scheme,
@@ -246,24 +372,26 @@ pub fn resolve_fetch_redirect(current_url: &str, location: &str) -> Option<Strin
             Some(query),
         ));
     }
-
     let (path, query) = split_path_query(reference);
     let base_dir = match base.path.rfind('/') {
         Some(slash) => &base.path[..=slash],
         None => "/",
     };
-    let merged = format!("{base_dir}{path}");
-    let path = remove_dot_segments(&merged);
-    Some(build_url(base.scheme, base.authority, &path, query))
+    Some(build_url(
+        base.scheme,
+        base.authority,
+        &remove_dot_segments(&format!("{base_dir}{path}")),
+        query,
+    ))
 }
 
-struct HttpUrl<'a> {
+struct Url<'a> {
     scheme: &'a str,
     authority: &'a str,
     path: &'a str,
 }
 
-fn parse_http_url(url: &str) -> Option<HttpUrl<'_>> {
+fn parse_http_url(url: &str) -> Option<Url<'_>> {
     let (scheme, rest) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
@@ -275,7 +403,7 @@ fn parse_http_url(url: &str) -> Option<HttpUrl<'_>> {
         return None;
     }
     let path = rest[end..].split('?').next().unwrap_or("");
-    Some(HttpUrl {
+    Some(Url {
         scheme,
         authority,
         path,
@@ -283,15 +411,20 @@ fn parse_http_url(url: &str) -> Option<HttpUrl<'_>> {
 }
 
 fn reference_scheme(reference: &str) -> Option<&str> {
-    let scheme = &reference[..reference.find(':')?];
+    let colon = reference.find(':')?;
+    // A colon after a slash, a question mark or an at-sign is in the path,
+    // the query or the userinfo, not a scheme.
+    if reference[..colon].contains(['/', '?', '@']) {
+        return None;
+    }
+    let scheme = &reference[..colon];
     let mut chars = scheme.chars();
     if !chars.next()?.is_ascii_alphabetic() {
         return None;
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-        return None;
-    }
-    Some(scheme)
+    chars
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .then_some(scheme)
 }
 
 fn split_authority(value: &str) -> Option<(&str, &str, Option<&str>)> {
@@ -318,8 +451,8 @@ fn build_url(scheme: &str, authority: &str, path: &str, query: Option<&str>) -> 
     }
 }
 
-/// RFC 3986 §5.2.4. Extra empty segments normalize away; percent-encoded
-/// dots are not segments and stay literal.
+/// RFC 3986 §5.2.4. Empty segments normalise away; a percent-encoded dot is
+/// not a segment and stays literal.
 fn remove_dot_segments(path: &str) -> String {
     let absolute = path.starts_with('/');
     let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
@@ -344,166 +477,6 @@ fn remove_dot_segments(path: &str) -> String {
     resolved
 }
 
-pub fn fetch_redirect_location(
-    headers: &http_client::http::HeaderMap,
-    current_url: &str,
-) -> Option<String> {
-    let location = headers
-        .get(http_client::http::header::LOCATION)?
-        .to_str()
-        .ok()?;
-    resolve_fetch_redirect(current_url, location)
-}
-
-/// A feed URL targets the releases *list* when the path (sans query or
-/// fragment) ends in a `releases` segment — GitHub exposes
-/// `/repos/<owner>/<repo>/releases` (list) vs `/releases/latest` (single).
-pub fn is_releases_list_url(url: &str) -> bool {
-    let path = url
-        .trim()
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
-    path.rsplit('/').next().unwrap_or("") == "releases"
-}
-
-/// Fetches the JSON-only release feed through the subscription fetch policy —
-/// the same SSRF guards (https-only allow, plaintext http warns, internal
-/// hosts never fetched), redirects followed by hand.
-pub async fn fetch_release_feed(
-    client: Arc<dyn HttpClient>,
-    url: &str,
-    resolver: SubscriptionHostResolver,
-) -> Result<Option<FetchedRelease>, String> {
-    use futures::AsyncReadExt as _;
-    const MAX_BYTES: usize = UPDATE_FEED_MAX_BYTES;
-    let list_endpoint = is_releases_list_url(url);
-    let mut current = url.trim().to_string();
-    for _ in 0..=UPDATE_FEED_MAX_REDIRECTS {
-        if let store::SubscriptionFetchPolicy::Block { reason } =
-            store::subscription_fetch_policy(&current)
-        {
-            return Err(reason.to_string());
-        }
-        if let Some(host) = store::subscription_url_host(&current) {
-            let resolved = resolve_subscription_addresses(host, resolver).await;
-            if let store::SubscriptionFetchPolicy::Block { reason } =
-                store::subscription_fetch_policy_resolved(&current, &resolved)
-            {
-                return Err(reason.to_string());
-            }
-        }
-        let request = http_client::http::Request::builder()
-            .uri(current.as_str())
-            .header("user-agent", user_agent_header())
-            .follow_redirects(http_client::RedirectPolicy::NoFollow)
-            .timeout(std::time::Duration::from_secs(UPDATE_FEED_TIMEOUT_SECS))
-            .body(AsyncBody::empty())
-            .map_err(|_| "update feed request failed".to_string())?;
-        let mut response = client
-            .send(request)
-            .await
-            .map_err(|_| "update feed fetch failed".to_string())?;
-        if is_fetch_redirect(response.status()) {
-            match fetch_redirect_location(response.headers(), &current) {
-                Some(next) => {
-                    current = next;
-                    continue;
-                }
-                None => return Err("update feed fetch failed (bad redirect)".to_string()),
-            }
-        }
-        if response.status().as_u16() == 404 {
-            // No releases published and still-private repos both land here.
-            return Err(UPDATE_FEED_EMPTY_MESSAGE.to_string());
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "update feed fetch failed (status {})",
-                response.status().as_u16()
-            ));
-        }
-
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 65_536];
-        loop {
-            let n = response
-                .body_mut()
-                .read(&mut chunk)
-                .await
-                .map_err(|_| "update feed fetch failed".to_string())?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > MAX_BYTES {
-                return Err("update feed body too large".to_string());
-            }
-        }
-        let body =
-            String::from_utf8(buf).map_err(|_| "update feed body is not UTF-8".to_string())?;
-        return parse_release_feed(&body, list_endpoint, APP_VERSION);
-    }
-    Err("update feed fetch failed (too many redirects)".to_string())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{resolve_fetch_redirect, resolve_host_within};
-
-    #[test]
-    fn redirects_resolve_dot_relative_and_protocol_relative_locations() {
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a/sub.txt", "./latest"),
-            Some("https://example.com/a/latest".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a/sub.txt", "latest"),
-            Some("https://example.com/a/latest".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a/b", "../c"),
-            Some("https://example.com/c".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a", "//cdn.host/file"),
-            Some("https://cdn.host/file".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a?x=1", "?y=2"),
-            Some("https://example.com/a?y=2".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a", "/b/d/../c?y=2"),
-            Some("https://example.com/b/c?y=2".to_string())
-        );
-        assert_eq!(
-            resolve_fetch_redirect("https://example.com/a", "javascript:alert(1)"),
-            None
-        );
-    }
-
-    #[test]
-    fn hanging_resolver_stops_at_the_resolve_deadline() {
-        fn hanging(_host: &str) -> Result<Vec<std::net::IpAddr>, String> {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Ok(vec!["93.184.216.34".parse().expect("ip parses")])
-        }
-        let started = std::time::Instant::now();
-        let resolved = resolve_host_within(
-            "slow.example.com",
-            hanging,
-            std::time::Duration::from_millis(50),
-        );
-        assert!(
-            resolved.is_empty(),
-            "the deadline abandons the lookup: {resolved:?}"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "bounded wait, took {:?}",
-            started.elapsed()
-        );
-    }
-}
+#[path = "fetch_tests.rs"]
+mod tests;

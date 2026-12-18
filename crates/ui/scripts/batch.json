@@ -1,0 +1,11 @@
+{
+  "events": [
+    { "t": 0.2, "type": "tap", "key": "row-1" },
+    { "t": 0.6, "type": "modifier", "modifier": "ControlLeft", "down": true, "mods": "ctrl" },
+    { "t": 0.7, "type": "tap", "key": "row-2" },
+    { "t": 1.1, "type": "tap", "key": "row-3" },
+    { "t": 1.5, "type": "modifier", "modifier": "ControlLeft", "down": false, "mods": "" },
+    { "t": 1.6, "type": "move", "x": 700, "y": 640 },
+    { "t": 1.7, "type": "mark", "name": "end" }
+  ]
+}

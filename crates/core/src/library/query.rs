@@ -1021,4 +1021,54 @@ mod tests {
         assert_eq!(selection_hidden_count(&selected, &[0], &rows), 1);
         assert_eq!(selection_hidden_count(&selected, &[0, 2], &rows), 0);
     }
+
+    /// A row whose params are not JSON is not a panic and not a partial match:
+    /// its search index carries no hosts, so it drops out of host search, and
+    /// the host / upstream facets drop it cleanly beside valid rows.
+    #[test]
+    fn t47_delegate_caches_survive_params_poison() {
+        let mut rows = vec![
+            row("1", "healthy", "vless", "work", "127.0.0.1", 10801),
+            row("2", "poisoned", "vless", "work", "127.0.0.1", 10802),
+        ];
+        rows[0].params = r#"{"server":"203.0.113.7","server_port":8388}"#.to_string().into();
+        rows[1].params = "not json".to_string().into();
+        let index = indexes(&rows);
+        let (running, health, crashed, latency) = empty_facts();
+        let facts = facts(&running, &health, &crashed, &latency);
+
+        let mut query = FilterQuery::default();
+        query.set_search("203.0.113.7");
+        assert_eq!(
+            filter(&rows, &index, &facts, &LibraryScope::All, &query),
+            vec![0],
+            "the poisoned row matches no host and no secret"
+        );
+        query.set_search("poisoned");
+        assert_eq!(
+            filter(&rows, &index, &facts, &LibraryScope::All, &query),
+            vec![1],
+            "its own name still finds it"
+        );
+
+        let mut binds = BTreeSet::new();
+        binds.insert("127.0.0.1".to_string());
+        query.set_search("");
+        query.binds = binds;
+        assert_eq!(
+            filter(&rows, &index, &facts, &LibraryScope::All, &query),
+            vec![0, 1],
+            "a bind facet matches both rows"
+        );
+
+        let mut protocols = BTreeSet::new();
+        protocols.insert("vless".to_string());
+        query.binds.clear();
+        query.protocols = protocols;
+        assert_eq!(
+            filter(&rows, &index, &facts, &LibraryScope::All, &query),
+            vec![0, 1],
+            "a protocol facet matches both rows"
+        );
+    }
 }

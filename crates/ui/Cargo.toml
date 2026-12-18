@@ -6,46 +6,23 @@ publish = false
 
 [dependencies]
 manyproxy-core = { path = "../core" }
-gpui-kit = "0.11.0"
-tray-icon = "0.25"
-raw-window-handle = "0.6"
-qrcodegen = "1.8.0"
-serde_json = { version = "1", features = ["preserve_order"] }
-regex = "1"
-fluent-bundle = "0.16"
-unic-langid = "0.9"
-sys-locale = "0.3"
-futures = "0.3"
-web-time = "1"
+# The preset rule editor builds and edits rules as JSON values, the shape
+# core's preset API (`validate_preset_rules`, `set_rule_action`,
+# `rule_attribute_tabs`) takes and returns. The same crate core resolves.
+serde_json = "1"
+# `native-file-dialog`: Rune's own Open dialog (rfd on Windows and macOS), for
+# `Import a file`. Without the feature the request is refused at run time.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", features = ["tooling", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", default-features = false }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+# The fetch layer's TLS client (the `https://` half of a subscription URL).
+# `rustls` uses aws-lc-rs, whose asm build needs the NASM this dev box has;
+# `gzip` so a server that compresses anyway is decoded, not refused.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "gzip"] }
 
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
-windows = { version = "0.58", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
+[build-dependencies]
+# `codegen` reads `CARGO_CFG_TARGET_ARCH`, which only a build script has.
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", features = ["codegen"] }
 
 [dev-dependencies]
 manyproxy-core = { path = "../core", features = ["test-support"] }
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
-base64 = "0.22"
-
-# The split integration-test binaries under tests/ drive the app's own
-# internals (AppView fields, the delegate, engine fakes). A self
-# dev-dependency with this feature compiles the lib once more with those
-# internals exposed; production builds never enable it.
-[features]
-test-support = []
-
-[dev-dependencies.manyproxy-ui]
-path = "."
-features = ["test-support"]
-
-[build-dependencies]
-png = "0.18"

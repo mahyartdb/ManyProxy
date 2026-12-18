@@ -14,9 +14,23 @@ version = "0.2.1"
 [dependencies]
 manyproxy-core = { path = "crates/core" }
 manyproxy-ui = { path = "crates/ui" }
+# The bin only sets the Windows app icon resource before `run`. Same rev as
+# every other `rune` line; no features of its own.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"
+
+# Rune's own forks; all eight must name the same rev as every `rune` line.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59" }
 
 # Thin LTO and one codegen unit per crate trade a slower release build for a
 # smaller, faster binary; diagnostics and unwinding stay enabled on purpose.

@@ -1,0 +1,6 @@
+{
+  "events": [
+    { "t": 0.2, "type": "move", "key": "row-1" },
+    { "t": 0.5, "type": "mark", "name": "end" }
+  ]
+}

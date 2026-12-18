@@ -4,8 +4,22 @@
 
 use crate::*;
 
+/// The noun a count takes: `one` for exactly one, `other` otherwise. Core has
+/// no catalogue; the honest pair keeps the pseudo-plural `(s)` out of every
+/// sentence these builders make.
+fn plural<'a>(count: usize, one: &'a str, other: &'a str) -> &'a str {
+    if count == 1 {
+        one
+    } else {
+        other
+    }
+}
+
 pub fn settings_clear_traffic_text(total: usize) -> String {
-    format!("Clear traffic counters for all {total} configuration(s)? This cannot be undone.")
+    format!(
+        "Clear traffic counters for all {total} {}? This cannot be undone.",
+        plural(total, "configuration", "configurations")
+    )
 }
 pub fn settings_clear_health_text() -> String {
     "Clear every persisted health snapshot? Rows read untested until the next probe. \
@@ -19,7 +33,10 @@ pub fn settings_clear_snapshot_text() -> String {
 }
 pub fn preset_summary_text(presets: Option<usize>) -> String {
     match presets {
-        Some(presets) => format!("{presets} routing preset(s) stored"),
+        Some(presets) => format!(
+            "{presets} routing {} stored",
+            plural(presets, "preset", "presets")
+        ),
         None => "Preset inventory unavailable".to_string(),
     }
 }
@@ -40,8 +57,10 @@ pub fn group_delete_confirm_text(name: &str, count: usize) -> String {
         format!("Delete empty group \"{name}\"? No rows move (none use it). This cannot be undone.")
     } else {
         format!(
-            "Delete group \"{name}\" ({count} row(s))? Groups with rows refuse — move the rows \
-             out first. This cannot be undone."
+            "Delete group \"{name}\" ({} {})? Groups with rows refuse — move the rows \
+             out first. This cannot be undone.",
+            count,
+            plural(count, "row", "rows")
         )
     }
 }
@@ -51,14 +70,20 @@ pub fn group_delete_confirm_description(name: &str, count: usize, subscriptions:
     }
     if count == 0 {
         return format!(
-            "Delete group \"{name}\" ({subscriptions} subscription(s))? Groups feeding \
-             subscriptions refuse — remove or regroup them first. This cannot be undone."
+            "Delete group \"{name}\" ({} {})? Groups feeding \
+             subscriptions refuse — remove or regroup them first. This cannot be undone.",
+            subscriptions,
+            plural(subscriptions, "subscription", "subscriptions")
         );
     }
     format!(
-        "Delete group \"{name}\" ({count} row(s) and {subscriptions} subscription(s))? Groups \
+        "Delete group \"{name}\" ({} {} and {} {})? Groups \
          with rows or subscriptions refuse — move the rows out and remove or regroup the \
-         subscriptions first. This cannot be undone."
+         subscriptions first. This cannot be undone.",
+        count,
+        plural(count, "row", "rows"),
+        subscriptions,
+        plural(subscriptions, "subscription", "subscriptions")
     )
 }
 pub fn close_confirm_description(running_names: &[String]) -> Option<String> {
@@ -71,8 +96,9 @@ pub fn close_confirm_description(running_names: &[String]) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "Closing now stops {} running endpoint(s): {named}. Stop all and close?",
-        running_names.len()
+        "Closing now stops {} running {}: {named}. Stop all and close?",
+        running_names.len(),
+        plural(running_names.len(), "endpoint", "endpoints")
     ))
 }
 pub fn sidecar_presence_line(file_name: &str, found: bool) -> String {
@@ -117,10 +143,11 @@ pub fn effective_addsub_group(dialog_group: &str, payload_group: &str) -> String
     dialog.to_string()
 }
 pub fn export_count_fragment(total: usize, importable: usize) -> String {
+    let noun = plural(total, "config", "configs");
     if importable == total {
-        format!("{total} config(s)")
+        format!("{total} {noun}")
     } else {
-        format!("{total} config(s) ({importable} importable)")
+        format!("{total} {noun} ({importable} importable)")
     }
 }
 pub fn export_count_message(total: usize, importable: usize, path: &str) -> String {
@@ -209,7 +236,8 @@ pub fn coalesced_refresh_message(
         return None;
     }
     let mut text = format!(
-        "Background refresh: {subs} subscription(s): [+]Added {added} / [~]Updated {updated} / [-]Deleted {removed}"
+        "Background refresh: {subs} {}: [+]Added {added} / [~]Updated {updated} / [-]Deleted {removed}",
+        plural(subs, "subscription", "subscriptions")
     );
     if in_use > 0 {
         text.push_str(&format!(" / [=] Still in use {in_use}"));
@@ -219,7 +247,10 @@ pub fn coalesced_refresh_message(
     } else {
         let mut full = format!("{text} · {failed} failed");
         if conflicts > 0 {
-            full.push_str(&format!(" · {conflicts} conflict(s) — your edits kept"));
+            full.push_str(&format!(
+                " · {conflicts} {} — your edits kept",
+                plural(conflicts, "conflict", "conflicts")
+            ));
         }
         Some((true, full))
     }
@@ -228,25 +259,36 @@ pub fn start_all_message(count: usize) -> String {
     if count == 0 {
         "Nothing to start — the library is empty".to_string()
     } else {
-        format!("Started {count} endpoint(s)")
+        format!("Started {count} {}", plural(count, "endpoint", "endpoints"))
     }
 }
 pub fn stop_all_message(running: usize) -> String {
     if running == 0 {
         "Nothing to stop — no endpoints are running".to_string()
     } else {
-        format!("Stopped {running} endpoint(s)")
+        format!(
+            "Stopped {running} {}",
+            plural(running, "endpoint", "endpoints")
+        )
     }
 }
 pub fn stop_all_confirm_description(names: &[String]) -> String {
-    let named = names
-        .iter()
-        .map(|name| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // A confirm names a short set by name and a long one by count alone: the
+    // count always leads, and four or more rows in a header-length sentence
+    // name nobody the user can act on anyway.
+    let named = if names.len() >= 4 {
+        String::new()
+    } else {
+        names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
-        "Stop {} running endpoint(s): {named}? Endpoints close and flags clear.",
-        names.len()
+        "Stop {} running {}: {named}? Endpoints close and flags clear.",
+        names.len(),
+        plural(names.len(), "endpoint", "endpoints")
     )
 }
 pub fn restart_to_apply_message(name: &str) -> String {
@@ -267,7 +309,10 @@ pub fn undo_restored_message(names: &[String], restored: usize) -> String {
             return format!("Restored \"{single}\" to its group");
         }
     }
-    format!("Restored {restored} configuration(s) in their groups")
+    format!(
+        "Restored {restored} {} in their groups",
+        plural(restored, "configuration", "configurations")
+    )
 }
 pub fn undo_failed_message(error: &StoreError) -> String {
     format!("Restore failed: {error}")
@@ -294,18 +339,20 @@ pub fn bulk_delete_result_message(removed: &[String], failed: &[String]) -> Stri
     }
     if failed.is_empty() {
         if removed.is_empty() {
-            return "Deleted 0 configuration(s)".to_string();
+            return "Deleted 0 configs".to_string();
         }
         return format!(
-            "Deleted {} configuration(s): {}",
+            "Deleted {} {}: {}",
             removed.len(),
+            plural(removed.len(), "config", "configs"),
             listed(removed)
         );
     }
     if removed.is_empty() {
         return format!(
-            "Delete failed for {} configuration(s): {}",
+            "Delete failed for {} {}: {}",
             failed.len(),
+            plural(failed.len(), "config", "configs"),
             listed(failed)
         );
     }
@@ -359,8 +406,10 @@ pub fn group_test_summary_toast(
     dead: usize,
     stopped: bool,
 ) -> String {
-    let base =
-        format!("Tested {count} endpoint(s) in group \"{group}\": {live} live · {dead} dead");
+    let base = format!(
+        "Tested {count} {} in group \"{group}\": {live} live · {dead} dead",
+        plural(count, "endpoint", "endpoints")
+    );
     if stopped {
         format!("{base} (stopped early)")
     } else {
@@ -433,8 +482,9 @@ pub fn skipped_dirty_message(names: &[String]) -> String {
 }
 pub fn bulk_start_unreadable_message(ids: &[String]) -> String {
     format!(
-        "{} configuration(s) not started (could not read): {}",
+        "{} {} not started (could not read): {}",
         ids.len(),
+        plural(ids.len(), "configuration", "configurations"),
         ids.join(", ")
     )
 }
@@ -467,7 +517,8 @@ pub fn bulk_start_refused_message(
     let mut detail = vec![reason.to_string()];
     detail.extend(failed.iter().map(|(name, why)| format!("{name}: {why}")));
     format!(
-        "Could not start {requested} configuration(s): {} (nothing new started)",
+        "Could not start {requested} {}: {} (nothing new started)",
+        plural(requested, "configuration", "configurations"),
         detail.join("; ")
     )
 }
@@ -512,7 +563,8 @@ pub fn start_all_partial_message(started: usize, failed_names: &[String]) -> Str
         return start_all_message(started);
     }
     format!(
-        "Started {started} endpoint(s), {failed} failed: {}",
+        "Started {started} {}, {failed} failed: {}",
+        plural(started, "endpoint", "endpoints"),
         failed_names.join(", ")
     )
 }
@@ -570,7 +622,10 @@ pub fn refresh_summary_text(
         summary.push_str(&format!(" · {failures} failed"));
     }
     if conflicts > 0 {
-        summary.push_str(&format!(" · {conflicts} conflict(s) — your edits kept"));
+        summary.push_str(&format!(
+            " · {conflicts} {} — your edits kept",
+            plural(conflicts, "conflict", "conflicts")
+        ));
     }
     if let Some(report) =
         refresh_named_report_block(added_names, updated_names, removed_names, kept_in_use_names)
@@ -638,12 +693,19 @@ pub fn refresh_named_report_block(
 }
 pub fn restore_done_message(outcome: &RestoreOutcome) -> String {
     format!(
-        "Restored {} config(s), {} subscription(s)",
-        outcome.configs, outcome.subscriptions
+        "Restored {} {}, {} {}",
+        outcome.configs,
+        plural(outcome.configs, "config", "configs"),
+        outcome.subscriptions,
+        plural(outcome.subscriptions, "subscription", "subscriptions")
     )
 }
 pub fn unreadable_drop_message(names: &[String]) -> String {
-    format!("Skipped unreadable file(s): {}", names.join(", "))
+    format!(
+        "Skipped unreadable {}: {}",
+        plural(names.len(), "file", "files"),
+        names.join(", ")
+    )
 }
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
@@ -777,24 +839,19 @@ pub fn format_expire(expire_at: i64, now: i64) -> String {
         format!("{}d left", delta / 86_400)
     }
 }
-pub fn update_all_confirm_text(included: usize, skipped: usize) -> String {
-    if skipped == 0 {
-        format!("Update all {included} subscription(s)?")
-    } else {
-        format!(
-            "Update {included} subscription(s)? {skipped} skipped (auto-refresh off for their group)."
-        )
-    }
-}
 pub fn preset_error_message(error: &crate::preset::PresetError) -> String {
     format!("Invalid routing preset: {error}")
 }
 pub fn preset_imported_message(name: &str, count: usize) -> String {
-    format!("Routing preset \"{name}\" imported ({count} rule(s))")
+    format!(
+        "Routing preset \"{name}\" imported ({} {})",
+        count,
+        plural(count, "rule", "rules")
+    )
 }
 pub fn preset_row_summary(preset: &store::RoutePreset, attached: &[String]) -> String {
     let rules = match preset.rules() {
-        Ok(rules) => format!("{} rule(s)", rules.len()),
+        Ok(rules) => format!("{} {}", rules.len(), plural(rules.len(), "rule", "rules")),
         Err(_) => "invalid rules".to_string(),
     };
     let attached = if attached.is_empty() {
@@ -806,9 +863,10 @@ pub fn preset_row_summary(preset: &store::RoutePreset, attached: &[String]) -> S
 }
 pub fn preset_delete_confirm_description(name: &str, attached: &[String]) -> String {
     format!(
-        "Delete routing preset \"{name}\"? It is still attached to {} row(s): {}. \
+        "Delete routing preset \"{name}\"? It is still attached to {} {}: {}. \
          Deleting detaches every listed row first; unattached rows are unaffected.",
         attached.len(),
+        plural(attached.len(), "row", "rows"),
         attached.join(", ")
     )
 }
@@ -860,4 +918,212 @@ pub fn traffic_stats_summary_text(
         format_bytes(rx),
         format_bytes(tx),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acting_on_label_names_the_row() {
+        let config = ProxyConfig {
+            id: "1".to_string(),
+            name: "Alpha".to_string(),
+            protocol: "vless".to_string(),
+            params: "{}".to_string().into(),
+            group: "work".to_string(),
+            enabled: true,
+            bind_ip: "127.0.0.1".to_string(),
+            port: 10801,
+            subscription_id: None,
+            identity_key: None,
+            preset_id: None,
+        };
+        assert_eq!(acting_on_label(&config), "Acting on: Alpha");
+    }
+
+    /// Every bucket of `format_expire` at its boundaries: expired, minutes
+    /// under the 90-minute line, hours under the 48-hour line, days beyond.
+    #[test]
+    fn t08_format_expire_buckets() {
+        let now = 10_000_000i64;
+        assert_eq!(format_expire(now, now), "expired");
+        assert_eq!(format_expire(now - 1, now), "expired");
+        assert_eq!(
+            format_expire(now + 1, now),
+            "1m left",
+            "the floor is one minute"
+        );
+        assert_eq!(format_expire(now + 59, now), "1m left");
+        assert_eq!(format_expire(now + 60, now), "1m left");
+        assert_eq!(format_expire(now + 5_399, now), "89m left");
+        assert_eq!(format_expire(now + 5_400, now), "1h left");
+        assert_eq!(format_expire(now + 172_799, now), "47h left");
+        assert_eq!(format_expire(now + 172_800, now), "2d left");
+        assert_eq!(format_expire(now + 7 * 86_400, now), "7d left");
+    }
+
+    /// All four `format_uptime` buckets: only the two largest nonzero units
+    /// are shown, and the seconds bucket stands alone.
+    #[test]
+    fn t10_format_uptime_units() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(60), "1m 0s");
+        assert_eq!(format_uptime(125), "2m 5s");
+        assert_eq!(format_uptime(3_600), "1h 0m");
+        assert_eq!(format_uptime(7_425), "2h 3m");
+        assert_eq!(format_uptime(86_400), "1d 0h");
+        assert_eq!(format_uptime(90_450), "1d 1h");
+    }
+
+    /// No pseudo-plural survives: every confirm/message builder this module
+    /// exports is called with 1 and 2 inputs, and no output says `(s)`. A new
+    /// builder belongs in the list, so the sentence a user could read through
+    /// never ships.
+    #[test]
+    fn t_no_pseudo_plural_survives_in_text_builders() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|index| format!("Row {index}"))
+                .collect::<Vec<_>>()
+        };
+        let failure = |index: usize| crate::import::ImportFailure {
+            index,
+            label: format!("Row {index}"),
+            reason: "unreadable".to_owned(),
+            code: crate::import::ImportErrorKind::NonUtf8,
+        };
+        let preset_one = store::RoutePreset {
+            id: "1".to_owned(),
+            name: "Work".to_owned(),
+            source: "staged".to_owned(),
+            source_url: None,
+            rules_json: "[{\"action\":\"block\"}]".to_owned(),
+            updated_at: None,
+            description: None,
+            is_builtin: false,
+            last_used_at: None,
+            locked: false,
+        };
+        let mut preset_two = preset_one.clone();
+        preset_two.rules_json = "[{\"action\":\"block\"},{\"action\":\"direct\"}]".to_owned();
+        let outcomes = vec![
+            settings_clear_traffic_text(1),
+            settings_clear_traffic_text(2),
+            preset_summary_text(Some(1)),
+            preset_summary_text(Some(2)),
+            preset_summary_text(None),
+            group_delete_confirm_text("g", 1),
+            group_delete_confirm_text("g", 2),
+            group_delete_confirm_text("g", 0),
+            group_delete_confirm_description("g", 1, 0),
+            group_delete_confirm_description("g", 2, 0),
+            group_delete_confirm_description("g", 0, 1),
+            group_delete_confirm_description("g", 1, 1),
+            group_delete_confirm_description("g", 2, 2),
+            close_confirm_description(&names(1)).unwrap_or_default(),
+            close_confirm_description(&names(2)).unwrap_or_default(),
+            export_count_fragment(1, 1),
+            export_count_fragment(2, 1),
+            export_count_fragment(2, 2),
+            export_count_message(1, 1, "p"),
+            export_count_message(2, 1, "p"),
+            export_preview_description(1, 1, "p", false),
+            export_preview_description(2, 2, "p", true),
+            import_success_summary(1, 0, &[failure(0)]),
+            import_success_summary(2, 1, &[failure(0)]),
+            coalesced_refresh_message(1, 1, 0, 0, 0, 0, 0)
+                .unwrap_or_default()
+                .1,
+            coalesced_refresh_message(2, 1, 1, 1, 1, 1, 1)
+                .unwrap_or_default()
+                .1,
+            start_all_message(1),
+            start_all_message(2),
+            start_all_message(0),
+            stop_all_message(1),
+            stop_all_message(2),
+            stop_all_message(0),
+            stop_all_confirm_description(&names(1)),
+            stop_all_confirm_description(&names(2)),
+            undo_restored_message(&names(1), 1),
+            undo_restored_message(&names(2), 2),
+            bulk_delete_result_message(&names(1), &[]),
+            bulk_delete_result_message(&names(2), &names(1)),
+            bulk_delete_result_message(&[], &[]),
+            bulk_delete_result_message(&[], &names(1)),
+            group_test_summary_toast("g", 1, 1, 0, false),
+            group_test_summary_toast("g", 2, 1, 1, true),
+            bulk_start_unreadable_message(&names(1)),
+            bulk_start_unreadable_message(&names(2)),
+            bulk_start_enable_flag_failed_message(&names(1)),
+            bulk_start_enable_flag_failed_message(&names(2)),
+            bulk_start_failed_message(1, &[(names(1)[0].clone(), "refused".to_owned())]),
+            bulk_start_failed_message(2, &[(names(1)[0].clone(), "refused".to_owned())]),
+            bulk_start_refused_message(1, "occupied", &[]),
+            bulk_start_refused_message(
+                2,
+                "occupied",
+                &[(names(1)[0].clone(), "refused".to_owned())],
+            ),
+            bulk_copy_proxies_message(1, 0),
+            bulk_copy_proxies_message(2, 1),
+            bulk_copy_nothing_message(0),
+            bulk_copy_nothing_message(1),
+            start_all_partial_message(1, &[]),
+            start_all_partial_message(2, &names(1)),
+            refresh_summary_text("l", 1, 0, 0, 0, 0, 0, 0, 0, &[], &[], &[], &[]).1,
+            refresh_summary_text(
+                "l",
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                &names(1),
+                &names(1),
+                &names(1),
+                &names(1),
+            )
+            .1,
+            restore_done_message(&RestoreOutcome {
+                configs: 1,
+                subscriptions: 1,
+                tombstones: 0,
+                presets: 0,
+            }),
+            restore_done_message(&RestoreOutcome {
+                configs: 2,
+                subscriptions: 2,
+                tombstones: 0,
+                presets: 0,
+            }),
+            unreadable_drop_message(&names(1)),
+            unreadable_drop_message(&names(2)),
+            preset_imported_message("Work", 1),
+            preset_imported_message("Work", 2),
+            preset_row_summary(&preset_one, &[]),
+            preset_row_summary(&preset_two, &names(1)),
+            preset_delete_confirm_description("Work", &[]),
+            preset_delete_confirm_description("Work", &names(1)),
+            preset_delete_confirm_description("Work", &names(2)),
+            traffic_stats_summary_text(store::TrafficPeriod::Day, 1, 1, 1),
+            traffic_stats_summary_text(store::TrafficPeriod::Day, 2, 1, 1),
+        ];
+        for words in &outcomes {
+            assert!(
+                !words.contains("(s)"),
+                "a pseudo-plural survives in a core sentence: {words}"
+            );
+        }
+        // The honest pairs, pinned once: one is singular, two is plural.
+        assert!(stop_all_confirm_description(&names(1)).contains("1 running endpoint:"));
+        assert!(stop_all_confirm_description(&names(2)).contains("2 running endpoints:"));
+        assert_eq!(start_all_message(1), "Started 1 endpoint");
+        assert_eq!(start_all_message(2), "Started 2 endpoints");
+    }
 }

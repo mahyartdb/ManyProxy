@@ -216,7 +216,7 @@ impl AwgVersion {
 }
 
 fn awg_version_of(
-    name: &str,
+    display_name: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<AwgVersion, EngineError> {
     const FIELD: &str = "awg_version";
@@ -226,14 +226,14 @@ fn awg_version_of(
         Some(serde_json::Value::Number(number)) => number.to_string(),
         Some(_) => {
             return Err(EngineError::BadAwg {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 field: FIELD.to_string(),
                 detail: "version must be \"2.0\" or \"3.x\"".to_string(),
             });
         }
         None => {
             return Err(EngineError::BadAwg {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 field: FIELD.to_string(),
                 detail: "missing AmneziaWG version (want \"awg_version\": \"2.0\" or \"3.x\")"
                     .to_string(),
@@ -244,7 +244,7 @@ fn awg_version_of(
         "2" | "2.0" => Ok(AwgVersion::V2),
         "3" | "3.0" | "3.1" | "3.x" => Ok(AwgVersion::V3),
         _ => Err(EngineError::BadAwg {
-            name: name.to_string(),
+            name: display_name.to_string(),
             field: FIELD.to_string(),
             detail: format!("unsupported AmneziaWG version \"{text}\" (want \"2.0\" or \"3.x\")"),
         }),
@@ -1128,10 +1128,11 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
 /// `store::chain_hop_rule` reads the same answer as "never a chain hop", so
 /// the editor can never offer a row Start refuses. This stays narrower than
 /// `Protocol`: the kinds that run their own process or have no mihomo
-/// outbound type are refused here. OpenVPN, Tailscale and MASQUE sit outside
-/// the picker (the importer rejects their links) and are refused too: mihomo's
-/// MASQUE type needs a local address no stored row carries, its OpenVPN type
-/// a PEM `ca`, and Tailscale joins a mesh rather than proxying.
+/// outbound type are refused here. Tailscale and MASQUE sit outside the
+/// picker (the importer rejects their links) and are refused too: mihomo's
+/// MASQUE type needs a local address no stored row carries, and Tailscale
+/// joins a mesh rather than proxying. OpenVPN is served: the importer builds
+/// its rows from `.ovpn` files with an inline `ca` PEM block.
 pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
     let Some(parsed) = Protocol::parse(protocol) else {
         return false;
@@ -1158,6 +1159,7 @@ pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
             | Protocol::CustomOutbound
             | Protocol::Mieru
             | Protocol::TrustTunnel
+            | Protocol::OpenVpn
     )
 }
 
@@ -1285,12 +1287,15 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "path",
     "host",
     "headers",
-    "method",
+    "header_type",
+    "headerType",
+    "headertype",
     "mode",
     "serviceName",
     "service_name",
     "flow",
     "packet_encoding",
+    "packetEncoding",
     "public_key",
     "publickey",
     "peer_public_key",
@@ -1320,6 +1325,12 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "obfs",
     "obfs_password",
     "obfs-password",
+    "obfs_host",
+    "obfs-host",
+    "obfs_mode",
+    "obfs-mode",
+    "userkey",
+    "reuse",
     "ports",
     "hop_interval",
     "congestion_control",
@@ -1332,6 +1343,19 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "allowInsecure",
     "allow_insecure",
     "allowinsecure",
+    "skip-cert-verify",
+    "skip_cert_verify",
+    "disable_sni",
+    "disable-sni",
+    "support-x25519mlkem768",
+    "cert_pinning",
+    "ed",
+    "eh",
+    "udp_over_tcp",
+    "udp-over-tcp",
+    "uot",
+    "udp_over_tcp_version",
+    "udp-over-tcp-version",
     "mux",
     "ech",
     "auth_key",
@@ -1370,6 +1394,13 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "maxhandshakeattempts",
     "randomtrailers",
     "disablecookies",
+    // openvpn outbound params (the importer builds these from .ovpn files)
+    "proto",
+    "cipher",
+    "data_ciphers",
+    "tls_crypt",
+    "tls_auth",
+    "key_direction",
     "core",
 ];
 
@@ -1382,6 +1413,28 @@ fn split_alpn(raw: Option<String>) -> Vec<serde_json::Value> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+fn param_truthy(params: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        params.get(*key).is_some_and(|value| match value {
+            serde_json::Value::Bool(flag) => *flag,
+            serde_json::Value::String(text) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "enabled"
+            ),
+            serde_json::Value::Number(number) => number.as_u64().is_some_and(|n| n != 0),
+            _ => false,
+        })
+    })
+}
+
+fn split_csv_strings(raw: &str) -> Vec<serde_json::Value> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| serde_json::Value::String(entry.to_string()))
+        .collect()
 }
 
 /// TLS settings shared by every TLS-capable proxy type. `security=reality`
@@ -1409,34 +1462,29 @@ fn mihomo_tls_fields(
         }
     }
     let mut fields = vec![("tls".to_string(), serde_json::Value::Bool(true))];
-    let server_name = str_field(params, "sni")
-        .or_else(|| str_field(params, "peer"))
-        .map(str::to_string);
-    if let Some(server_name) = server_name {
-        fields.push((
-            "servername".to_string(),
-            serde_json::Value::String(server_name),
-        ));
+    let disable_sni = param_truthy(params, &["disable_sni", "disable-sni"]);
+    if !disable_sni {
+        let server_name = str_field(params, "sni")
+            .or_else(|| str_field(params, "peer"))
+            .map(str::to_string);
+        if let Some(server_name) = server_name {
+            fields.push((
+                "servername".to_string(),
+                serde_json::Value::String(server_name),
+            ));
+        }
     }
-    let insecure = [
-        "allowInsecure",
-        "allow_insecure",
-        "allowinsecure",
-        "insecure",
-    ]
-    .iter()
-    .any(|key| {
-        params.get(*key).is_some_and(|value| match value {
-            serde_json::Value::Bool(flag) => *flag,
-            serde_json::Value::String(text) => matches!(
-                text.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "enabled"
-            ),
-            serde_json::Value::Number(number) => number.as_u64().is_some_and(|n| n != 0),
-            _ => false,
-        })
-    });
-    if insecure {
+    if param_truthy(
+        params,
+        &[
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "insecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+    ) {
         fields.push((
             "skip-cert-verify".to_string(),
             serde_json::Value::Bool(true),
@@ -1467,6 +1515,12 @@ fn mihomo_tls_fields(
             }
         }
     }
+    if let Some(cert_pin) = str_field(params, "cert_pinning") {
+        fields.push((
+            "fingerprint".to_string(),
+            serde_json::Value::String(cert_pin.to_string()),
+        ));
+    }
     if security == "reality" {
         let public_key = str_field(params, "pbk").ok_or_else(|| {
             bad(
@@ -1483,6 +1537,12 @@ fn mihomo_tls_fields(
             reality.insert(
                 "short-id".to_string(),
                 serde_json::Value::String(short_id.to_string()),
+            );
+        }
+        if param_truthy(params, &["support-x25519mlkem768"]) {
+            reality.insert(
+                "support-x25519mlkem768".to_string(),
+                serde_json::Value::Bool(true),
             );
         }
         fields.push((
@@ -1506,6 +1566,42 @@ fn mihomo_tls_fields(
         ));
     }
     Ok(fields)
+}
+
+fn strip_ws_early_data_from_path(raw: &str) -> (String, Option<u64>, Option<String>) {
+    let Some((base, query)) = raw.split_once('?') else {
+        return (raw.to_string(), None, None);
+    };
+    let mut ed_val = None;
+    let mut eh_val = None;
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if key.eq_ignore_ascii_case("ed") {
+            if let Ok(parsed) = value.trim().parse::<u64>() {
+                if parsed > 0 {
+                    ed_val = Some(parsed);
+                    continue;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("eh") && !value.trim().is_empty() {
+            eh_val = Some(value.trim().to_string());
+            continue;
+        }
+        kept.push(pair);
+    }
+    let clean_path = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (clean_path, ed_val, eh_val)
 }
 
 /// One transport mapping: the ManyProxy `network` value to mihomo's `network`
@@ -1540,15 +1636,46 @@ fn mihomo_transport_fields(
         "" | "tcp" | "raw" | "none" => return Ok(None),
         "ws" | "websocket" => {
             let mut ws = serde_json::Map::new();
-            if let Some(path) = path {
-                ws.insert("path".to_string(), serde_json::Value::String(path));
+            let mut early_data = None;
+            let mut early_header = str_field(params, "eh")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if let Some(raw_ed) = str_field(params, "ed") {
+                let parsed = raw_ed.trim().parse::<u64>().map_err(|_| {
+                    bad(
+                        "ed",
+                        format!("WebSocket early data \"ed\" must be a non-negative integer (got \"{raw_ed}\")"),
+                    )
+                })?;
+                if parsed > 0 {
+                    early_data = Some(parsed);
+                }
+            }
+            if let Some(raw_path) = path {
+                let (clean_path, embedded_ed, embedded_eh) = strip_ws_early_data_from_path(&raw_path);
+                if early_data.is_none() {
+                    early_data = embedded_ed;
+                }
+                if early_header.is_none() {
+                    early_header = embedded_eh;
+                }
+                if !clean_path.is_empty() {
+                    ws.insert("path".to_string(), serde_json::Value::String(clean_path));
+                }
+            }
+            if let Some(med) = early_data {
+                ws.insert("max-early-data".to_string(), serde_json::Value::Number(med.into()));
+                let header_name =
+                    early_header.unwrap_or_else(|| "Sec-WebSocket-Protocol".to_string());
+                ws.insert(
+                    "early-data-header-name".to_string(),
+                    serde_json::Value::String(header_name),
+                );
             }
             if let Some(host) = host {
                 let mut headers = serde_json::Map::new();
-                headers.insert(
-                    "Host".to_string(),
-                    serde_json::Value::String(host),
-                );
+                headers.insert("Host".to_string(), serde_json::Value::String(host));
                 ws.insert("headers".to_string(), serde_json::Value::Object(headers));
             }
             ("ws", "ws-opts", serde_json::Value::Object(ws))
@@ -1573,24 +1700,42 @@ fn mihomo_transport_fields(
             }
             ("httpupgrade", "http-upgrade-opts", serde_json::Value::Object(upgrade))
         }
-        "http" | "h2" => {
+        "http" => {
             let mut http = serde_json::Map::new();
             if let Some(method) = str_field(params, "method") {
-                http.insert("method".to_string(), serde_json::Value::String(method.to_string()));
+                http.insert(
+                    "method".to_string(),
+                    serde_json::Value::String(method.to_string()),
+                );
             }
             if let Some(path) = path {
-                http.insert(
-                    "path".to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(path)]),
-                );
+                let paths = split_csv_strings(&path);
+                if !paths.is_empty() {
+                    http.insert("path".to_string(), serde_json::Value::Array(paths));
+                }
             }
             if let Some(host) = host {
-                http.insert(
-                    "host".to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(host)]),
-                );
+                let hosts = split_csv_strings(&host);
+                if !hosts.is_empty() {
+                    let mut headers = serde_json::Map::new();
+                    headers.insert("Host".to_string(), serde_json::Value::Array(hosts));
+                    http.insert("headers".to_string(), serde_json::Value::Object(headers));
+                }
             }
             ("http", "http-opts", serde_json::Value::Object(http))
+        }
+        "h2" => {
+            let mut h2 = serde_json::Map::new();
+            if let Some(path) = path {
+                h2.insert("path".to_string(), serde_json::Value::String(path));
+            }
+            if let Some(host) = host {
+                let hosts = split_csv_strings(&host);
+                if !hosts.is_empty() {
+                    h2.insert("host".to_string(), serde_json::Value::Array(hosts));
+                }
+            }
+            ("h2", "h2-opts", serde_json::Value::Object(h2))
         }
         "xhttp" | "splithttp" => {
             let mut xhttp = serde_json::Map::new();
@@ -1609,7 +1754,7 @@ fn mihomo_transport_fields(
             return Err(bad(
                 "network",
                 format!(
-                    "transport \"{other}\" has no mihomo mapping (want tcp, ws, grpc, http, httpupgrade, or xhttp)"
+                    "transport \"{other}\" has no mihomo mapping (want tcp, ws, grpc, http, h2, httpupgrade, or xhttp)"
                 ),
             ))
         }
@@ -1646,7 +1791,7 @@ fn mihomo_smux_field(
 /// the v3-only keys use mihomo's kebab-case spellings inside
 /// `amnezia-wg-option` with `version: 3`.
 fn mihomo_amnezia_option(
-    name: &str,
+    display_name: &str,
     params: &serde_json::Map<String, serde_json::Value>,
     version: AwgVersion,
 ) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
@@ -1699,13 +1844,16 @@ fn mihomo_amnezia_option(
         ("randomtrailers", "random-trailers"),
         ("disablecookies", "disable-cookies"),
     ] {
-        if let Some(value) = params.get(param_key).filter(|value| !value.is_null()) {
+        if let Some((actual_key, value)) = params
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(param_key) && !v.is_null())
+        {
             if version == AwgVersion::V2 {
                 return Err(EngineError::BadAwg {
-                    name: name.to_string(),
-                    field: param_key.to_string(),
+                    name: display_name.to_string(),
+                    field: actual_key.clone(),
                     detail: format!(
-                        "\"{param_key}\" is an AmneziaWG 3.x field but this row is version \"2.0\""
+                        "\"{actual_key}\" is an AmneziaWG 3.x field but this row is version \"2.0\""
                     ),
                 });
             }
@@ -1739,9 +1887,33 @@ fn mihomo_proxy_for_params(
         .get("server_port")
         .and_then(json_port_from_value)
         .ok_or_else(|| bad_param("server_port"))?;
-    // The call sites keep the old (name, field, detail) shape; the error
-    // carries the row's display name instead of the proxy tag.
-    let bad_opt = |_name: &str, field: &str, detail: &str| bad_option(display_name, field, detail);
+    let tls_sni_key = match parsed {
+        Protocol::Trojan
+        | Protocol::Hysteria2
+        | Protocol::Hysteria
+        | Protocol::Tuic
+        | Protocol::Socks
+        | Protocol::Http
+        | Protocol::Https
+        | Protocol::Naive
+        | Protocol::AnyTls
+        | Protocol::TrustTunnel => "sni",
+        _ => "servername",
+    };
+    let normalize_tls = |fields: Vec<(String, serde_json::Value)>| {
+        fields
+            .into_iter()
+            .map(|(k, v)| {
+                let key = if k == "servername" {
+                    tls_sni_key.to_string()
+                } else {
+                    k
+                };
+                (key, v)
+            })
+            .collect::<Vec<_>>()
+    };
+    let bad_opt = |field: &str, detail: &str| bad_option(display_name, field, detail);
 
     let mut node = serde_json::Map::new();
     node.insert(
@@ -1846,7 +2018,9 @@ fn mihomo_proxy_for_params(
                     );
                 }
             }
-            if let Some(packet_encoding) = str_field(params, "packet_encoding") {
+            if let Some(packet_encoding) =
+                str_field(params, "packet_encoding").or_else(|| str_field(params, "packetEncoding"))
+            {
                 node.insert(
                     "packet-encoding".to_string(),
                     serde_json::Value::String(packet_encoding.to_string()),
@@ -1871,7 +2045,7 @@ fn mihomo_proxy_for_params(
                         serde_json::Value::String(if on { "tls" } else { "none" }.to_string()),
                     );
                 }
-                for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                     node.insert(key, value);
                 }
             } else if parsed == Protocol::Trojan {
@@ -1884,24 +2058,49 @@ fn mihomo_proxy_for_params(
                         serde_json::Value::String("tls".to_string()),
                     );
                 }
-                for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                     node.insert(key, value);
                 }
             } else {
-                for (key, value) in mihomo_tls_fields(name, params)? {
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, params)?) {
                     node.insert(key, value);
                 }
             }
-            let network = str_field(params, "network").unwrap_or("");
-            if parsed == Protocol::Vmess
-                && matches!(
-                    network.to_ascii_lowercase().as_str(),
-                    "" | "tcp" | "raw" | "none"
-                )
+            let mut network = str_field(params, "network").unwrap_or("").to_string();
+            if let Some(header_raw) = str_field(params, "header_type")
+                .or_else(|| str_field(params, "headerType"))
+                .or_else(|| str_field(params, "headertype"))
             {
+                match header_raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "none" => {}
+                    "http" => match network.to_ascii_lowercase().as_str() {
+                        "" | "tcp" | "raw" | "none" => {
+                            network = "http".to_string();
+                        }
+                        other => {
+                            return Err(bad_opt(
+                                    "header_type",
+                                    &format!(
+                                        "header_type \"http\" is only compatible with tcp transport (got network \"{other}\")"
+                                    ),
+                                ));
+                        }
+                    },
+                    other => {
+                        return Err(bad_opt(
+                            "header_type",
+                            &format!("unknown header_type \"{other}\" (want \"none\" or \"http\")"),
+                        ));
+                    }
+                }
+            }
+            if matches!(
+                network.to_ascii_lowercase().as_str(),
+                "" | "tcp" | "raw" | "none"
+            ) {
                 // no transport
             } else if let Some((network_name, opts_field, opts_value)) =
-                mihomo_transport_fields(name, network, params)?
+                mihomo_transport_fields(display_name, &network, params)?
             {
                 node.insert(
                     "network".to_string(),
@@ -1909,7 +2108,7 @@ fn mihomo_proxy_for_params(
                 );
                 node.insert(opts_field.to_string(), opts_value);
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
         }
@@ -1941,12 +2140,28 @@ fn mihomo_proxy_for_params(
             );
             if str_field(params, "plugin").is_some() {
                 return Err(bad_opt(
-                    name,
-                    "plugin",
-                    "shadowsocks plugins need their executable beside the engine (mihomo check fails without it)",
-                ));
+                        "plugin",
+                        "shadowsocks plugins need their executable beside the engine (mihomo check fails without it)",
+                    ));
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if param_truthy(params, &["udp_over_tcp", "udp-over-tcp", "uot"]) {
+                node.insert("udp-over-tcp".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some(version) = params
+                .get("udp_over_tcp_version")
+                .or_else(|| params.get("udp-over-tcp-version"))
+                .and_then(|value| match value {
+                    serde_json::Value::Number(number) => number.as_u64(),
+                    serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                    _ => None,
+                })
+            {
+                node.insert(
+                    "udp-over-tcp-version".to_string(),
+                    serde_json::Value::Number(version.into()),
+                );
+            }
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
         }
@@ -2020,14 +2235,12 @@ fn mihomo_proxy_for_params(
                 (Some(kind), _) if matches!(kind.as_str(), "none" | "off" | "") => {}
                 (Some(kind), _) => {
                     return Err(bad_opt(
-                        name,
                         "obfs",
                         &format!("unknown hysteria2 obfs \"{kind}\" (want \"salamander\" or \"gecko\")"),
                     ))
                 }
                 (None, Some(_)) => {
                     return Err(bad_opt(
-                        name,
                         "obfs",
                         "hysteria2 obfs password without an obfs type (want \"salamander\" or \"gecko\")",
                     ))
@@ -2047,7 +2260,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String(interval.to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, params)?) {
                 node.insert(key, value);
             }
         }
@@ -2098,7 +2311,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2129,7 +2342,7 @@ fn mihomo_proxy_for_params(
                 ),
             );
             if let Some(congestion) = str_field(params, "congestion_control")
-                .or_else(|| str_field(params, "congestion-control"))
+                .or_else(|| str_field(params, "congestion-controller"))
             {
                 node.insert(
                     "congestion-controller".to_string(),
@@ -2144,10 +2357,22 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String(mode.to_string()),
                 );
             }
-            if let Some((field, value)) = mihomo_smux_field(name, params)? {
+            if param_truthy(params, &["disable_sni", "disable-sni"]) {
+                node.insert("disable-sni".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some((field, value)) = mihomo_smux_field(display_name, params)? {
                 node.insert(field, value);
             }
-            for (key, value) in mihomo_tls_fields(name, params)? {
+            // TUIC is TLS-only in mihomo: default the block on so sni, alpn
+            // and insecure still map when no `security` was stored.
+            let mut tls_params = params.clone();
+            if !tls_params.contains_key("security") {
+                tls_params.insert(
+                    "security".to_string(),
+                    serde_json::Value::String("tls".to_string()),
+                );
+            }
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2197,11 +2422,7 @@ fn mihomo_proxy_for_params(
                             .split_once('/')
                             .ok_or_else(|| bad_param("address"))?;
                         let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| {
-                            bad_opt(
-                                name,
-                                "address",
-                                "wireguard address must be an IP or CIDR list",
-                            )
+                            bad_opt("address", "wireguard address must be an IP or CIDR list")
                         })?;
                         let key = if ip.is_ipv6() { "ipv6" } else { "ip" };
                         node.insert(key.to_string(), serde_json::Value::String(ip.to_string()));
@@ -2209,7 +2430,7 @@ fn mihomo_proxy_for_params(
                 }
             } else {
                 return Err(EngineError::BadParams {
-                    name: name.to_string(),
+                    name: display_name.to_string(),
                     field: "address",
                 });
             }
@@ -2313,8 +2534,8 @@ fn mihomo_proxy_for_params(
                 }
             }
             if parsed == Protocol::Amneziawg {
-                let version = awg_version_of(name, params)?;
-                let option = mihomo_amnezia_option(name, params, version)?;
+                let version = awg_version_of(display_name, params)?;
+                let option = mihomo_amnezia_option(display_name, params, version)?;
                 node.insert(
                     "amnezia-wg-option".to_string(),
                     serde_json::Value::Object(option),
@@ -2356,35 +2577,36 @@ fn mihomo_proxy_for_params(
                 };
                 if on {
                     node.insert("tls".to_string(), serde_json::Value::Bool(true));
-                    if let Some(sni) =
-                        str_field(params, "sni").or_else(|| str_field(params, "peer"))
-                    {
-                        node.insert(
-                            "sni".to_string(),
-                            serde_json::Value::String(sni.to_string()),
-                        );
+                    if !param_truthy(params, &["disable_sni", "disable-sni"]) {
+                        if let Some(sni) =
+                            str_field(params, "sni").or_else(|| str_field(params, "peer"))
+                        {
+                            node.insert(
+                                "sni".to_string(),
+                                serde_json::Value::String(sni.to_string()),
+                            );
+                        }
                     }
-                    let insecure = [
-                        "allowInsecure",
-                        "allow_insecure",
-                        "allowinsecure",
-                        "insecure",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        params.get(*key).is_some_and(|value| match value {
-                            serde_json::Value::Bool(flag) => *flag,
-                            serde_json::Value::String(text) => matches!(
-                                text.trim().to_ascii_lowercase().as_str(),
-                                "1" | "true" | "yes" | "on" | "enabled"
-                            ),
-                            _ => false,
-                        })
-                    });
-                    if insecure {
+                    if param_truthy(
+                        params,
+                        &[
+                            "allowInsecure",
+                            "allow_insecure",
+                            "allowinsecure",
+                            "insecure",
+                            "skip-cert-verify",
+                            "skip_cert_verify",
+                        ],
+                    ) {
                         node.insert(
                             "skip-cert-verify".to_string(),
                             serde_json::Value::Bool(true),
+                        );
+                    }
+                    if let Some(cert_pin) = str_field(params, "cert_pinning") {
+                        node.insert(
+                            "fingerprint".to_string(),
+                            serde_json::Value::String(cert_pin.to_string()),
                         );
                     }
                 }
@@ -2430,7 +2652,7 @@ fn mihomo_proxy_for_params(
                     _ => false,
                 });
             if tls_on {
-                for (key, value) in mihomo_tls_fields(name, &{
+                for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &{
                     let mut tls_params = params.clone();
                     if !tls_params.contains_key("security") {
                         tls_params.insert(
@@ -2439,7 +2661,7 @@ fn mihomo_proxy_for_params(
                         );
                     }
                     tls_params
-                })? {
+                })?) {
                     node.insert(key, value);
                 }
             }
@@ -2467,19 +2689,59 @@ fn mihomo_proxy_for_params(
                 Some(serde_json::Value::Number(number)) => number
                     .as_u64()
                     .filter(|version| *version == 4 || *version == 6)
-                    .ok_or_else(|| bad_opt(name, "version", "snell version must be 4 or 6"))?,
+                    .ok_or_else(|| bad_opt("version", "snell version must be 4 or 6"))?,
                 Some(serde_json::Value::String(text)) => match text.trim() {
                     "4" => 4,
                     "6" => 6,
                     "" => 4,
-                    _ => return Err(bad_opt(name, "version", "snell version must be 4 or 6")),
+                    _ => return Err(bad_opt("version", "snell version must be 4 or 6")),
                 },
-                Some(_) => return Err(bad_opt(name, "version", "snell version must be 4 or 6")),
+                Some(_) => return Err(bad_opt("version", "snell version must be 4 or 6")),
             };
             node.insert(
                 "version".to_string(),
                 serde_json::Value::Number(version.into()),
             );
+            if let Some(obfs_mode) = str_field(params, "obfs_mode")
+                .or_else(|| str_field(params, "obfs-mode"))
+                .or_else(|| str_field(params, "obfs"))
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("none"))
+            {
+                let mut obfs_opts = serde_json::Map::new();
+                obfs_opts.insert(
+                    "mode".to_string(),
+                    serde_json::Value::String(obfs_mode.to_string()),
+                );
+                if let Some(obfs_host) = str_field(params, "obfs_host")
+                    .or_else(|| str_field(params, "obfs-host"))
+                    .or_else(|| str_field(params, "host"))
+                {
+                    obfs_opts.insert(
+                        "host".to_string(),
+                        serde_json::Value::String(obfs_host.to_string()),
+                    );
+                }
+                node.insert(
+                    "obfs-opts".to_string(),
+                    serde_json::Value::Object(obfs_opts),
+                );
+            }
+            if let Some(userkey) = str_field(params, "userkey") {
+                node.insert(
+                    "userkey".to_string(),
+                    serde_json::Value::String(userkey.to_string()),
+                );
+            }
+            if param_truthy(params, &["reuse"]) {
+                node.insert("reuse".to_string(), serde_json::Value::Bool(true));
+            }
+            if let Some(mode) = str_field(params, "mode") {
+                node.insert(
+                    "mode".to_string(),
+                    serde_json::Value::String(mode.to_string()),
+                );
+            }
         }
         Protocol::AnyTls => {
             node.insert(
@@ -2508,7 +2770,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2560,9 +2822,13 @@ fn mihomo_proxy_for_params(
                 "port".to_string(),
                 serde_json::Value::Number(server_port.into()),
             );
+            let transport = str_field(params, "transport")
+                .map(|value| value.trim().to_ascii_uppercase())
+                .filter(|value| value == "TCP" || value == "UDP")
+                .unwrap_or_else(|| "TCP".to_string());
             node.insert(
                 "transport".to_string(),
-                serde_json::Value::String("TCP".to_string()),
+                serde_json::Value::String(transport),
             );
             node.insert(
                 "username".to_string(),
@@ -2622,7 +2888,7 @@ fn mihomo_proxy_for_params(
                     serde_json::Value::String("tls".to_string()),
                 );
             }
-            for (key, value) in mihomo_tls_fields(name, &tls_params)? {
+            for (key, value) in normalize_tls(mihomo_tls_fields(display_name, &tls_params)?) {
                 node.insert(key, value);
             }
         }
@@ -2638,13 +2904,96 @@ fn mihomo_proxy_for_params(
             let outbound_type = str_field(params, "type").ok_or_else(|| bad_param("type"))?;
             return mihomo_proxy_for_params(name, outbound_type, params, dialer, display_name);
         }
+        Protocol::OpenVpn => {
+            node.insert(
+                "type".to_string(),
+                serde_json::Value::String("openvpn".to_string()),
+            );
+            node.insert("server".to_string(), serde_json::Value::String(server));
+            node.insert(
+                "port".to_string(),
+                serde_json::Value::Number(server_port.into()),
+            );
+            // mihomo requires an inline PEM CA; the importer refuses a ca file
+            // reference at intake, and a row missing `ca` cannot start.
+            node.insert(
+                "ca".to_string(),
+                serde_json::Value::String(
+                    str_field(params, "ca")
+                        .ok_or_else(|| bad_param("ca"))?
+                        .to_string(),
+                ),
+            );
+            if let Some(proto) = str_field(params, "proto") {
+                let proto = proto.to_ascii_lowercase();
+                match proto.as_str() {
+                    "udp" | "tcp" => {
+                        node.insert("proto".to_string(), serde_json::Value::String(proto));
+                    }
+                    _ => {
+                        return Err(bad_opt("proto", "openvpn proto must be tcp or udp"));
+                    }
+                }
+            }
+            if let Some(username) = str_field(params, "username") {
+                node.insert(
+                    "username".to_string(),
+                    serde_json::Value::String(username.to_string()),
+                );
+            }
+            if let Some(password) = str_field(params, "password") {
+                node.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(password.to_string()),
+                );
+            }
+            if let Some(cipher) = str_field(params, "cipher") {
+                node.insert(
+                    "cipher".to_string(),
+                    serde_json::Value::String(cipher.to_string()),
+                );
+            }
+            if let Some(data_ciphers) = str_field(params, "data_ciphers") {
+                let list = data_ciphers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| serde_json::Value::String(entry.to_string()))
+                    .collect();
+                node.insert("data-ciphers".to_string(), serde_json::Value::Array(list));
+            }
+            if let Some(tls_crypt) = str_field(params, "tls_crypt") {
+                node.insert(
+                    "tls-crypt".to_string(),
+                    serde_json::Value::String(tls_crypt.to_string()),
+                );
+            }
+            if let Some(tls_auth) = str_field(params, "tls_auth") {
+                node.insert(
+                    "tls-auth".to_string(),
+                    serde_json::Value::String(tls_auth.to_string()),
+                );
+                if let Some(key_direction) = str_field(params, "key_direction") {
+                    node.insert(
+                        "key-direction".to_string(),
+                        serde_json::Value::String(key_direction.to_string()),
+                    );
+                }
+            }
+            if let Some(mtu) = params.get("mtu").and_then(|value| match value {
+                serde_json::Value::Number(number) => number.as_u64(),
+                serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            }) {
+                node.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
+            }
+        }
         Protocol::CustomConfig
         | Protocol::ExtraCore
         | Protocol::Chain
         | Protocol::Juicity
         | Protocol::Noise
         | Protocol::Shadowtls
-        | Protocol::OpenVpn
         | Protocol::Tailscale
         | Protocol::Masque
         | Protocol::Direct => {
@@ -2653,7 +3002,7 @@ fn mihomo_proxy_for_params(
             // extra-core run their own process; the others have no mihomo
             // outbound type a stored row can fill).
             return Err(EngineError::UnsupportedProtocol {
-                name: name.to_string(),
+                name: display_name.to_string(),
                 protocol: protocol.to_string(),
             });
         }
@@ -2665,7 +3014,6 @@ fn mihomo_proxy_for_params(
     for key in params.keys() {
         if !MIHOMO_CONSUMED_KEYS.contains(&key.as_str()) && suggest_param_key(key).is_none() {
             return Err(bad_opt(
-                name,
                 key,
                 &format!("\"{key}\" has no mihomo mapping on {protocol}"),
             ));
@@ -2679,22 +3027,43 @@ fn mihomo_proxy_for_params(
 /// this listener; `allow-lan` does NOT constrain `listeners:` entries, so the
 /// loopback guarantee is the explicit `listen` address here, carried from the
 /// row's validated bind.
-fn mihomo_listener_for(row: &ProxyConfig, proxy_name: &str) -> serde_json::Value {
-    serde_json::json!({
+fn mihomo_listener_for(row: &ProxyConfig, proxy_name: Option<&str>) -> serde_json::Value {
+    let mut listener = serde_json::json!({
         "name": inbound_tag(&row.id),
         "type": "mixed",
         "listen": row.bind_ip.trim(),
         "port": row.port,
-        "proxy": proxy_name,
         "users": [],
         "udp": true,
-    })
+    });
+    if let Some(proxy_name) = proxy_name {
+        listener["proxy"] = serde_json::Value::String(proxy_name.to_string());
+    }
+    listener
 }
 
-/// Fail loud when a listener's `proxy:` or a hop's `dialer-proxy` names a
-/// proxy the document does not carry. mihomo's `-t` misses the listener case
-/// (a connection there is dropped at runtime), so the generator is the only
-/// gate.
+fn mihomo_rule_target(rule: &str) -> Option<&str> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut last_comma = None;
+    for (index, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => last_comma = Some(index),
+            _ => {}
+        }
+    }
+    last_comma.map(|index| trimmed[index + 1..].trim())
+}
+
+/// Fail loud when a listener's `proxy:`, a hop's `dialer-proxy`, or a compiled
+/// port rule names a proxy the document does not carry. mihomo's `-t` misses
+/// missing proxy references (a connection there is dropped at runtime), so the
+/// generator is the only gate.
 fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), EngineError> {
     let invalid = |detail: String| EngineError::InvalidGenerated { detail };
     let names: HashSet<&str> = document
@@ -2707,6 +3076,32 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
                 .collect()
         })
         .unwrap_or_default();
+    let mut routed_ports: HashSet<u16> = HashSet::new();
+    for rule in document
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let trimmed = rule.trim();
+        if let Some(rest) = trimmed.strip_prefix("IN-PORT,") {
+            if let Some((port_str, _)) = rest.split_once(',') {
+                if let Ok(port) = port_str.trim().parse::<u16>() {
+                    routed_ports.insert(port);
+                }
+            }
+        }
+        if let Some(target) = mihomo_rule_target(trimmed) {
+            if !matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS")
+                && !names.contains(target)
+            {
+                return Err(invalid(format!(
+                    "rule \"{trimmed}\" names proxy \"{target}\" that the document does not carry"
+                )));
+            }
+        }
+    }
     for listener in document
         .get("listeners")
         .and_then(serde_json::Value::as_array)
@@ -2725,7 +3120,17 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
                     "listener \"{listener_name}\" names proxy \"{proxy}\" that the document does not carry"
                 )))
             }
-            None => return Err(invalid(format!("listener \"{listener_name}\" names no proxy"))),
+            None => {
+                let port = listener.get("port").and_then(serde_json::Value::as_u64);
+                let routed = port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .is_some_and(|p| routed_ports.contains(&p));
+                if !routed {
+                    return Err(invalid(format!(
+                        "listener \"{listener_name}\" names no proxy and has no IN-PORT routing rule"
+                    )));
+                }
+            }
         }
     }
     for proxy in document
@@ -2752,20 +3157,68 @@ fn validate_mihomo_references(document: &serde_json::Value) -> Result<(), Engine
     Ok(())
 }
 
+enum ResolvedPreset<'a> {
+    ProxyAll,
+    Rules(&'a [serde_json::Value]),
+}
+
+fn resolve_preset_rules_for_config<'a>(
+    config: &ProxyConfig,
+    custom_presets: &'a HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<ResolvedPreset<'a>, EngineError> {
+    let preset_id = config
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| global_preset_id.trim());
+
+    if preset_id == crate::preset::GLOBAL_PRESET_PROXY_ALL_ID {
+        return Ok(ResolvedPreset::ProxyAll);
+    }
+    if preset_id == crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID {
+        return Ok(ResolvedPreset::Rules(
+            custom_presets
+                .get(crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        ));
+    }
+    if let Some(rules) = custom_presets.get(preset_id) {
+        return Ok(ResolvedPreset::Rules(rules.as_slice()));
+    }
+    Err(EngineError::BadPreset {
+        name: config.name.clone(),
+        detail: format!("preset \"{preset_id}\" is missing from the engine"),
+    })
+}
+
 /// The one mihomo document a start serves: the fixed loopback-only preamble,
-/// one listener per row, one `proxies:` entry per row (plus chain hops), and
-/// the `MATCH,REJECT` backstop. Every listener names its own proxy, so the
-/// rules list is never consulted for a well-formed document — a connection
-/// that reaches it is dropped, never served direct.
+/// one listener per row (pinned to its proxy when ProxyAll, or routed via
+/// port-scoped rules when a preset applies), one `proxies:` entry per row
+/// (plus chain hops), and the `MATCH,REJECT` backstop so no unmatched traffic
+/// can ever leak to DIRECT.
 fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, EngineError> {
+    let empty = HashMap::new();
+    build_mihomo_config_with_presets(configs, &empty, crate::preset::GLOBAL_PRESET_PROXY_ALL_ID)
+}
+
+pub fn build_mihomo_config_with_presets(
+    configs: &[ProxyConfig],
+    custom_presets: &HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<serde_json::Value, EngineError> {
     let invalid = |detail: &str| EngineError::InvalidGenerated {
         detail: detail.to_string(),
     };
     if configs.is_empty() {
         return Err(EngineError::NoActiveConfigs);
     }
+    let bypass_lan_default = crate::preset::DefaultPreset::BypassLan.rules();
     let mut listeners = Vec::with_capacity(configs.len());
     let mut proxies: Vec<serde_json::Value> = Vec::with_capacity(configs.len());
+    let mut rules: Vec<serde_json::Value> = Vec::new();
     let mut proxy_names: HashSet<String> = HashSet::new();
     for config in configs {
         let params = params_object(config)?;
@@ -2867,7 +3320,26 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
                 };
                 proxies.push(serde_json::Value::Object(node));
             }
-            listeners.push(mihomo_listener_for(config, &hop_names[0]));
+            let entry_proxy = &hop_names[0];
+            match resolve_preset_rules_for_config(config, custom_presets, global_preset_id)? {
+                ResolvedPreset::ProxyAll => {
+                    listeners.push(mihomo_listener_for(config, Some(entry_proxy)));
+                }
+                ResolvedPreset::Rules(preset_rules) => {
+                    let compiled = crate::preset::compile_preset_rules_for_port(
+                        preset_rules,
+                        config.port,
+                        entry_proxy,
+                        true,
+                    )
+                    .map_err(|error| EngineError::BadPreset {
+                        name: config.name.clone(),
+                        detail: error.message,
+                    })?;
+                    listeners.push(mihomo_listener_for(config, None));
+                    rules.extend(compiled.into_iter().map(serde_json::Value::String));
+                }
+            }
             continue;
         }
 
@@ -2895,8 +3367,41 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
             serde_json::Value::String(proxy_name.clone()),
         );
         proxies.push(serde_json::Value::Object(node));
-        listeners.push(mihomo_listener_for(config, &proxy_name));
+        match resolve_preset_rules_for_config(config, custom_presets, global_preset_id)? {
+            ResolvedPreset::ProxyAll => {
+                listeners.push(mihomo_listener_for(config, Some(&proxy_name)));
+            }
+            ResolvedPreset::Rules(preset_rules) => {
+                let effective_rules = if preset_rules.is_empty()
+                    && config
+                        .preset_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| global_preset_id.trim())
+                        == crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID
+                {
+                    bypass_lan_default.as_slice()
+                } else {
+                    preset_rules
+                };
+                let compiled = crate::preset::compile_preset_rules_for_port(
+                    effective_rules,
+                    config.port,
+                    &proxy_name,
+                    false,
+                )
+                .map_err(|error| EngineError::BadPreset {
+                    name: config.name.clone(),
+                    detail: error.message,
+                })?;
+                listeners.push(mihomo_listener_for(config, None));
+                rules.extend(compiled.into_iter().map(serde_json::Value::String));
+            }
+        }
     }
+
+    rules.push(serde_json::Value::String("MATCH,REJECT".to_string()));
 
     let mut document = serde_json::Map::new();
     document.insert("allow-lan".to_string(), serde_json::Value::Bool(false));
@@ -2918,10 +3423,7 @@ fn build_mihomo_config(configs: &[ProxyConfig]) -> Result<serde_json::Value, Eng
     document.insert("profile".to_string(), serde_json::Value::Object(profile));
     document.insert("listeners".to_string(), serde_json::Value::Array(listeners));
     document.insert("proxies".to_string(), serde_json::Value::Array(proxies));
-    document.insert(
-        "rules".to_string(),
-        serde_json::Value::Array(vec![serde_json::Value::String("MATCH,REJECT".to_string())]),
-    );
+    document.insert("rules".to_string(), serde_json::Value::Array(rules));
     let document = serde_json::Value::Object(document);
     if let Some((key, _)) = document.as_object().and_then(|top| {
         MIHOMO_FORBIDDEN_KEYS
@@ -2941,6 +3443,17 @@ fn parsed_protocol(protocol: &str) -> Protocol {
 /// The text a start writes to disk and a check passes to `mihomo -t`.
 pub fn generate_mihomo_config(configs: &[ProxyConfig]) -> Result<GeneratedConfig, EngineError> {
     let document = build_mihomo_config(configs)?;
+    Ok(GeneratedConfig {
+        json: serde_json::to_string(&document).expect("mihomo config serializes"),
+    })
+}
+
+pub fn generate_mihomo_config_with_presets(
+    configs: &[ProxyConfig],
+    custom_presets: &HashMap<String, Vec<serde_json::Value>>,
+    global_preset_id: &str,
+) -> Result<GeneratedConfig, EngineError> {
+    let document = build_mihomo_config_with_presets(configs, custom_presets, global_preset_id)?;
     Ok(GeneratedConfig {
         json: serde_json::to_string(&document).expect("mihomo config serializes"),
     })
@@ -3614,14 +4127,24 @@ const KNOWN_PARAM_KEYS: &[&str] = &[
     "host",
     "headers",
     "header_type",
+    "headertype",
     "service_name",
     "servicename",
     "flow",
+    "packet_encoding",
+    "packetencoding",
     "public_key",
     "short_id",
     "reality",
     "ech",
     "utls",
+    "cert_pinning",
+    "disable_sni",
+    "support-x25519mlkem768",
+    "ed",
+    "eh",
+    "udp_over_tcp",
+    "udp_over_tcp_version",
     "obfs",
     "obfs_host",
     "obfs_mode",
@@ -4909,6 +5432,10 @@ pub struct EngineController {
     restart_attempts: u32,
 
     last_restart_attempt: Option<Instant>,
+
+    preset_rules: HashMap<String, Vec<serde_json::Value>>,
+
+    global_preset_id: String,
 }
 
 fn missing_extra_for(error: EngineError, rows: &str) -> EngineError {
@@ -4946,6 +5473,8 @@ impl EngineController {
             auto_restart: AutoRestartConfig::default(),
             restart_attempts: 0,
             last_restart_attempt: None,
+            preset_rules: HashMap::new(),
+            global_preset_id: crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
         }
     }
 
@@ -4983,6 +5512,8 @@ impl EngineController {
                 auto_restart: AutoRestartConfig::default(),
                 restart_attempts: 0,
                 last_restart_attempt: None,
+                preset_rules: HashMap::new(),
+                global_preset_id: crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
             },
             handle,
         )
@@ -5008,10 +5539,26 @@ impl EngineController {
         self.generation
     }
 
-    /// Kept so the UI's preset sync stays a no-op call: routing presets no
-    /// longer shape the mihomo document (a listener pins its own proxy), so
-    /// attaching one only decides whether Start refuses the row.
-    pub fn set_preset_rules(&mut self, _presets: HashMap<String, Vec<serde_json::Value>>) {}
+    pub fn set_preset_rules(&mut self, presets: HashMap<String, Vec<serde_json::Value>>) {
+        self.preset_rules = presets;
+    }
+
+    pub fn set_global_preset(&mut self, id: String, rules: Vec<serde_json::Value>) {
+        let trimmed = id.trim().to_string();
+        self.global_preset_id = if trimmed.is_empty() {
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string()
+        } else {
+            trimmed
+        };
+        if self.global_preset_id != crate::preset::GLOBAL_PRESET_PROXY_ALL_ID {
+            self.preset_rules
+                .insert(self.global_preset_id.clone(), rules);
+        }
+    }
+
+    pub fn global_preset_id(&self) -> &str {
+        &self.global_preset_id
+    }
 
     /// Same: staged rule sets never reach the mihomo document.
     pub fn set_rule_set_files(&mut self, _files: HashMap<String, PathBuf>) {}
@@ -5717,9 +6264,13 @@ impl EngineController {
             Some(json) => Some(json.clone()),
             None if plan.main_rows.is_empty() => None,
             None => Some(
-                generate_mihomo_config(&plan.main_rows)
-                    .map_err(|error| self.record_error(error))?
-                    .json,
+                generate_mihomo_config_with_presets(
+                    &plan.main_rows,
+                    &self.preset_rules,
+                    &self.global_preset_id,
+                )
+                .map_err(|error| self.record_error(error))?
+                .json,
             ),
         };
 
@@ -6406,22 +6957,179 @@ mod tests {
         assert!(controller.last_error().is_some());
     }
 
-    /// The one-engine contract: attached routing presets are kept in the
-    /// store but never applied — `set_preset_rules` is a no-op and the
-    /// generated document keeps its `MATCH,REJECT` backstop.
+    /// Real preset application contract: per-config presets override the global
+    /// default, `ProxyAll` keeps pure listener-pinned passthrough, `BypassLan`
+    /// routes local ranges/domains direct with a terminal proxy fallback, and
+    /// chain rows refuse any preset that would emit `DIRECT`.
     #[test]
-    fn attached_presets_are_kept_but_not_applied() {
-        let (mut controller, _) = EngineController::fake();
-        controller.set_preset_rules(HashMap::from([(
-            "p1".to_string(),
-            vec![serde_json::json!("MATCH,DIRECT")],
-        )]));
-        let row = three_standard().into_iter().next().expect("a row");
-        let generated = generate(std::slice::from_ref(&row)).expect("generates");
+    fn attached_presets_apply_rules_and_global_default_applies_to_unattached_rows() {
+        let (mut controller, handle) = EngineController::fake();
+        let custom_rules = vec![
+            json!({"action": "route", "domain_suffix": ["openai.com"]}),
+            json!({"action": "reject", "domain_suffix": ["ads.example"]}),
+        ];
+        controller.set_preset_rules(HashMap::from([("p1".to_string(), custom_rules)]));
+
+        // Default global preset on EngineController is BypassLan.
         assert_eq!(
-            generated.value()["rules"],
-            json!(["MATCH,REJECT"]),
-            "preset rules never reach the mihomo document",
+            controller.global_preset_id(),
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID
+        );
+        let rows = three_standard();
+        controller.start_all(&rows).expect("starts with BypassLan");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config sent to backend"))
+                .expect("json");
+        let listeners = doc["listeners"].as_array().expect("listeners");
+        assert_eq!(listeners.len(), 3);
+        for listener in listeners {
+            assert!(
+                listener.get("proxy").is_none(),
+                "routed listener omits proxy pin: {listener}"
+            );
+        }
+        let rules: Vec<&str> = doc["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.starts_with("AND,((IN-PORT,10801),(OR,((")
+                    && rule.contains("IP-CIDR,127.0.0.0/8,no-resolve")
+                    && rule.ends_with(")),DIRECT")),
+            "BypassLan emits loopback direct rule: {rules:?}"
+        );
+        assert_eq!(
+            rules.last().copied(),
+            Some("MATCH,REJECT"),
+            "document backstop always stays MATCH,REJECT"
+        );
+
+        // Per-config override: row 1 uses custom preset p1, row 2 opts out to ProxyAll.
+        let mut custom_row = rows[0].clone();
+        custom_row.preset_id = Some("p1".to_string());
+        let mut opt_out_row = rows[1].clone();
+        opt_out_row.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        controller
+            .start_all(&[custom_row, opt_out_row])
+            .expect("starts with per-config overrides");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        let listeners = doc["listeners"].as_array().expect("listeners");
+        assert!(
+            listeners[0].get("proxy").is_none(),
+            "custom preset listener routes via rules"
+        );
+        assert_eq!(
+            listeners[1]["proxy"],
+            json!("out-2"),
+            "ProxyAll listener stays pinned directly to its proxy"
+        );
+        let rules: Vec<&str> = doc["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((IN-PORT,10801),(DOMAIN-SUFFIX,openai.com)),out-1",
+                "AND,((IN-PORT,10801),(DOMAIN-SUFFIX,ads.example)),REJECT",
+                "IN-PORT,10801,out-1",
+                "MATCH,REJECT",
+            ]
+        );
+
+        // Missing preset id fails loud instead of silently falling through.
+        let mut missing_row = rows[0].clone();
+        missing_row.preset_id = Some("does-not-exist".to_string());
+        let err = build_mihomo_config_with_presets(
+            &[missing_row],
+            &HashMap::new(),
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect_err("missing preset refuses");
+        assert!(matches!(err, EngineError::BadPreset { .. }), "got {err}");
+        assert!(err.to_string().contains("does-not-exist"), "got {err}");
+
+        // Global default set to ProxyAll keeps pure passthrough.
+        controller.set_global_preset(
+            crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string(),
+            Vec::new(),
+        );
+        controller
+            .start_all(std::slice::from_ref(&rows[0]))
+            .expect("starts under global ProxyAll");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        assert_eq!(doc["listeners"][0]["proxy"], json!("out-1"));
+        assert_eq!(doc["rules"], json!(["MATCH,REJECT"]));
+
+        // Chain row under global BypassLan refuses loudly (would bypass downstream hops).
+        let first = fixture(
+            "1",
+            "First",
+            "shadowsocks",
+            ss_params("pass1"),
+            "127.0.0.1",
+            21050,
+        );
+        let second = fixture("2", "Second", "vless", vless_params(), "127.0.0.1", 21051);
+        let mut chain = fixture(
+            "c1",
+            "Chain",
+            "chain",
+            json!({"nodes": ["1", "2"]}),
+            "127.0.0.1",
+            21052,
+        );
+        controller.set_global_preset(
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
+            crate::preset::DefaultPreset::BypassLan.rules(),
+        );
+        let err = controller
+            .start_all(&[first.clone(), second.clone(), chain.clone()])
+            .expect_err("chain with BypassLan refuses loudly");
+        assert!(matches!(err, EngineError::BadPreset { .. }), "got {err}");
+        assert!(err.to_string().contains("Chain"), "names chain: {err}");
+        assert!(
+            err.to_string().contains("DIRECT"),
+            "explains DIRECT bypass: {err}"
+        );
+
+        // Explicit ProxyAll on the chain opts out cleanly.
+        chain.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        controller
+            .start_all(&[first.clone(), second.clone(), chain.clone()])
+            .expect("chain with ProxyAll starts cleanly");
+
+        // Non-direct custom preset on a chain compiles rules targeting hop-0 + REJECT.
+        chain.preset_id = Some("p1".to_string());
+        controller
+            .start_all(&[first, second, chain])
+            .expect("chain with route+reject preset starts cleanly");
+        let doc: serde_json::Value =
+            serde_json::from_str(&handle.last_config().expect("config")).expect("json");
+        assert_eq!(
+            doc["rules"],
+            json!([
+                "AND,((IN-PORT,21050),(OR,((DOMAIN,local),(DOMAIN,localhost),(DOMAIN,lan),(DOMAIN,home.arpa),(DOMAIN-SUFFIX,local),(DOMAIN-SUFFIX,localhost),(DOMAIN-SUFFIX,lan),(DOMAIN-SUFFIX,home.arpa)))),DIRECT",
+                "AND,((IN-PORT,21050),(OR,((IP-CIDR,127.0.0.0/8,no-resolve),(IP-CIDR,10.0.0.0/8,no-resolve),(IP-CIDR,172.16.0.0/12,no-resolve),(IP-CIDR,192.168.0.0/16,no-resolve),(IP-CIDR,100.64.0.0/10,no-resolve),(IP-CIDR,169.254.0.0/16,no-resolve)))),DIRECT",
+                "AND,((IN-PORT,21050),(OR,((IP-CIDR,::1/128,no-resolve),(IP-CIDR,fc00::/7,no-resolve),(IP-CIDR,fe80::/10,no-resolve)))),DIRECT",
+                "IN-PORT,21050,out-1",
+                "AND,((IN-PORT,21051),(OR,((DOMAIN,local),(DOMAIN,localhost),(DOMAIN,lan),(DOMAIN,home.arpa),(DOMAIN-SUFFIX,local),(DOMAIN-SUFFIX,localhost),(DOMAIN-SUFFIX,lan),(DOMAIN-SUFFIX,home.arpa)))),DIRECT",
+                "AND,((IN-PORT,21051),(OR,((IP-CIDR,127.0.0.0/8,no-resolve),(IP-CIDR,10.0.0.0/8,no-resolve),(IP-CIDR,172.16.0.0/12,no-resolve),(IP-CIDR,192.168.0.0/16,no-resolve),(IP-CIDR,100.64.0.0/10,no-resolve),(IP-CIDR,169.254.0.0/16,no-resolve)))),DIRECT",
+                "AND,((IN-PORT,21051),(OR,((IP-CIDR,::1/128,no-resolve),(IP-CIDR,fc00::/7,no-resolve),(IP-CIDR,fe80::/10,no-resolve)))),DIRECT",
+                "IN-PORT,21051,out-2",
+                "AND,((IN-PORT,21052),(DOMAIN-SUFFIX,openai.com)),out-c1-hop-0",
+                "AND,((IN-PORT,21052),(DOMAIN-SUFFIX,ads.example)),REJECT",
+                "IN-PORT,21052,out-c1-hop-0",
+                "MATCH,REJECT",
+            ])
         );
     }
 
@@ -8385,7 +9093,7 @@ Active Connections\r
             "trojan",
             vec![
                 ("password", json!("pw")),
-                ("servername", json!("example.com")),
+                ("sni", json!("example.com")),
                 ("skip-cert-verify", json!(true)),
             ],
         ),
@@ -8485,7 +9193,7 @@ Active Connections\r
             json!({"server": "198.51.100.9", "server_port": 443, "password": "pw",
                    "sni": "example.com"}),
             "anytls",
-            vec![("password", json!("pw")), ("servername", json!("example.com"))],
+            vec![("password", json!("pw")), ("sni", json!("example.com"))],
         ),
         (
             "ssh",
@@ -9023,5 +9731,709 @@ Active Connections\r
         backend
             .check_config(&generated.json)
             .unwrap_or_else(|error| panic!("LIVE chain: mihomo -t refuses it: {error}"));
+    }
+
+    #[test]
+    fn mihomo_live_check_compiles_all_presets_starters_and_rich_matchers() {
+        if std::env::var("MANYPROXY_LIVE_CHECK").unwrap_or_default() != "1" {
+            return;
+        }
+        let Ok(binary) = std::env::var("MANYPROXY_MIHOMO_BIN") else {
+            return;
+        };
+        let mut backend = MihomoBackend::new();
+        backend.pin_binary(PathBuf::from(binary));
+
+        let mut custom_presets: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let mut all_rows: Vec<ProxyConfig> = Vec::new();
+        let mut port: u16 = 21750;
+
+        let mut add_case =
+            |id: &str, name: &str, preset_id: String, rules: Vec<serde_json::Value>| {
+                let mut row = fixture(
+                    id,
+                    name,
+                    "shadowsocks",
+                    ss_params("pass1"),
+                    "127.0.0.1",
+                    port,
+                );
+                row.preset_id = Some(preset_id.clone());
+                custom_presets.insert(preset_id, rules);
+                all_rows.push(row);
+                port += 1;
+            };
+
+        add_case(
+            "def-lan",
+            "DefaultBypassLan",
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID.to_string(),
+            crate::preset::DefaultPreset::BypassLan.rules(),
+        );
+        for (index, template) in crate::preset::builtin_starter_templates()
+            .iter()
+            .enumerate()
+        {
+            add_case(
+                &format!("starter-{index}"),
+                template.name,
+                format!("starter:{}", template.id),
+                crate::preset::starter_preset_rules(template),
+            );
+        }
+        add_case(
+            "rich",
+            "RichMatchers",
+            "custom:rich".to_string(),
+            vec![
+                json!({"action": "sniff", "domain": ["example.com"]}),
+                json!({"action": "resolve", "server": "dns-local"}),
+                json!({"action": "route", "domain": ["example.com"], "domain_suffix": ["openai.com"], "domain_keyword": ["claude"]}),
+                json!({"action": "route", "domain_regex": ["^api\\.(a|b)\\.example\\.com$"]}),
+                json!({"action": "direct", "ip_cidr": ["127.0.0.0/8", "::1/128", "fc00::/7", "fe80::/10"], "ip_is_private": true}),
+                json!({"action": "route", "port": [443, "8443"], "port_range": "9000:9100"}),
+                json!({"action": "route", "network": "tcp", "source_ip_cidr": ["10.0.0.0/8"], "source_ip_is_private": true}),
+                json!({"action": "route", "source_port": 12345, "source_port_range": "2000:2010"}),
+                json!({"action": "route", "process_name": ["curl.exe"], "process_path": ["C:\\Windows\\curl.exe"], "process_path_regex": ".*curl\\.exe$"}),
+                json!({"action": "reject", "invert": true, "domain_suffix": ["allowed.example"]}),
+                json!({"action": "route", "invert": true, "domain_suffix": ["a.example"], "port": [443]}),
+                json!({"action": "route", "ip_version": 4}),
+                json!({"action": "route", "ip_version": 6}),
+                json!({"action": "route"}),
+            ],
+        );
+
+        let generated = generate_mihomo_config_with_presets(
+            &all_rows,
+            &custom_presets,
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect("combined preset document generates");
+        assert_no_system_mutation(&generated.json).expect("no forbidden top-level keys");
+        backend
+            .check_config(&generated.json)
+            .unwrap_or_else(|error| {
+                panic!("LIVE presets + starters + rich matchers: mihomo -t refuses it: {error}")
+            });
+    }
+
+    #[test]
+    fn mihomo_live_traffic_proves_bypass_lan_direct_and_proxy_all_isolation() {
+        if std::env::var("MANYPROXY_LIVE_CHECK").unwrap_or_default() != "1" {
+            return;
+        }
+        let Ok(binary) = std::env::var("MANYPROXY_MIHOMO_BIN") else {
+            return;
+        };
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let target = TcpListener::bind("127.0.0.1:0").expect("loopback target binds");
+        let target_port = target.local_addr().expect("target addr").port();
+        let socks_trap = TcpListener::bind("127.0.0.1:0").expect("socks5 trap binds");
+        let socks_port = socks_trap.local_addr().expect("socks5 addr").port();
+
+        let target_thread = std::thread::spawn(move || {
+            let mut hits = 0usize;
+            let _ = target.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut last_activity = Instant::now();
+            while hits < 1 && Instant::now() < deadline {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        );
+                        let _ = stream.shutdown(Shutdown::Both);
+                        hits += 1;
+                        last_activity = Instant::now();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if hits > 0 && last_activity.elapsed() > Duration::from_millis(500) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            hits
+        });
+
+        let socks_thread = std::thread::spawn(move || {
+            let mut targets: Vec<String> = Vec::new();
+            let _ = socks_trap.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut last_activity = Instant::now();
+            while targets.len() < 3 && Instant::now() < deadline {
+                match socks_trap.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut hello = [0u8; 262];
+                        let Ok(n) = stream.read(&mut hello) else {
+                            continue;
+                        };
+                        if n < 2 || hello[0] != 0x05 {
+                            continue;
+                        }
+                        if stream.write_all(&[0x05, 0x00]).is_err() {
+                            continue;
+                        }
+                        let mut req = [0u8; 262];
+                        let Ok(rn) = stream.read(&mut req) else {
+                            continue;
+                        };
+                        if rn < 7 || req[0] != 0x05 || req[1] != 0x01 {
+                            continue;
+                        }
+                        let dest = match req[3] {
+                            0x01 if rn >= 10 => {
+                                format!(
+                                    "{}.{}.{}.{}:{}",
+                                    req[4],
+                                    req[5],
+                                    req[6],
+                                    req[7],
+                                    u16::from_be_bytes([req[8], req[9]])
+                                )
+                            }
+                            0x03 if rn >= 7 => {
+                                let len = usize::from(req[4]);
+                                if 5 + len + 2 <= rn {
+                                    let host =
+                                        String::from_utf8_lossy(&req[5..5 + len]).into_owned();
+                                    let port = u16::from_be_bytes([req[5 + len], req[6 + len]]);
+                                    format!("{host}:{port}")
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => continue,
+                        };
+                        targets.push(dest);
+                        last_activity = Instant::now();
+                        let _ = stream.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+                        let mut http_req = [0u8; 512];
+                        let _ = stream.read(&mut http_req);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        );
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !targets.is_empty()
+                            && last_activity.elapsed() > Duration::from_millis(500)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            targets
+        });
+
+        let pick_port = || -> u16 {
+            let probe = TcpListener::bind("127.0.0.1:0").expect("ephemeral probe binds");
+            probe.local_addr().expect("probe addr").port()
+        };
+        let port_a = pick_port();
+        let port_b = pick_port();
+        let mut port_c = pick_port();
+        while port_c == port_a || port_c == port_b {
+            port_c = pick_port();
+        }
+
+        let mut row_a = fixture(
+            "live-a",
+            "RoutedA",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_a,
+        );
+        row_a.preset_id = None;
+        let mut row_b = fixture(
+            "live-b",
+            "PinnedB",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_b,
+        );
+        row_b.preset_id = Some(crate::preset::GLOBAL_PRESET_PROXY_ALL_ID.to_string());
+        let mut row_c = fixture(
+            "live-c",
+            "RouteOverrideC",
+            "socks5",
+            json!({"type": "socks5", "server": "127.0.0.1", "server_port": socks_port}),
+            "127.0.0.1",
+            port_c,
+        );
+        row_c.preset_id = Some("live-route-local".to_string());
+
+        let custom_presets = HashMap::from([(
+            "live-route-local".to_string(),
+            vec![json!({"action": "route", "ip_cidr": ["127.0.0.1/32"]})],
+        )]);
+
+        let generated = generate_mihomo_config_with_presets(
+            &[row_a, row_b, row_c],
+            &custom_presets,
+            crate::preset::GLOBAL_PRESET_BYPASS_LAN_ID,
+        )
+        .expect("live preset config generates");
+        let mut doc = generated.value();
+        // Enable info logging on the test instance so mihomo logs the matched rule and proxy.
+        doc["log-level"] = json!("info");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "manyproxy-m9-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("temp dir creates");
+        let cfg_path = temp_dir.join("config.json");
+        std::fs::write(&cfg_path, serde_json::to_string(&doc).expect("serializes"))
+            .expect("config writes");
+
+        let mut child = std::process::Command::new(&binary)
+            .arg("-d")
+            .arg(&temp_dir)
+            .arg("-f")
+            .arg(&cfg_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("mihomo spawns");
+
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let log_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawn_reader = |reader: Box<dyn std::io::Read + Send>,
+                            sink: Arc<Mutex<Vec<String>>>| {
+            std::thread::spawn(move || {
+                use std::io::BufRead as _;
+                let buf = std::io::BufReader::new(reader);
+                for line in buf.lines().map_while(Result::ok) {
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push(line);
+                    }
+                }
+            });
+        };
+        spawn_reader(Box::new(stdout), Arc::clone(&log_lines));
+        spawn_reader(Box::new(stderr), Arc::clone(&log_lines));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_deadline {
+            let ready = log_lines
+                .lock()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .any(|line| line.contains("Initial configuration complete"))
+                })
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // 1. Port A (BypassLan) -> 127.0.0.1:target_port (matches BypassLan DIRECT, hits target directly).
+        // 2. Port B (ProxyAll)  -> 127.0.0.1:target_port (pinned to out-live-b, hits socks_trap, never DIRECT).
+        // 3. Port C (route 127.0.0.1/32) -> 127.0.0.1:target_port (matches route rule -> out-live-c, hits socks_trap, never DIRECT).
+        // 4. Port A (BypassLan) -> 192.0.2.1:80 (RFC 5737 non-private IP: misses BypassLan, hits terminal IN-PORT -> out-live-a via socks_trap, never DIRECT).
+        let requests: [(u16, &str, &str); 4] = [
+            (port_a, "127.0.0.1", "http"),
+            (port_b, "127.0.0.1", "http"),
+            (port_c, "127.0.0.1", "http"),
+            (port_a, "192.0.2.1", "connect"),
+        ];
+        for (port, host, mode) in requests {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .unwrap_or_else(|err| panic!("connect to mixed port {port}: {err}"));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let req = if mode == "http" {
+                format!(
+                    "GET http://{host}:{target_port}/ping HTTP/1.1\r\nHost: {host}:{target_port}\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!("CONNECT {host}:80 HTTP/1.1\r\nHost: {host}:80\r\n\r\n")
+            };
+            let _ = stream.write_all(req.as_bytes());
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
+        let log_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < log_deadline {
+            let done = log_lines
+                .lock()
+                .map(|lines| lines.iter().filter(|line| line.contains("using ")).count() >= 4)
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let direct_hits = target_thread.join().expect("target thread joins");
+        let socks_targets = socks_thread.join().expect("socks thread joins");
+
+        assert_eq!(
+            direct_hits, 1,
+            "only port A (BypassLan) dials 127.0.0.1:{target_port} directly; ports B/C/A-unmatched must never hit target directly"
+        );
+        assert!(
+            socks_targets.contains(&format!("127.0.0.1:{target_port}")),
+            "socks5 trap must observe proxied dials to 127.0.0.1:{target_port}, got {socks_targets:?}"
+        );
+        assert!(
+            socks_targets.contains(&"192.0.2.1:80".to_string()),
+            "port A unmatched destination 192.0.2.1:80 must dial out-live-a via socks5 trap (never DIRECT), got {socks_targets:?}"
+        );
+
+        let lines = log_lines.lock().expect("log lock").clone();
+        let target_needle = format!("127.0.0.1:{target_port}");
+        let has_a_direct = lines.iter().any(|line| {
+            line.contains(&target_needle) && line.contains("DIRECT") && line.contains("127.0.0.0/8")
+        });
+        let has_b_out = lines.iter().any(|line| {
+            line.contains(&target_needle)
+                && line.contains("using out-live-b")
+                && !line.contains("DIRECT")
+        });
+        let has_c_out = lines.iter().any(|line| {
+            line.contains(&target_needle)
+                && line.contains("match ")
+                && line.contains("using out-live-c")
+                && line.contains("127.0.0.1/32")
+                && !line.contains("DIRECT")
+        });
+        let has_a_unmatched_out = lines.iter().any(|line| {
+            line.contains("192.0.2.1:80")
+                && line.contains(&format!("InPort({port_a})"))
+                && line.contains("using out-live-a")
+                && !line.contains("DIRECT")
+        });
+        assert!(
+            has_a_direct,
+            "port A ({port_a}) must match BypassLan DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_b_out,
+            "port B ({port_b}) must dial PinnedB (out-live-b) without leaking to DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_c_out,
+            "port C ({port_c}) must match route rule and dial RouteOverrideC (out-live-c) without leaking to DIRECT; logs: {lines:?}"
+        );
+        assert!(
+            has_a_unmatched_out,
+            "port A ({port_a}) non-matching 192.0.2.1:80 must dial RoutedA (out-live-a) without leaking to DIRECT; logs: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn vmess_header_type_none_http_and_incompatible_networks() {
+        let none_row = fixture(
+            "vm-none",
+            "VMess None",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "alter_id": "0", "security": "auto", "tls": true, "sni": "example.com",
+                   "network": "tcp", "header_type": "none", "skip-cert-verify": true}),
+            "127.0.0.1",
+            21701,
+        );
+        let plan = validate_activation(std::slice::from_ref(&none_row))
+            .expect("vmess header_type=none passes validate_activation");
+        assert!(plan.warnings.is_empty(), "no warnings: {:?}", plan.warnings);
+        let generated = generate(std::slice::from_ref(&none_row))
+            .expect("vmess header_type=none generates cleanly");
+        let node = &generated.value()["proxies"][0];
+        assert!(node.get("network").is_none(), "clean TCP: {node}");
+        assert!(node.get("http-opts").is_none(), "no http-opts: {node}");
+        assert_eq!(node["skip-cert-verify"], json!(true));
+
+        let http_row = fixture(
+            "vm-http",
+            "VMess HTTP Obfs",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "alter_id": "0", "security": "auto", "network": "tcp",
+                   "header_type": "http", "host": "cdn.example.com", "path": "/req"}),
+            "127.0.0.1",
+            21702,
+        );
+        let generated = generate(std::slice::from_ref(&http_row))
+            .expect("vmess header_type=http promotes to network=http");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("http"));
+        assert_eq!(
+            node["http-opts"],
+            json!({"path": ["/req"], "headers": {"Host": ["cdn.example.com"]}})
+        );
+
+        for net in ["ws", "grpc", "kcp", "quic"] {
+            let bad = fixture(
+                &format!("vm-bad-{net}"),
+                "VMess Bad Header",
+                "vmess",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                       "network": net, "header_type": "http"}),
+                "127.0.0.1",
+                21703,
+            );
+            let err = generate(std::slice::from_ref(&bad))
+                .expect_err("header_type=http on non-tcp network must fail loudly");
+            let text = err.to_string();
+            assert!(
+                text.contains("VMess Bad Header") && !text.contains("out-vm-bad-"),
+                "diagnostic names display_name, not out-<id>: {text}"
+            );
+            assert!(
+                text.contains("header_type") && text.contains(net),
+                "names header_type and incompatible network {net}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn h2_and_http_transports_emit_mihomo_opts_shapes() {
+        let h2_row = fixture(
+            "vm-h2",
+            "VMess H2",
+            "vmess",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "tls": true, "sni": "h2.example.com", "network": "h2",
+                   "host": "h2.example.com", "path": "/stream"}),
+            "127.0.0.1",
+            21704,
+        );
+        let generated = generate(std::slice::from_ref(&h2_row)).expect("h2 generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("h2"));
+        assert_eq!(
+            node["h2-opts"],
+            json!({"path": "/stream", "host": ["h2.example.com"]})
+        );
+        assert!(node.get("http-opts").is_none(), "h2 uses h2-opts: {node}");
+
+        let http_row = fixture(
+            "vl-http",
+            "VLESS HTTP",
+            "vless",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "tls": true, "sni": "cdn.example.com", "network": "http",
+                   "host": "cdn.example.com", "path": "/api"}),
+            "127.0.0.1",
+            21705,
+        );
+        let generated = generate(std::slice::from_ref(&http_row)).expect("http generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["network"], json!("http"));
+        assert_eq!(
+            node["http-opts"],
+            json!({"path": ["/api"], "headers": {"Host": ["cdn.example.com"]}})
+        );
+        assert!(
+            node["http-opts"].get("host").is_none(),
+            "http-opts uses headers.Host, not host: {node}"
+        );
+    }
+
+    #[test]
+    fn share_link_aliases_and_tracking_params_start_cleanly() {
+        let vless = crate::import::parse_link(&format!(
+            "vless://{T08_UUID}@198.51.100.9:443?security=tls&sni=example.com&packetEncoding=xudp&type=ws&ed=2048&foo=bar&remarks=x&utm_source=y#Tracked"
+        ))
+        .expect("vless share link parses");
+        let row = fixture(
+            "vl-track",
+            &vless.name,
+            &vless.protocol,
+            serde_json::from_str(&vless.params).expect("params json"),
+            "127.0.0.1",
+            21706,
+        );
+        validate_activation(std::slice::from_ref(&row))
+            .expect("tracked share link passes validate_activation");
+        let generated =
+            generate(std::slice::from_ref(&row)).expect("tracked share link generates cleanly");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["packet-encoding"], json!("xudp"));
+        assert_eq!(node["ws-opts"]["max-early-data"], json!(2048));
+        assert_eq!(
+            node["ws-opts"]["early-data-header-name"],
+            json!("Sec-WebSocket-Protocol")
+        );
+
+        let ss_uot = fixture(
+            "ss-uot",
+            "SS UoT",
+            "shadowsocks",
+            json!({"server": "198.51.100.9", "server_port": 8388,
+                   "method": "aes-128-gcm", "password": "pw", "udp_over_tcp": true}),
+            "127.0.0.1",
+            21707,
+        );
+        let generated = generate(std::slice::from_ref(&ss_uot)).expect("ss uot generates");
+        assert_eq!(generated.value()["proxies"][0]["udp-over-tcp"], json!(true));
+
+        let snell = fixture(
+            "sn-obfs",
+            "Snell Obfs",
+            "snell",
+            json!({"server": "198.51.100.9", "server_port": 8388, "psk": "secret",
+                   "version": "4", "obfs_mode": "http", "obfs_host": "cdn.example.com", "reuse": "true"}),
+            "127.0.0.1",
+            21708,
+        );
+        let generated = generate(std::slice::from_ref(&snell)).expect("snell obfs generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(
+            node["obfs-opts"],
+            json!({"mode": "http", "host": "cdn.example.com"})
+        );
+        assert_eq!(node["reuse"], json!(true));
+    }
+
+    #[test]
+    fn diagnostic_errors_always_name_display_name_not_internal_tag() {
+        let cases = [
+            (
+                "unmapped-key",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "zzz-bogus": "1"}),
+            ),
+            (
+                "bad-security",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "security": "bogus"}),
+            ),
+            (
+                "bad-network",
+                "vless",
+                json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID, "network": "kcp"}),
+            ),
+            (
+                "bad-snell-version",
+                "snell",
+                json!({"server": "198.51.100.9", "server_port": 443, "psk": "pw", "version": "9"}),
+            ),
+        ];
+        for (id, protocol, params) in cases {
+            let row = fixture(id, "My Friendly Node", protocol, params, "127.0.0.1", 21709);
+            let tag = format!("out-{id}");
+            let act_err = validate_activation(std::slice::from_ref(&row))
+                .expect_err("must fail validate_activation");
+            assert!(
+                act_err.to_string().contains("My Friendly Node")
+                    && !act_err.to_string().contains(&tag),
+                "{id} validate_activation leaked internal tag: {act_err}"
+            );
+            let gen_err =
+                generate(std::slice::from_ref(&row)).expect_err("must fail generate_mihomo_config");
+            assert!(
+                gen_err.to_string().contains("My Friendly Node")
+                    && !gen_err.to_string().contains(&tag),
+                "{id} generate_mihomo_config leaked internal tag: {gen_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_link_reality_tuic_pinning_ws_ed_and_snell_v6() {
+        let sha256_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let reality = crate::import::parse_link(&format!(
+            "vless://{T08_UUID}@198.51.100.9:443?security=reality&sni=example.com&pbk=A3oRvoNAnsCtWItpFcR4nQ0VyJjEJhRq8yx6shbXSVo&sid=abcd&spx=%2F&support-x25519mlkem768=true&pcs={sha256_hex}#r"
+        ))
+        .expect("reality link parses");
+        let r_params = serde_json::from_str::<serde_json::Value>(&reality.params).expect("json");
+        assert!(r_params.get("spx").is_none(), "spx ignored at import");
+        let r_row = fixture(
+            "vl-reality",
+            &reality.name,
+            &reality.protocol,
+            r_params,
+            "127.0.0.1",
+            21720,
+        );
+        let generated = generate(std::slice::from_ref(&r_row)).expect("reality generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["reality-opts"]["support-x25519mlkem768"], json!(true));
+        assert_eq!(node["fingerprint"], json!(sha256_hex));
+
+        let embedded_ed = fixture(
+            "vl-ed",
+            "Embedded Early Data",
+            "vless",
+            json!({"server": "198.51.100.9", "server_port": 443, "uuid": T08_UUID,
+                   "network": "ws", "path": "/ws?ed=2048&keep=1", "host": "cdn.example.com"}),
+            "127.0.0.1",
+            21721,
+        );
+        let generated =
+            generate(std::slice::from_ref(&embedded_ed)).expect("embedded ed generates");
+        let ws_opts = &generated.value()["proxies"][0]["ws-opts"];
+        assert_eq!(ws_opts["path"], json!("/ws?keep=1"));
+        assert_eq!(ws_opts["max-early-data"], json!(2048));
+        assert_eq!(
+            ws_opts["early-data-header-name"],
+            json!("Sec-WebSocket-Protocol")
+        );
+
+        let tuic = crate::import::parse_link(&format!(
+            "tuic://{T08_UUID}:pw@198.51.100.9:443?security=tls&sni=example.com&disable_sni=1&allow_insecure=1#t"
+        ))
+        .expect("tuic link parses");
+        let t_row = fixture(
+            "tuic-1",
+            &tuic.name,
+            &tuic.protocol,
+            serde_json::from_str(&tuic.params).expect("json"),
+            "127.0.0.1",
+            21722,
+        );
+        let generated = generate(std::slice::from_ref(&t_row)).expect("tuic generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["disable-sni"], json!(true));
+        assert_eq!(node["skip-cert-verify"], json!(true));
+        assert!(node.get("sni").is_none(), "disable_sni skips sni: {node}");
+
+        let snell_v6 = fixture(
+            "sn-v6",
+            "Snell v6",
+            "snell",
+            json!({"server": "198.51.100.9", "server_port": 443, "psk": "secret",
+                   "version": "6", "userkey": "uid-1", "reuse": "true", "mode": "unshaped"}),
+            "127.0.0.1",
+            21723,
+        );
+        let generated = generate(std::slice::from_ref(&snell_v6)).expect("snell v6 generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["version"], json!(6));
+        assert_eq!(node["userkey"], json!("uid-1"));
+        assert_eq!(node["reuse"], json!(true));
+        assert_eq!(node["mode"], json!("unshaped"));
     }
 }
