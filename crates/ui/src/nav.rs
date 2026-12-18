@@ -2,6 +2,10 @@
 //! that must be summoned is a list nobody switches, so it is a dock, never
 //! an overlay, and it collapses only when the user says so.
 //!
+//! Missing kit feature: `SidebarRow` takes no secondary-press handler, so nav
+//! rows have no right-click verbs (refresh/manage belong there). Filed for
+//! when the kit ships it.
+//!
 //! The counts are scope totals measured before search and facets, so a filter
 //! never moves the nav. A source scope adds the source strip under its row:
 //! freshness, the count, quota and traffic, Refresh, and Manage (which waits
@@ -12,7 +16,7 @@ use manyproxy_core::{
 };
 use rune::{col, el, row, text, El, Tx};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
-use rune_kit::{glyphs, Button, ButtonVariant, Kit};
+use rune_kit::{glyphs, Button, ButtonVariant, Kit, Progress};
 
 use crate::{t, tf, tk, tpf, App, Job, Notice};
 
@@ -298,13 +302,18 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
         None => (t!("nav.source.freshness.unknown").to_owned(), String::new()),
     };
     let quota = match (sub.quota_used, sub.quota_total) {
-        (Some(used), Some(total)) => tf!(
-            "nav.source.quota.of",
-            used = format_bytes(used.max(0) as u64),
-            total = format_bytes(total.max(0) as u64)
-        ),
-        (Some(used), None) => format_bytes(used.max(0) as u64),
-        _ => t!("nav.source.quota.none").to_owned(),
+        (Some(used), Some(total)) if total > 0 => {
+            let fraction = (used.max(0) as f32 / total as f32).clamp(0.0, 1.0);
+            Some((
+                fraction,
+                tf!(
+                    "nav.source.quota.of",
+                    used = format_bytes(used.max(0) as u64),
+                    total = format_bytes(total.max(0) as u64)
+                ),
+            ))
+        }
+        _ => None,
     };
     let traffic = if rx == 0 && tx == 0 {
         t!("nav.source.traffic.none").to_owned()
@@ -336,22 +345,36 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
                 .truncate(),
             )
             .child(
-                text(tpf!("nav.source.counts", rows.len(), quota = quota))
+                text(tpf!("nav.source.counts", rows.len()))
                     .key("source-counts")
                     .font(kit.ty.small)
                     .color(kit.c.text_muted)
                     .truncate(),
             )
+            .child(match quota {
+                Some((fraction, caption)) => Progress::new(Some(fraction))
+                    .label(caption)
+                    .build(kit)
+                    .key("source-quota"),
+                None => text(t!("nav.source.quota.none"))
+                    .key("source-quota")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            })
             .child(
-                text(tf!(
-                    "nav.source.traffic.expire",
-                    traffic = traffic,
-                    expire = expire
-                ))
-                .key("source-traffic")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .truncate(),
+                text(expire)
+                    .key("source-expire")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            )
+            .child(
+                text(traffic)
+                    .key("source-traffic")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .truncate(),
             )
             .child(
                 row()

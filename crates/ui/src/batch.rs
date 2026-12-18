@@ -324,28 +324,34 @@ pub fn bar(app: &App, kit: &Kit, layer: &mut Vec<El>) -> El {
 /// itself. Items for verbs that do not exist yet are left out, not shown
 /// disabled; Delete arrives last behind a rule when it lands. Built in the
 /// view, where the overlay layer is in reach.
+///
+/// The verbs act on the acting set: the whole selection when the clicked row
+/// is in it, the row alone otherwise (`open_row_menu` keeps a right-click
+/// inside a multi-selection intact). The labels stay singular either way.
 pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut Vec<El>) {
+    let acting = app.acting_set(id);
+    let set = acting.len() > 1;
     let verb = if app.running.contains(id) {
         BatchVerb::Stop
     } else {
         BatchVerb::Start
     };
     let copy = |scheme: &'static str, which: usize| {
-        let id = id.to_owned();
+        let ids = acting.clone();
         MenuItem::new(tf!("batch.row.copy-url", scheme = scheme))
             .key(format!("row-menu-{id}-copy-{which}"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
-                app.copy_row_url(&id, tx, which);
+                app.copy_set_urls(&ids, tx, which);
             })
     };
     let both = {
-        let id = id.to_owned();
+        let ids = acting.clone();
         MenuItem::new(t!("batch.row.copy-both"))
             .key(format!("row-menu-{id}-copy-both"))
             .on_select_tx(move |app: &mut App, tx: &mut rune::Tx| {
                 app.row_menu = None;
-                app.copy_row_url(&id, tx, 2);
+                app.copy_set_urls(&ids, tx, 2);
             })
     };
     let preset = {
@@ -367,12 +373,12 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
             })
     };
     let item = |verb: BatchVerb| {
-        let id = id.to_owned();
+        let ids = acting.clone();
         MenuItem::new(verb.word())
             .key(format!("row-menu-{id}-{}", verb.id()))
             .on_select(move |app: &mut App| {
                 app.row_menu = None;
-                app.row_action(id.clone(), verb);
+                app.set_action(ids.clone(), verb);
             })
     };
     // The menu's shortcut is the verb table's chord, read from it like every
@@ -386,12 +392,12 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
         None => item,
     };
     let delete = {
-        let id = id.to_owned();
+        let ids = acting.clone();
         MenuItem::new(t!("verb.delete.name"))
             .key(format!("row-menu-{id}-delete"))
             .on_select(move |app: &mut App| {
                 app.row_menu = None;
-                app.row_action(id.clone(), BatchVerb::Delete);
+                app.set_action(ids.clone(), BatchVerb::Delete);
             })
     };
     let edit = {
@@ -404,12 +410,12 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
             })
     };
     let test = {
-        let id = id.to_owned();
+        let ids = acting.clone();
         MenuItem::new(BatchVerb::Test.word())
             .key(format!("row-menu-{id}-test"))
             .on_select(move |app: &mut App| {
                 app.row_menu = None;
-                app.row_action(id.clone(), BatchVerb::Test);
+                app.set_action(ids.clone(), BatchVerb::Test);
             })
     };
     // The kit glyphs what it has: the lever's play triangle and the copy
@@ -421,7 +427,11 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
         item(verb).icon(kit.glyph.triangle_right)
     };
     Menu::new(format!("row-menu-{id}"))
-        .label(t!("batch.row.actions"))
+        .label(if set {
+            tf!("batch.row.actions.with-count", count = acting.len())
+        } else {
+            t!("batch.row.actions").to_string()
+        })
         .item(lever)
         .item(test)
         .separator_keyed("sep-serve")
@@ -444,6 +454,18 @@ pub fn row_menu(app: &App, id: &str, point: PointerPress, kit: &Kit, layer: &mut
 }
 
 impl App {
+    /// The set the row menu's verbs act on: the whole selection when the
+    /// clicked row is in it, the row alone when it is not, in the order the
+    /// table shows.
+    fn acting_set(&self, id: &str) -> Vec<String> {
+        let selected = self.selected_ids();
+        if selected.iter().any(|selected| selected == id) {
+            selected
+        } else {
+            vec![id.to_owned()]
+        }
+    }
+
     /// Opens the row's menu at `point`. The row joins the set only if it is
     /// not already in it, so a right-click inside a multi-selection keeps the
     /// selection; a right-click on an unselected row makes it the set, as a
@@ -457,6 +479,27 @@ impl App {
         self.row_menu = Some((id.to_owned(), point));
     }
 
+    /// The row menu's verbs over the acting set: Start and Stop and Test
+    /// through the batch path, Delete through the batch bar's confirm, so a
+    /// set confirms before it deletes and a lone row keeps its immediate
+    /// delete with Undo. The clicked row drives the lever's Start or Stop;
+    /// the set only widens what the verb lands on.
+    pub fn set_action(&mut self, ids: Vec<String>, verb: BatchVerb) {
+        if let [id] = ids.as_slice() {
+            self.row_action(id.clone(), verb);
+            return;
+        }
+        if ids.is_empty() {
+            return;
+        }
+        match verb {
+            // The batch bar's path: the confirm names every row, Cancel
+            // removes none.
+            BatchVerb::Delete => self.confirm_delete(),
+            verb => self.batch_over(verb, ids),
+        }
+    }
+
     /// Puts one of row `id`'s URLs on the clipboard: `0` the SOCKS URL, `1`
     /// the HTTP URL, `2` both, one a line. The row's menu and the copy verbs
     /// share it, so the two never copy different things.
@@ -465,6 +508,36 @@ impl App {
             return;
         };
         self.copy_urls_of(&row, tx, which);
+    }
+
+    /// [`App::copy_row_url`] over a set: every row's URLs, one row after the
+    /// other in the order given. A single row is today's format exactly.
+    pub fn copy_set_urls(&mut self, ids: &[String], tx: &mut Tx, which: usize) {
+        let rows: Vec<ProxyConfig> = ids.iter().filter_map(|id| self.row(id)).cloned().collect();
+        if rows.len() == 1 {
+            let row = &rows[0];
+            self.copy_urls_of(row, tx, which);
+            return;
+        }
+        let text = rows
+            .iter()
+            .map(|row| match which {
+                0 => {
+                    let (socks, _) = manyproxy_core::proxy_urls(&row.bind_ip, row.port);
+                    socks
+                }
+                1 => {
+                    let (_, http) = manyproxy_core::proxy_urls(&row.bind_ip, row.port);
+                    http
+                }
+                _ => {
+                    let (socks, http) = manyproxy_core::proxy_urls(&row.bind_ip, row.port);
+                    format!("{socks}\n{http}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
     }
 
     /// [`App::copy_row_url`] for a row in hand.

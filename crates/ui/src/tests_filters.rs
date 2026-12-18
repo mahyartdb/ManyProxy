@@ -568,7 +568,18 @@ fn source_strip_shows_freshness_counts_quota_and_traffic() {
     assert!(text("source-freshness").contains("Feed A"));
     let counts = text("source-counts");
     assert!(counts.contains("2 configs"), "{counts}");
-    assert!(counts.contains("1.0 KB / 2.0 KB"), "{counts}");
+    // The quota moved to its own Progress bar: its header label carries the
+    // numbers, as the kit's Progress renders them.
+    let quota_label =
+        h.rt.elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("label") && e.path.contains("/source-quota/"))
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>();
+    assert!(
+        quota_label.iter().any(|t| t.contains("1.0 KB / 2.0 KB")),
+        "the quota bar labels used / total: {quota_label:?}"
+    );
     assert!(text("source-traffic").contains("4.0 KB"));
     for key in ["source-refresh", "source-manage"] {
         assert!(

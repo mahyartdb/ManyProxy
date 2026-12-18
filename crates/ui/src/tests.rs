@@ -939,6 +939,188 @@ fn sort_ascending_then_descending_shows_the_direction() {
 }
 
 #[test]
+fn endpoint_header_click_sorts_numerically_through_three_click_cycle() {
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    for (name, bind, port) in [
+        ("v6", "::1", 10801u16),
+        ("ten-dot", "127.0.0.10", 10801),
+        ("two-b", "127.0.0.2", 10802),
+        ("ten-net", "10.0.0.2", 10801),
+        ("nine", "9.0.0.1", 10801),
+        ("two-a", "127.0.0.2", 10800),
+    ] {
+        store
+            .add(NewConfig {
+                name: name.to_owned(),
+                protocol: "shadowsocks".to_owned(),
+                params: Secret::new(SS_PARAMS),
+                group: "work".to_owned(),
+                bind_ip: bind.to_owned(),
+                port: port.to_string(),
+            })
+            .expect("the row adds");
+    }
+    let mut h = Harness::new(store);
+    h.load();
+    let stored: Vec<String> = h.rt.state.sorted.clone();
+    let names_of = |app: &App, ids: &[String]| -> Vec<String> {
+        ids.iter()
+            .map(|id| app.row(id).expect("row exists").name.clone())
+            .collect()
+    };
+
+    let (x, y) = header_centre(&h.rt, "endpoint");
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert_eq!(
+        h.rt.state.table.sort(),
+        Some(("endpoint", rune_kit::SortDir::Ascending))
+    );
+    assert!(
+        a11y_state(&h.rt, "endpoint", "ascending"),
+        "{}",
+        a11y_node(&h.rt, "endpoint")
+    );
+    assert_eq!(
+        names_of(&h.rt.state, &h.rt.state.sorted),
+        ["nine", "ten-net", "two-a", "two-b", "ten-dot", "v6"],
+        "first click sorts endpoints numerically ascending"
+    );
+
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert_eq!(
+        h.rt.state.table.sort(),
+        Some(("endpoint", rune_kit::SortDir::Descending))
+    );
+    assert!(
+        a11y_state(&h.rt, "endpoint", "descending"),
+        "{}",
+        a11y_node(&h.rt, "endpoint")
+    );
+    assert_eq!(
+        names_of(&h.rt.state, &h.rt.state.sorted),
+        ["v6", "ten-dot", "two-b", "two-a", "ten-net", "nine"],
+        "second click reverses numeric endpoint order"
+    );
+
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frame();
+    assert_eq!(h.rt.state.table.sort(), None, "third click clears sort");
+    assert_eq!(
+        h.rt.state.sorted, stored,
+        "third click restores stored order"
+    );
+}
+
+#[test]
+fn health_and_traffic_headers_sort_by_live_data() {
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    for (name, port) in [("low", 10801u16), ("high", 10802), ("mid", 10803)] {
+        store
+            .add(NewConfig {
+                name: name.to_owned(),
+                protocol: "shadowsocks".to_owned(),
+                params: Secret::new(SS_PARAMS),
+                group: "work".to_owned(),
+                bind_ip: "127.0.0.1".to_owned(),
+                port: port.to_string(),
+            })
+            .expect("the row adds");
+    }
+    let mut h = Harness::new(store);
+    h.load();
+    let id_of = |app: &App, name: &str| {
+        app.rows
+            .iter()
+            .find(|r| r.name == name)
+            .expect("row exists")
+            .id
+            .clone()
+    };
+    let (low, high, mid) = (
+        id_of(&h.rt.state, "low"),
+        id_of(&h.rt.state, "high"),
+        id_of(&h.rt.state, "mid"),
+    );
+    let live = |ms: u64| RowHealth {
+        state: manyproxy_core::RowState::Live,
+        latency_ms: Some(ms),
+        cause: None,
+        cause_kind: None,
+    };
+    h.rt.update(|app, _| {
+        app.running = [low.clone(), high.clone(), mid.clone()]
+            .into_iter()
+            .collect();
+        app.health.insert(low.clone(), live(300));
+        app.health.insert(high.clone(), live(25));
+        app.health.insert(mid.clone(), live(90));
+        app.traffic.insert(low.clone(), (100, 100)); // total 200
+        app.traffic.insert(high.clone(), (4000, 1000)); // total 5000
+        app.traffic.insert(mid.clone(), (500, 500)); // total 1000
+        app.sync();
+    });
+    h.frame();
+    let names_of = |app: &App| -> Vec<String> {
+        app.sorted
+            .iter()
+            .map(|id| app.row(id).expect("row").name.clone())
+            .collect()
+    };
+
+    let (hx, hy) = header_centre(&h.rt, "health");
+    h.rt.pointer_down(hx, hy);
+    h.rt.pointer_up(hx, hy);
+    h.frame();
+    assert_eq!(
+        names_of(&h.rt.state),
+        ["high", "mid", "low"],
+        "Health ascending sorts by live latency"
+    );
+    h.rt.pointer_down(hx, hy);
+    h.rt.pointer_up(hx, hy);
+    h.frame();
+    assert_eq!(
+        names_of(&h.rt.state),
+        ["low", "mid", "high"],
+        "Health descending reverses live latencies"
+    );
+    h.rt.pointer_down(hx, hy);
+    h.rt.pointer_up(hx, hy);
+    h.frame();
+    assert_eq!(h.rt.state.table.sort(), None, "third click clears sort");
+
+    h.click("columns-action");
+    h.click("columns-toggle-traffic");
+    h.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    h.frame();
+    let (tx, ty) = header_centre(&h.rt, "traffic");
+    h.rt.pointer_down(tx, ty);
+    h.rt.pointer_up(tx, ty);
+    h.frame();
+    assert_eq!(
+        names_of(&h.rt.state),
+        ["low", "mid", "high"],
+        "Traffic ascending sorts by rx+tx total"
+    );
+    h.rt.pointer_down(tx, ty);
+    h.rt.pointer_up(tx, ty);
+    h.frame();
+    assert_eq!(
+        names_of(&h.rt.state),
+        ["high", "mid", "low"],
+        "Traffic descending reverses rx+tx total"
+    );
+}
+
+#[test]
 fn reorder_through_the_sheet_and_reset_order() {
     let mut h = Harness::new(library());
     h.load();
@@ -1314,7 +1496,7 @@ fn a_loopback_endpoint_renders_whole() {
                 .path;
         let cell = cell_in(&h.rt, &row_path, "endpoint")
             .unwrap_or_else(|| panic!("row {} has an Endpoint cell", row.id));
-        // The chip's address line is the port-first endpoint, under its caption.
+        // The chip shows the host-first endpoint without truncation.
         let text = text_keyed_under(&h.rt, &cell.path, "address").expect("the endpoint address");
         assert!(
             !text.text_cut,
@@ -1323,7 +1505,7 @@ fn a_loopback_endpoint_renders_whole() {
         );
         texts.push(text.text.clone().unwrap_or_default());
     }
-    assert_eq!(texts, [":10801", "[::1]:10801"]);
+    assert_eq!(texts, ["127.0.0.1:10801", "[::1]:10801"]);
 }
 
 fn rows_reply_with(rows: Vec<ProxyConfig>, now: i64, error: Option<String>) -> RowsReply {

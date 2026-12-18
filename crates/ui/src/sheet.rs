@@ -10,7 +10,8 @@
 use manyproxy_core::{lan_confirm_description, lan_confirm_text, ColumnLayout, LAN_CONFIRM_TITLE};
 use rune::{col, row, text, El, Tx};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
+    Kit,
 };
 
 use crate::dialog::{
@@ -481,28 +482,17 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// until a later task. The note says so, and it is the first thing in the
 /// dialog: a user who is about to write a preset reads it first.
 fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
-    let editing = app.preset_form.baseline.is_some();
-    let footer = if app.preset_form.composing {
-        crate::dialog::dialog_footer(
-            kit,
-            if editing { "preset-edit" } else { "preset-add" },
-            "preset-cancel",
-            "preset-commit",
-            app.preset_form.can_commit() && !app.preset_committing,
-            |app: &mut App| app.edit_preset_to_new(),
-            |app: &mut App| app.commit_preset(),
-        )
-    } else {
-        crate::dialog::sheet_footer(kit, "presets", "preset-close", |app: &mut App| {
-            app.close_presets()
-        })
-    };
-    let body = preset_draft(app, kit)
+    // The manager is creation-free: the list, its note and Close. A draft
+    // being composed opens its own dialog over the manager, the rule editor's
+    // way, so the add flow never crowds the list.
+    let footer = crate::dialog::sheet_footer(kit, "presets", "preset-close", |app: &mut App| {
+        app.close_presets()
+    });
+    let body = preset_list(app, kit)
         .key("preset-scroll")
         .w_full()
-        // The list and draft scroll inside and the footer stays pinned under
-        // them, as the subscription manager's do: the body takes what the
-        // footer leaves.
+        // The list scrolls inside and the footer stays pinned under it, as
+        // the manager's body always did.
         .grow(1.0)
         .min_h(0.0)
         .px(crate::forms::config::DIALOG_BODY_PADDING)
@@ -524,33 +514,179 @@ fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         kit,
         layer,
     );
+    if app.preset_form.composing {
+        preset_composer(app, kit, layer);
+    }
     if app.rule_editor {
         rule_editor(app, kit, layer);
     }
 }
 
-/// The manager's body: the note, then the user's presets and the verb to add
-/// one. While a preset is being added or edited its draft stands above the
-/// list: the list is why the manager opens, so it is never pushed out of
-/// view by a draft nobody asked for.
-fn preset_draft(app: &App, kit: &'static Kit) -> El {
-    let mut body = col().key("preset-content").w_full().gap(12.0).child(
-        text(not_applied_note())
-            .key("preset-not-applied-note")
-            .role("status")
-            .font(kit.ty.ui)
-            .color(kit.c.text_muted)
-            .wrap(),
-    );
-    if app.preset_form.composing {
-        body = body.child(preset_composer(app, kit));
+/// The preset manager's body: the note, then every preset with its rule count
+/// and what is attached. Creation lives in the draft dialog the New preset
+/// button opens; the manager is the list.
+fn preset_list(app: &App, kit: &'static Kit) -> El {
+    let mut list = col()
+        .key("preset-content")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(not_applied_note())
+                .key("preset-not-applied-note")
+                .role("status")
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            col().key("preset-list").w_full().gap(8.0).child(
+                row()
+                    .key("preset-list-head")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(t!("form.preset.list.title"))
+                            .key("preset-list-title")
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(t!("form.preset.new"))
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
+                            .build(kit)
+                            .key("preset-new"),
+                    ),
+            ),
+        );
+    if app.presets.is_empty() {
+        return list.child(
+            text(t!("form.preset.list.empty"))
+                .key("preset-list-empty")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
     }
-    body.child(preset_list(app, kit))
+    let editing = app
+        .preset_form
+        .baseline
+        .as_ref()
+        .map(|preset| preset.id.as_str());
+    for preset in &app.presets {
+        let detail = row_detail(preset, app.preset_attachments(&preset.id));
+        let edit = preset.clone();
+        let remove = preset.id.clone();
+        list = list.child(
+            col()
+                .key(format!("preset-row-{}", preset.id))
+                .w_full()
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("preset-row-head")
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(preset.name.clone())
+                                .key("preset-row-name")
+                                .font(kit.ty.ui_medium)
+                                .color(kit.c.text_base)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            Button::new(t!("dialog.edit"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .expanded(editing == Some(preset.id.as_str()))
+                                // A locked preset's rules are not edited: the
+                                // button says why instead of refusing a press.
+                                .disabled(preset.locked)
+                                .help(if preset.locked {
+                                    t!("form.preset.locked-help")
+                                } else {
+                                    t!("form.preset.edit-help")
+                                })
+                                .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                                    app.edit_preset(&edit, tx)
+                                })
+                                .build(kit)
+                                .key(format!("preset-edit-{}", preset.id)),
+                        )
+                        .child(
+                            Button::new(t!("dialog.remove"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |app: &mut App| app.remove_preset(&remove))
+                                .build(kit)
+                                .key(format!("preset-remove-{}", preset.id)),
+                        ),
+                )
+                .child(
+                    text(detail)
+                        .key("preset-row-detail")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    list
 }
 
-/// The draft being composed: the name, the intake, its rules and rule sets,
-/// and the failure a reply carried.
-fn preset_composer(app: &App, kit: &'static Kit) -> El {
+/// The draft dialog, over the manager: the preset being added or edited, with
+/// its name, its rules and the import door. The manager's list is never in
+/// it: one dialog, one job. The body scrolls and the footer stays pinned
+/// under it, as every fielded dialog's does.
+fn preset_composer(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
+    let editing = app.preset_form.baseline.is_some();
+    let footer = crate::dialog::dialog_footer(
+        kit,
+        if editing { "preset-edit" } else { "preset-add" },
+        "preset-cancel",
+        "preset-commit",
+        app.preset_form.can_commit() && !app.preset_committing,
+        |app: &mut App| app.edit_preset_to_new(),
+        |app: &mut App| app.commit_preset(),
+    );
+    let body = preset_draft(app, kit)
+        .key("preset-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .scroll(Default::default());
+    let body = col()
+        .key("preset-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(body)
+        .child(footer);
+    dialog(
+        Dialog::new("preset-draft-dialog", t!("dialog.preset-draft.title"))
+            .open(true)
+            .description(t!("dialog.preset-draft.description"))
+            .width(crate::forms::config::DIALOG_WIDTH)
+            .on_close(|app: &mut App| app.edit_preset_to_new())
+            .child(body),
+        kit,
+        layer,
+    );
+}
+
+/// The draft being composed: the name, the rules under a visible divider, and
+/// the import door, which folds the paste field away until it is asked for.
+/// The failure a reply carried stands at the foot, before the footer.
+fn preset_draft(app: &App, kit: &'static Kit) -> El {
     let form = &app.preset_form;
     let error = form.live_error();
     let shows = form.touched || form.commit_error.is_some();
@@ -580,30 +716,9 @@ fn preset_composer(app: &App, kit: &'static Kit) -> El {
                     .build(kit),
             ),
         ))
-        .child(dialog_field(
-            kit,
-            "preset-field-intake",
-            t!("form.preset.intake.label"),
-            false,
-            field_error("intake").or(Some(t!("form.preset.intake.hint"))),
-            field_control(
-                "preset-intake",
-                labelled_textarea(t!("form.preset.intake.label"), &form.intake)
-                    .placeholder("throne://route/\u{2026}")
-                    .rows(2)
-                    .auto_grow(2, 6)
-                    .on_edit(|app: &mut App| &mut app.preset_form.intake)
-                    .on_change(|app: &mut App, _| app.preset_form.touch())
-                    .build(kit),
-            ),
-        ))
-        .child(
-            Button::new(t!("form.preset.intake.add-rules"))
-                .control_size(ControlSize::Small)
-                .on_press(|app: &mut App| app.take_preset_intake())
-                .build(kit)
-                .key("preset-take-intake"),
-        );
+        .child(preset_rules(app, kit))
+        .child(Divider::horizontal().build(kit).key("preset-rules-divider"))
+        .child(preset_import(app, kit));
     if let Some(message) = &form.commit_error {
         draft = draft.child(
             text(message.clone())
@@ -614,9 +729,55 @@ fn preset_composer(app: &App, kit: &'static Kit) -> El {
                 .wrap(),
         );
     }
-    draft
-        .child(preset_rules(app, kit))
-        .child(preset_rule_sets(app, kit))
+    draft.child(preset_rule_sets(app, kit))
+}
+
+/// The import door: a disclosure that holds the paste field and its Add its
+/// rules button. Shut, it is one row that names what it opens; open, the
+/// intake field stands under it. A parsed set's rules land in the draft and
+/// the field empties, as the intake always did.
+fn preset_import(app: &App, kit: &'static Kit) -> El {
+    let open = app.preset_import_open;
+    let mut door = rune_kit::Collapsible::new(t!("form.preset.intake.label"), open)
+        .arrow_always()
+        .on_toggle(|app: &mut App| app.preset_import_open = !app.preset_import_open);
+    if open {
+        let form = &app.preset_form;
+        let error = form.live_error();
+        let shows = form.touched || form.commit_error.is_some();
+        let field_error = |field: &str| {
+            shows
+                .then(|| error.as_ref().filter(|(at, _)| *at == field))
+                .flatten()
+                .map(|(_, words)| words.as_str())
+        };
+        door = door
+            .child(dialog_field(
+                kit,
+                "preset-field-intake",
+                t!("form.preset.intake.label"),
+                false,
+                field_error("intake").or(Some(t!("form.preset.intake.hint"))),
+                field_control(
+                    "preset-intake",
+                    labelled_textarea(t!("form.preset.intake.label"), &form.intake)
+                        .placeholder("throne://route/\u{2026}")
+                        .rows(2)
+                        .auto_grow(2, 6)
+                        .on_edit(|app: &mut App| &mut app.preset_form.intake)
+                        .on_change(|app: &mut App, _| app.preset_form.touch())
+                        .build(kit),
+                ),
+            ))
+            .child(
+                Button::new(t!("form.preset.intake.add-rules"))
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.take_preset_intake())
+                    .build(kit)
+                    .key("preset-take-intake"),
+            );
+    }
+    door.build(kit).key("preset-import")
 }
 
 /// The draft's rules: one row each, with Edit and Delete, and Add rule.
@@ -799,111 +960,6 @@ fn rule_set_users(app: &App) -> std::collections::BTreeMap<String, Vec<String>> 
         }
     }
     users
-}
-
-/// Every preset the manager lists: New preset, then each preset's name, its
-/// rule count and what is attached, with Edit and Remove.
-fn preset_list(app: &App, kit: &'static Kit) -> El {
-    let mut list = col().key("preset-list").w_full().gap(8.0).child(
-        row()
-            .key("preset-list-head")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(t!("form.preset.list.title"))
-                    .key("preset-list-title")
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.text_muted)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(
-                Button::new(t!("form.preset.new"))
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
-                    .build(kit)
-                    .key("preset-new"),
-            ),
-    );
-    if app.presets.is_empty() {
-        return list.child(
-            text(t!("form.preset.list.empty"))
-                .key("preset-list-empty")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        );
-    }
-    let editing = app
-        .preset_form
-        .baseline
-        .as_ref()
-        .map(|preset| preset.id.as_str());
-    for preset in &app.presets {
-        let detail = row_detail(preset, app.preset_attachments(&preset.id));
-        let edit = preset.clone();
-        let remove = preset.id.clone();
-        list = list.child(
-            col()
-                .key(format!("preset-row-{}", preset.id))
-                .w_full()
-                .gap(2.0)
-                .child(
-                    row()
-                        .key("preset-row-head")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(preset.name.clone())
-                                .key("preset-row-name")
-                                .font(kit.ty.ui_medium)
-                                .color(kit.c.text_base)
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            Button::new(t!("dialog.edit"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .expanded(editing == Some(preset.id.as_str()))
-                                // A locked preset's rules are not edited: the
-                                // button says why instead of refusing a press.
-                                .disabled(preset.locked)
-                                .help(if preset.locked {
-                                    t!("form.preset.locked-help")
-                                } else {
-                                    t!("form.preset.edit-help")
-                                })
-                                .on_press_tx(move |app: &mut App, tx: &mut Tx| {
-                                    app.edit_preset(&edit, tx)
-                                })
-                                .build(kit)
-                                .key(format!("preset-edit-{}", preset.id)),
-                        )
-                        .child(
-                            Button::new(t!("dialog.remove"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |app: &mut App| app.remove_preset(&remove))
-                                .build(kit)
-                                .key(format!("preset-remove-{}", preset.id)),
-                        ),
-                )
-                .child(
-                    text(detail)
-                        .key("preset-row-detail")
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .truncate(),
-                ),
-        );
-    }
-    list
 }
 
 /// The rule editor, over the manager. Its footer saves the rule into the

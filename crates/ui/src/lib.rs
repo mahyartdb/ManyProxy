@@ -2230,6 +2230,8 @@ pub struct App {
     pub(crate) presets_open: bool,
     /// The rule editor is open, over the manager.
     pub(crate) rule_editor: bool,
+    /// The draft dialog's import door is open: the paste field shows.
+    pub(crate) preset_import_open: bool,
     /// A preset write is in flight.
     preset_committing: bool,
     /// The attach dialog: the config it attaches a preset to. `None` when it
@@ -2383,6 +2385,7 @@ impl App {
             rule_draft: forms::RuleDraft::default(),
             presets_open: false,
             rule_editor: false,
+            preset_import_open: false,
             preset_committing: false,
             attaching: None,
             moving: None,
@@ -2420,7 +2423,15 @@ impl App {
         let mut sorted = self.rows.clone();
         if let Some((column, direction)) = self.table.sort() {
             if let Some(column) = ColumnId::from_id(column) {
-                columns::sort_rows(&mut sorted, column, direction);
+                let (empty_pairs, empty_text) = (HashMap::new(), HashMap::new());
+                let context = manyproxy_core::SortContext {
+                    health: &self.health,
+                    data_traffic: &empty_pairs,
+                    totals: &self.traffic,
+                    out_ips: &empty_text,
+                    upstreams: &self.upstreams,
+                };
+                columns::sort_rows(&mut sorted, column, direction, &context, &self.running);
             }
         }
         self.sorted = sorted.into_iter().map(|row| row.id).collect();
@@ -3692,14 +3703,16 @@ impl App {
         self.preset_form.commit_error = None;
     }
 
-    /// New preset on the manager: a blank, clean draft being composed, with
-    /// the keyboard on its name.
+    /// New preset on the manager: a blank, clean draft being composed in its
+    /// own dialog, with the keyboard on its name. The import door starts
+    /// open: a paste is the quickest way in, and closing it is one press.
     pub fn new_preset(&mut self, tx: &mut Tx) {
         self.preset_form = forms::PresetForm {
             composing: true,
             ..forms::PresetForm::blank()
         };
         self.rule_editor = false;
+        self.preset_import_open = true;
         self.preset_committing = false;
         forms::preset::focus_name(true, tx);
     }
@@ -3717,6 +3730,7 @@ impl App {
         }
         self.preset_form = forms::PresetForm::prefilled(preset);
         self.rule_editor = false;
+        self.preset_import_open = false;
         self.preset_committing = false;
         forms::preset::focus_name(true, tx);
     }
@@ -3726,6 +3740,7 @@ impl App {
     pub fn edit_preset_to_new(&mut self) {
         self.preset_form = forms::PresetForm::blank();
         self.rule_editor = false;
+        self.preset_import_open = false;
     }
 
     /// Takes a rule set out of every rule of the draft that names it.

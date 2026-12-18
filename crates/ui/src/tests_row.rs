@@ -156,7 +156,7 @@ fn caption(rt: &Runtime<App>, id: &str) -> String {
 }
 
 #[test]
-fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
+fn the_endpoint_shows_host_first_and_brackets_ipv6() {
     let mut h = Harness::new(table_library());
     h.load();
     let rows = h.rt.state.rows.clone();
@@ -164,8 +164,8 @@ fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
     let port = |i: usize| rows[i].port.to_string();
     assert_eq!(
         address(&h.rt, &rows[0].id),
-        Some(format!(":{}", port(0))),
-        "the default bind shows the port alone"
+        Some(format!("127.0.0.1:{}", port(0))),
+        "the default bind shows host and port, never bare colon-port"
     );
     assert_eq!(
         address(&h.rt, &rows[1].id),
@@ -173,8 +173,9 @@ fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
         "another bind shows host and port"
     );
     assert_eq!(
-        row_text(&h.rt, &rows[0].id, "endpoint", "scheme").as_deref(),
-        Some("SOCKS5 \u{b7} HTTP")
+        row_text(&h.rt, &rows[0].id, "endpoint", "scheme"),
+        None,
+        "loopback rows omit the repeated scheme caption"
     );
 
     // An IPv6 loopback is bracketed, through core's own endpoint syntax.
@@ -190,8 +191,8 @@ fn the_endpoint_shows_the_port_first_and_brackets_ipv6() {
         Some(format!("[::1]:{}", port(0)))
     );
 
-    // One control, 31pt tall in comfortable pitch and at least 96pt wide, with
-    // both URLs on hover and the SOCKS one on a press.
+    // One control, 31pt tall for a LAN row (24pt for loopback) in comfortable
+    // pitch and at least 96pt wide, with both URLs on hover and SOCKS on press.
     let chip = keyed_under(
         &h.rt,
         &path_of(&h.rt, &format!("row-{}", rows[1].id)).unwrap(),
@@ -245,21 +246,19 @@ fn a_lan_bind_shows_the_lan_caption_in_the_warn_tone() {
     let scheme = |rt: &Runtime<App>, id: &str| {
         keyed_under(rt, &path_of(rt, &format!("row-{id}")).unwrap(), "scheme")
             .map(|e| (e.text.clone(), e.text_color))
-            .unwrap_or_else(|| panic!("row {id} has a scheme caption"))
     };
-    let (lan_text, lan_color) = scheme(&h.rt, &rows[1].id);
+    let (lan_text, lan_color) =
+        scheme(&h.rt, &rows[1].id).expect("LAN row carries the exposure warning caption");
     assert_eq!(lan_text.as_deref(), Some("0.0.0.0 \u{b7} LAN"));
     assert_eq!(
         lan_color,
         Some(palette::tones(true).advisory_text[0]),
         "the LAN caption is in the signal-warn text tone"
     );
-    let (loop_text, loop_color) = scheme(&h.rt, &rows[0].id);
-    assert_eq!(loop_text.as_deref(), Some("SOCKS5 \u{b7} HTTP"));
     assert_eq!(
-        loop_color,
-        Some(base_kit(true).c.text_muted),
-        "a loopback row's caption is muted ink"
+        scheme(&h.rt, &rows[0].id),
+        None,
+        "a loopback row omits the caption instead of repeating SOCKS5 · HTTP"
     );
 }
 
@@ -416,14 +415,17 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
         "the Delete item wears the danger ink"
     );
 
-    // Picking the HTTP copy puts that URL on the clipboard and closes the menu.
+    // Picking the HTTP copy puts the acting set's URLs on the clipboard, one
+    // row after the other, and closes the menu: two rows are selected, so
+    // both come.
     let board = rune::clipboard::memory();
     h.rt.use_clipboard(&board);
     h.click(&format!("row-menu-{third}-copy-1"));
-    let http = format!("http://127.0.0.1:{}", rows[3].port);
+    let http = |row: &manyproxy_core::ProxyConfig| format!("http://127.0.0.1:{}", row.port);
     assert_eq!(
         board.text().map(|text| text.to_string()).as_deref(),
-        Some(http.as_str())
+        Some(format!("{}\n{}", http(&rows[0]), http(&rows[3])).as_str()),
+        "a set copy carries every selected row's URL"
     );
     assert!(h.rt.state.row_menu.is_none(), "the pick closes the menu");
     assert!(
@@ -432,7 +434,6 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
             .all(|e| e.role != "menu" || e.exiting),
         "and the menu is gone"
     );
-
     // A right-click on a row outside the selection makes that row the set,
     // as a click would.
     let (x, y) = h.rt.find(&format!("row-{second}")).unwrap();
@@ -449,13 +450,12 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
     assert_eq!(selected_rows(&h.rt), [second]);
 }
 
-/// Old `multi_select_context_menu_plural_labels_and_full_target`, as 12b row 6
-/// decided it: the row-scoped menu. The context menu always acts on the
-/// clicked row — its labels name that row, never "3 rows", and no item lists
-/// the set — while bulk verbs live in the batch bar. Three rows are selected;
-/// the menu opened on one of them stays that row's own.
+/// The acting set: as 12b row 6 decided, the menu's labels stay singular and
+/// no item lists the set — but the verbs act on the whole selection when the
+/// clicked row is in it, and on the row alone when it is not. Three rows are
+/// selected; the menu opened on one of them acts on all three.
 #[test]
-fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
+fn multi_select_context_menu_acts_on_the_selection() {
     let mut h = Harness::new(table_library());
     h.load();
     let rows = h.rt.state.rows.clone();
@@ -491,7 +491,7 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
             "|",
             "Delete",
         ],
-        "the same verbs the single-row menu carries, no plural surface"
+        "the same verbs, labels singular, no plural surface"
     );
     // Every label is the clicked row's: nothing under the menu's path carries
     // a plural count or a target list of the set's names.
@@ -533,21 +533,166 @@ fn multi_select_context_menu_is_row_scoped_on_a_multi_selection() {
         menu_items(&h.rt).len() == 12,
         "the menu is open with its verbs: 9 items and 3 separators"
     );
+    // The menu's own accessible name names the set's size, for a reader.
+    assert!(
+        h.rt.elements().into_iter().any(|e| !e.exiting
+            && e.role == "menu"
+            && e.label.as_deref() == Some("Actions for 3 configs")),
+        "the menu names the count it will act on"
+    );
 
-    // Invoking a menu verb acts on the clicked row alone: Start sends one
-    // job, for the third row, and no other selected row is touched.
+    // Invoking the menu's verbs acts on the whole set. Frankfurt relay binds
+    // beyond the loopback, so the set's Start asks first: the batch confirm,
+    // not the single row's.
     h.click(&format!("row-menu-{third}-start"));
+    let (lan_ids, lan) = match &h.rt.state.confirm {
+        Some(Confirm::Batch { ids, lan }) => (ids.clone(), lan.clone()),
+        other => panic!(
+            "the set's Start asks the batch LAN confirm: {}",
+            other.is_some()
+        ),
+    };
+    assert_eq!(
+        lan_ids,
+        [first.clone(), second.clone(), third.clone()],
+        "the confirm holds the acting set, in the table's order"
+    );
+    assert!(
+        lan.iter().any(|(name, _)| name
+            == "Frankfurt relay, primary uplink, with failover to Amsterdam and back again"),
+        "the confirm names every LAN row in the set: {lan:?}"
+    );
+    h.click("lan-confirm-start");
+    let job = h.jobs.try_recv().expect("the answer sends one job");
+    let ids = match &job {
+        Job::Batch { verb, ids, .. } => {
+            assert_eq!(*verb, BatchVerb::Start, "the set's Start is a batch");
+            ids.clone()
+        }
+        _ => panic!("the menu's Start sent the set's batch, another job came"),
+    };
+    assert_eq!(
+        ids,
+        [first.clone(), second.clone(), third.clone()],
+        "the batch carries the acting set, in the table's order"
+    );
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "and nothing else was sent: one job acts on the three"
+    );
+    assert!(
+        h.rt.state.confirm.is_none(),
+        "the confirm's answer takes the dialog away"
+    );
+
+    // Stop over the set sends its batch with no confirm: stopping asks
+    // nothing, whatever the bind is.
+    h.rt.update(|app, _| {
+        app.batch = None;
+        app.running = app.rows.iter().map(|row| row.id.clone()).collect();
+        app.sync();
+    });
+    h.frame();
+    let (x, y) = h.rt.find(&format!("row-{third}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{third}-stop"));
+    let job = h.jobs.try_recv().expect("Stop sends one job");
+    match &job {
+        Job::Batch {
+            verb: BatchVerb::Stop,
+            ids,
+            ..
+        } => assert_eq!(
+            ids.len(),
+            3,
+            "the set's Stop stops the three, in one batch: {ids:?}"
+        ),
+        _ => panic!("the menu's Stop over a set is a batch, got another job"),
+    }
+
+    // Test over the set rides the batch path too: the state is the batch
+    // test's, not three lone probes.
+    h.rt.update(|app, _| {
+        app.batch = None;
+        app.testing = false;
+    });
+    h.frame();
+    let (x, y) = h.rt.find(&format!("row-{third}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{third}-test"));
+    let job = h.jobs.try_recv().expect("Test sends one job");
+    match &job {
+        Job::Batch {
+            verb: BatchVerb::Test,
+            ids,
+            ..
+        } => assert_eq!(
+            ids.len(),
+            3,
+            "the set's Test probes the three, in one batch: {ids:?}"
+        ),
+        _ => panic!("the menu's Test over a set is a batch, got another job"),
+    }
+    assert!(h.rt.state.testing, "the set's Test owns the probe state");
+
+    // Delete over the set confirms first, naming the rows: the immediate
+    // delete with Undo is a lone row's path alone.
+    h.rt.update(|app, _| {
+        app.batch = None;
+        app.testing = false;
+    });
+    h.frame();
+    let (x, y) = h.rt.find(&format!("row-{third}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    h.click(&format!("row-menu-{third}-delete"));
+    assert!(
+        matches!(
+            h.rt.state.confirm,
+            Some(Confirm::Delete { ref ids, ref names }) if ids.len() == 3 && names.len() == 3
+        ),
+        "the set's Delete asks first: {:?}",
+        h.rt.state.confirm.is_some()
+    );
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "nothing is deleted before the answer"
+    );
+    // Cancel takes the confirm away, deleting nothing.
+    h.click("delete-confirm-cancel");
+    assert!(h.rt.state.confirm.is_none());
+
+    // A right-click on a row outside the set makes that row the set, as a
+    // click would: the menu's verbs act on that row alone again.
+    h.rt.update(|app, _| {
+        app.running.clear();
+        app.sync();
+    });
+    h.frame();
+    let fourth = rows[3].id.clone();
+    let (x, y) = h.rt.find(&format!("row-{fourth}")).unwrap();
+    right_click(&mut h.rt, x, y);
+    assert_eq!(selected_rows(&h.rt), std::slice::from_ref(&fourth));
+    assert_eq!(
+        status_text(&h.rt),
+        "New York primary \u{b7} Stopped",
+        "the status line follows the set"
+    );
+    h.click(&format!("row-menu-{fourth}-start"));
     match h.jobs.try_recv() {
         Ok(Job::Start { config, .. }) => {
-            assert_eq!(config.id, third, "the verb acts on the clicked row alone")
+            assert_eq!(config.id, fourth, "a lone row's Start is its own job")
         }
-        Ok(_) => panic!("the menu's Start sent the row's own Start, another job came"),
-        Err(_) => panic!("the menu's Start sent no job"),
+        Ok(_) => panic!("the narrowed menu sent the row's own Start, another job came"),
+        Err(_) => panic!("the narrowed menu sent no job"),
     }
     assert!(
         h.jobs.try_recv().is_err(),
-        "and nothing was sent for the other selected rows"
+        "and nothing was sent for any other row"
     );
+    // Escape closes the menu and clears the set, as the table's Escape does.
+    press(&mut h.rt, Key::Escape);
+    assert!(h.rt.state.row_menu.is_none());
+    assert!(selected_rows(&h.rt).is_empty(), "the set goes with it");
 }
 
 #[test]

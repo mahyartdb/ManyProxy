@@ -1811,7 +1811,7 @@ fn the_table_shows_health_upstream_and_traffic_from_the_engine() {
     );
     assert_eq!(
         cell_text(&h.rt, "traffic", "traffic-text"),
-        "\u{2191} 12.0 MB \u{b7} \u{2193} 340.0 MB",
+        "TX 12.0 MB \u{b7} RX 340.0 MB",
         "Traffic is the stored totals"
     );
     for column in ["health", "upstream", "traffic"] {
@@ -1829,15 +1829,15 @@ fn the_table_shows_health_upstream_and_traffic_from_the_engine() {
         );
     }
 
-    // A stopped row's Traffic is empty, never a dash.
+    // A stopped row's Traffic shows the labelled zeros, never a dash.
     h.rt.update(|app, _| {
         app.running.remove(&alpha.id);
     });
     h.frame();
     assert_eq!(
         cell_text(&h.rt, "traffic", "traffic-text"),
-        "",
-        "Traffic is empty on a stopped row"
+        "TX 0 B \u{b7} RX 0 B",
+        "Traffic reads as data on a stopped row too"
     );
 }
 

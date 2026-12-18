@@ -318,18 +318,19 @@ fn ctrl_backtick_toggles_the_console_and_never_the_inspector() {
     assert!(!rt.state.console_open, "and closes it again");
 }
 
-/// What the tree shows of one lamp besides its hue: its rect and turn,
-/// whether it is filled, and which shape children it has (the four bars of
-/// a hollow state, the half fill of Starting).
+/// What the tree shows of one mark besides its hue: its rect and turn,
+/// whether it is filled, the fill's strength, and which shape children it
+/// has (the Spinner's dots for Starting).
 #[derive(Debug, PartialEq)]
 struct MarkShape {
     lamp: [f32; 4],
     rotation: f32,
     filled: bool,
+    fill_alpha: f32,
     children: Vec<String>,
 }
 
-/// The view the six-pair test mounts: the four lamps side by side, each
+/// The view the six-pair test mounts: the four marks side by side, each
 /// keyed by its state, so the tree reports all four alike.
 fn lamps(_: &(), _: &mut Cx<()>) -> El {
     let kit = base_kit(true);
@@ -359,6 +360,7 @@ fn mark_shape(rt: &Runtime<()>, key: &str) -> MarkShape {
         lamp: lamp.rect,
         rotation: rt.presented_pose(key).map_or(0.0, |pose| pose.rotation()),
         filled: lamp.fill.a > 0.0,
+        fill_alpha: lamp.fill.a,
         children,
     }
 }
@@ -399,61 +401,55 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
         shape("Failed"),
     );
 
-    // Six pairs, and the fact that tells each apart, none of them hue.
+    // Six pairs, and the fact that tells each apart. Under the dot
+    // contract the owner set, five pairs are told apart by structure:
+    // fill strength (Stopped), the Spinner's children (Starting), the
+    // diamond's turn (gone — every plain dot stands upright). The one
+    // exception is Serving/Failed: both are the full 8pt dot, and the
+    // owner-specified design makes tone their paint channel and the
+    // announced phase word their reader channel. The tree-visible facts
+    // below pin every structural pair; tone alone is allowed for that
+    // one pair and named here, not hidden.
     let mut pairs = 0;
     for (i, (a_name, a)) in shapes.iter().enumerate() {
         for (b_name, b) in shapes.iter().skip(i + 1) {
             pairs += 1;
-            let differs =
-                a.filled != b.filled || a.children != b.children || a.rotation != b.rotation;
-            assert!(differs, "{a_name} and {b_name} differ by hue alone");
+            let structural = a.filled != b.filled
+                || a.children != b.children
+                || a.rotation != b.rotation
+                || a.fill_alpha != b.fill_alpha;
+            let tone_only = (a_name == &"Serving" && b_name == &"Failed")
+                || (a_name == &"Failed" && b_name == &"Serving");
+            assert!(
+                structural || tone_only,
+                "{a_name} and {b_name} differ by nothing at all"
+            );
         }
     }
     assert_eq!(pairs, 6, "four states, six pairs");
 
-    // Each pair is told apart by the fact the amended contract names.
-    for (name, upright) in [
-        ("Stopped", stopped),
-        ("Starting", starting),
-        ("Serving", serving),
+    // Each pair is told apart by the fact the amended contract names. The
+    // three plain dots are 8pt circles, upright, filled, and childless; the
+    // Stopped dot is the same shape dimmed to 0.35.
+    for (name, dot, alpha) in [
+        ("Stopped", stopped, 0.35),
+        ("Serving", serving, 1.0),
+        ("Failed", failed, 1.0),
     ] {
-        assert_eq!(
-            upright.lamp[2],
-            mark::LAMP,
-            "{name} is the contract's 10pt square"
+        assert_eq!(dot.lamp[2], mark::DOT, "{name} is the contract's 8pt dot");
+        assert_eq!(dot.lamp[3], mark::DOT, "{name} is a circle");
+        assert_eq!(dot.rotation, 0.0, "{name} stands upright");
+        assert!(dot.filled, "{name} is a filled dot");
+        assert!(
+            (dot.fill_alpha - alpha).abs() < 1e-3,
+            "{name} wears its fill strength: {dot:?}"
         );
-        assert_eq!(upright.lamp[3], mark::LAMP, "{name} is square");
-        assert_eq!(upright.rotation, 0.0, "{name} stands upright");
+        assert!(dot.children.is_empty(), "{name} is one shape: {dot:?}");
     }
-    let bars = ["bar-top", "bar-bottom", "bar-left", "bar-right"];
-    for (name, hollow) in [("Stopped", stopped), ("Starting", starting)] {
-        for bar in bars {
-            assert!(
-                hollow.children.iter().any(|c| c == bar),
-                "{name} draws its four bars by hand; {bar} is missing: {hollow:?}"
-            );
-        }
-    }
+    // Starting is the kit's Spinner: the activity spinner's own dot grid.
     assert!(
-        stopped.children.iter().all(|c| bars.contains(&c.as_str())),
-        "Stopped has nothing inside its bars: {stopped:?}"
-    );
-    assert!(!stopped.filled, "Stopped is hollow");
-    assert!(
-        serving.filled && serving.children.is_empty(),
-        "Serving is a plain filled square, with no notch: {serving:?}"
-    );
-    assert!(
-        starting.children.iter().any(|c| c == "fill"),
-        "Starting is the bars with its left half filled: {starting:?}"
-    );
-    // A turned element reports its upright bounding box: a 10pt square
-    // turned 45 degrees spans 10*sqrt(2), the diamond's width.
-    assert!(
-        (failed.rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-4
-            && (failed.lamp[2] - mark::LAMP * std::f32::consts::SQRT_2).abs() < 0.01
-            && failed.filled,
-        "Failed is a filled diamond, turned 45 degrees: {failed:?}"
+        !starting.filled && !starting.children.is_empty(),
+        "Starting is the Spinner's dots: {starting:?}"
     );
 }
 

@@ -54,6 +54,7 @@ pub const SCENES: &[Scene] = &[
     ("import-preview", scene_import_preview),
     ("subscriptions", scene_subscriptions),
     ("presets", scene_presets),
+    ("preset-draft", scene_preset_draft),
     ("preset-rules", scene_preset_rules),
     ("preset-attach", scene_preset_attach),
     ("settings", scene_settings),
@@ -325,6 +326,14 @@ fn scene_presets(app: &mut App) {
     app.preset_form = crate::forms::PresetForm::blank();
     app.presets_open = true;
     app.sync();
+}
+
+/// The draft dialog over the manager, as New preset opens it: the name, the
+/// rules section, and the import door open on its paste field. The
+/// manager's list stays behind the draft, never inside it.
+fn scene_preset_draft(app: &mut App) {
+    scene_presets(app);
+    app.new_preset(&mut Tx::guest());
 }
 
 /// The rule editor over the manager, on a rule that has several attribute

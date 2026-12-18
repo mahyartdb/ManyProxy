@@ -633,7 +633,7 @@ fn render_detail_usage() {
     serving_row(&mut rt);
     assert_eq!(
         field_value(&rt, "session-traffic"),
-        "\u{2191} 12.0 MB \u{b7} \u{2193} 340.0 MB"
+        "TX 12.0 MB \u{b7} RX 340.0 MB"
     );
     assert!(built(&rt, "session-since"));
     assert!(built(&rt, "session-last-probe"));

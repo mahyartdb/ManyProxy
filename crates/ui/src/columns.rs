@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use manyproxy_core::{
-    compare_library_rows, endpoint_display, endpoint_full, failure_label, format_bytes, proxy_urls,
+    compare_library_rows, endpoint_display, failure_label, format_bytes, proxy_urls,
     requires_lan_confirm, upstream_host_port, url_test_sparkline, ColumnId, ColumnLayout, Density,
     HealthHistoryEntry, ProxyConfig, RowHealth, RowState, SortContext,
 };
@@ -33,18 +33,24 @@ const BASE_UI_SIZE: f32 = 13.0;
 /// The horizontal cell padding configured on `table_style`.
 const CELL_PAD: f32 = 8.0;
 
-/// The endpoint chip's height in `density` at `kit`'s text size: 31pt in the
-/// comfortable two-line pitch (inside a 36pt row) and 24pt single-line in
-/// compact (inside a 30pt row), scaling with `TextSize`.
+/// The endpoint chip's height in `density` at `kit`'s text size: 24pt single-line
+/// in compact density (inside a 30pt row) and 31pt two-line in comfortable
+/// density when the row carries the LAN exposure warning (inside a 36pt row),
+/// scaling with `TextSize`.
 pub fn chip_height(kit: &Kit, density: Density) -> f32 {
     let scale = text_scale(kit);
     if density == Density::Compact {
         (24.0 * scale).round()
     } else {
-        let scheme_lh = (12.0 * scale * 2.0).round() / 2.0;
-        let addr_lh = (15.0 * scale * 2.0).round() / 2.0;
-        (scheme_lh + addr_lh + 4.0).round()
+        lan_chip_height(kit)
     }
+}
+
+fn lan_chip_height(kit: &Kit) -> f32 {
+    let scale = text_scale(kit);
+    let scheme_lh = (12.0 * scale * 2.0).round() / 2.0;
+    let addr_lh = (15.0 * scale * 2.0).round() / 2.0;
+    (scheme_lh + addr_lh + 4.0).round()
 }
 /// The narrowest the chip may be in the comfortable pitch. The Endpoint
 /// column's floor leaves this much inside the kit's cell padding.
@@ -175,14 +181,16 @@ fn upstream_cell(upstream: Option<&str>, kit: &'static Kit) -> El {
         )
 }
 
-/// The traffic cell: `↑ tx · ↓ rx`, muted and right-aligned via the column's
-/// `Align::End`. Empty on a stopped row; never a dash.
+/// The traffic cell: `TX tx · RX rx`, muted and right-aligned via the column's
+/// `Align::End`. A stopped row reads as its zeros, so the column always shows
+/// data; the stored totals are the serving row's. Never a dash.
 fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -> El {
     let cell = el().key("traffic-cell").w_full().h_full().center_y();
-    if !serving {
-        return cell.child(text("").key("traffic-text").a11y_hidden());
-    }
-    let (rx, tx) = traffic.unwrap_or((0, 0));
+    let (rx, tx) = if serving {
+        traffic.unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     cell.child(
         text(tf!(
             "columns.traffic",
@@ -336,12 +344,13 @@ fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str
     plate
 }
 
-/// The endpoint chip: at the comfortable pitch, the schemes (or the LAN
-/// warning) over a port-first address in mono, with hover/press fill only (no
-/// resting border); at the compact pitch, a single 24pt mono line so the 30pt
-/// row keeps breathing room. A press copies the SOCKS URL; resting on it shows
-/// both. Missing kit feature: a two-line chip button, so this is a custom `El`
-/// and not a `Button`.
+/// The endpoint chip: the host-first `host:port` address in mono, centred
+/// vertically, with hover/press fill only (no resting border). In comfortable
+/// density a LAN-exposed row adds its exposure warning caption above the
+/// address; loopback rows and compact density show the address alone so the
+/// column never repeats `SOCKS5 · HTTP` on every row. A press copies the SOCKS
+/// URL; resting on it shows both. Missing kit feature: a multi-line chip button
+/// (for LAN rows), so this is a custom `El` and not a `Button`.
 ///
 /// Not a Tab stop: the table is one focus stop, and a control in every row
 /// would multiply the stops by the mounted rows. The verb has two keyboard
@@ -352,8 +361,13 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
     let label = tf!("columns.copy-socks-for", name = row.name);
     let address = endpoint_display(&row.bind_ip, row.port);
     let scale = text_scale(kit);
-    let base = if density == Density::Compact {
-        let addr_lh = (16.0 * scale * 2.0).round() / 2.0;
+    let base = if density == Density::Compact || !lan {
+        let base_lh = if density == Density::Compact {
+            16.0
+        } else {
+            15.0
+        };
+        let addr_lh = (base_lh * scale * 2.0).round() / 2.0;
         rune::row()
             .key("endpoint-chip")
             .role("button")
@@ -363,7 +377,7 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
             .cursor(rune::Cursor::Pointer)
             .w_full()
             .min_w(CHIP_MIN_WIDTH)
-            .h(chip_height(kit, Density::Compact))
+            .h(chip_height(kit, density))
             .px(6.0)
             .center_y()
             .radius(kit.radius.sm)
@@ -380,14 +394,6 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
                     .min_w(0.0),
             )
     } else {
-        let (caption, caption_color) = if lan {
-            (
-                tf!("columns.lan", bind = row.bind_ip.trim()),
-                palette::tones(kit.dark).advisory_text[0],
-            )
-        } else {
-            (t!("columns.schemes").to_owned(), kit.c.text_muted)
-        };
         // 11/12 caption + 12/15 mono + py(2.0)*2 = 31pt (38pt at 125%) inside a
         // 36pt (45pt at 125%) row; no resting border so strokes never clip glyphs.
         let scheme_lh = (12.0 * scale * 2.0).round() / 2.0;
@@ -404,6 +410,7 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
             // floor, so no layout can take it below.
             .w_full()
             .min_w(CHIP_MIN_WIDTH)
+            .h(lan_chip_height(kit))
             .py(2.0)
             .px(6.0)
             .gap(0.0)
@@ -412,10 +419,10 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
             .help_row(http.clone())
             .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
             .child(
-                text(caption)
+                text(tf!("columns.lan", bind = row.bind_ip.trim()))
                     .key("scheme")
                     .font(kit.ty.small.lh(scheme_lh))
-                    .color(caption_color)
+                    .color(palette::tones(kit.dark).advisory_text[0])
                     .truncate()
                     .shrink()
                     .min_w(0.0),
@@ -629,13 +636,13 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
                 Cow::Borrowed(row.protocol.as_str()),
             ],
         ),
-        ColumnId::Endpoint => (
-            kit.ty.mono.features("'tnum' 1"),
-            vec![
-                Cow::Owned(endpoint_full(&row.bind_ip, row.port)),
-                Cow::Borrowed("SOCKS5 \u{b7} HTTP"),
-            ],
-        ),
+        ColumnId::Endpoint => {
+            let mut lines = vec![Cow::Owned(endpoint_display(&row.bind_ip, row.port))];
+            if requires_lan_confirm(&row.bind_ip) {
+                lines.push(Cow::Owned(tf!("columns.lan", bind = row.bind_ip.trim())));
+            }
+            (kit.ty.mono.features("'tnum' 1"), lines)
+        }
         ColumnId::Health => (kit.ty.text_xsmall, vec![Cow::Borrowed("Not tested")]),
         // The widest address a cell can show: `255.255.255.255:65535`.
         ColumnId::Upstream => (
@@ -644,7 +651,7 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
         ),
         ColumnId::Traffic => (
             kit.ty.mono.features("'tnum' 1"),
-            vec![Cow::Borrowed("\u{2191} 999.9 MB \u{b7} \u{2193} 999.9 MB")],
+            vec![Cow::Borrowed("TX 999.9 MB \u{b7} RX 999.9 MB")],
         ),
         ColumnId::Group => (kit.ty.text_small, vec![Cow::Borrowed(row.group.as_str())]),
         ColumnId::Protocol => unreachable!(),
@@ -656,13 +663,12 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
 }
 
 /// The narrowest Endpoint may be: the smallest width at which a loopback
-/// address with a five-digit port (`127.0.0.1:10801`) renders whole in the
-/// kit's mono face at its default size. Core's `RowMetrics::ENDPOINT` is the
-/// old face's number; the kit's face is wider, so this floor sits above it.
-/// Measured by rendering: the text lays out 105.47pt wide and the kit pads a
-/// cell 10pt a side, so 125.5 is the first width that clears it and 125 still
-/// cuts; 126 is the smallest whole point that does.
-pub const ENDPOINT_MIN: f32 = 126.0;
+/// address with a five-digit port (`127.0.0.1:10801`) renders whole inside the
+/// chip in the kit's mono face at its default size. Measured by rendering: the
+/// text lays out 105.47pt wide, the kit pads a cell 8pt a side (`CELL_PAD`),
+/// and the chip pads 6pt a side (`px(6.0)`), totalling 133.47pt; 134 is the
+/// smallest whole point that clears it without truncation.
+pub const ENDPOINT_MIN: f32 = 134.0;
 
 /// The kit's columns for the visible part of `layout`, in its order.
 ///
@@ -782,21 +788,19 @@ pub fn move_visible(layout: &mut ColumnLayout, from: usize, to: usize) {
 /// The comparator is core's, so a missing value (an unmeasured latency, a row
 /// with no traffic yet) pins last in both directions and never floats to the
 /// top when the direction flips; ties fall back to numeric row-id order.
-pub fn sort_rows(rows: &mut [ProxyConfig], column: ColumnId, direction: SortDir) {
-    let (latency, pairs, text) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let context = SortContext {
-        latency: &latency,
-        data_traffic: &pairs,
-        totals: &pairs,
-        out_ips: &text,
-        upstreams: &text,
-    };
+pub fn sort_rows(
+    rows: &mut [ProxyConfig],
+    column: ColumnId,
+    direction: SortDir,
+    context: &SortContext<'_>,
+    running: &std::collections::HashSet<String>,
+) {
     let core_direction = match direction {
         SortDir::Ascending => manyproxy_core::SortDirection::Ascending,
         SortDir::Descending => manyproxy_core::SortDirection::Descending,
     };
     let sort = manyproxy_core::LibrarySort::new(column.sort_key(), core_direction);
-    rows.sort_by(|a, b| compare_library_rows(&context, sort, a, b));
+    rows.sort_by(|a, b| compare_library_rows(context, sort, a, b, running));
 }
 
 #[cfg(test)]
@@ -1122,11 +1126,11 @@ mod tests {
         layout.set_hidden(ColumnId::Traffic, false);
         let cols = table_columns(&layout);
 
-        let render = |density: Density| {
+        let render_row = |row: ProxyConfig, density: Density| {
             let scene = Scene {
                 state: TableState::new(),
                 cols: cols.clone(),
-                row: row.clone(),
+                row,
                 layout,
                 density,
             };
@@ -1135,7 +1139,7 @@ mod tests {
             rt.elements()
         };
 
-        let comp = render(Density::Comfortable);
+        let comp = render_row(row.clone(), Density::Comfortable);
         let comp_row = comp
             .iter()
             .find(|e| e.role == "row" && e.key.as_deref() == Some("row-1"))
@@ -1151,8 +1155,53 @@ mod tests {
         assert!(chip_el.rect[3] <= comp_row[3] - 4.0);
         assert!(chip_el.rect[2] >= CHIP_MIN_WIDTH);
         assert_eq!(chip_el.border_color, None);
-        assert!(comp.iter().any(|e| e.key.as_deref() == Some("scheme")));
-        assert!(comp.iter().any(|e| e.key.as_deref() == Some("address")));
+        assert!(
+            !comp.iter().any(|e| e.key.as_deref() == Some("scheme")),
+            "loopback rows omit the repeated scheme caption"
+        );
+        let addr_el = comp
+            .iter()
+            .find(|e| e.key.as_deref() == Some("address"))
+            .expect("loopback address");
+        assert_eq!(addr_el.text.as_deref(), Some("127.0.0.1:10801"));
+        assert!(!addr_el.text_cut, "loopback host:port fits ENDPOINT_MIN");
+        let ep_cell = comp
+            .iter()
+            .find(|e| e.role == "gridcell" && e.key.as_deref() == Some("endpoint"))
+            .expect("endpoint cell");
+        let chip_mid = chip_el.rect[1] + chip_el.rect[3] * 0.5;
+        let cell_mid = ep_cell.rect[1] + ep_cell.rect[3] * 0.5;
+        assert!(
+            (chip_mid - cell_mid).abs() <= 0.5,
+            "single-line loopback chip is vertically centred ({chip_mid} vs {cell_mid})"
+        );
+
+        let mut lan_row = row.clone();
+        lan_row.bind_ip = "0.0.0.0".to_owned();
+        lan_row.port = 10802;
+        let lan_comp = render_row(lan_row, Density::Comfortable);
+        let lan_chip = lan_comp
+            .iter()
+            .find(|e| e.key.as_deref() == Some("endpoint-chip"))
+            .expect("lan chip");
+        assert_eq!(lan_chip.role, "button");
+        assert!(
+            (lan_chip.rect[3] - lan_chip_height(crate::base_kit(true))).abs() <= 1.0,
+            "LAN chip is the two-line height"
+        );
+        assert!(lan_chip.rect[3] <= comp_row[3] - 4.0);
+        let lan_scheme = lan_comp
+            .iter()
+            .find(|e| e.key.as_deref() == Some("scheme"))
+            .expect("lan warning caption");
+        assert_eq!(lan_scheme.text.as_deref(), Some("0.0.0.0 \u{b7} LAN"));
+        assert_eq!(
+            lan_comp
+                .iter()
+                .find(|e| e.key.as_deref() == Some("address"))
+                .and_then(|e| e.text.as_deref()),
+            Some("0.0.0.0:10802")
+        );
         let name_el = comp
             .iter()
             .find(|e| e.role == "text" && e.key.as_deref() == Some("name"))
@@ -1198,7 +1247,7 @@ mod tests {
             proto_cell.rect[0] + proto_cell.rect[2],
         );
 
-        let compact = render(Density::Compact);
+        let compact = render_row(row.clone(), Density::Compact);
         let chip_el = compact
             .iter()
             .find(|e| e.key.as_deref() == Some("endpoint-chip"))

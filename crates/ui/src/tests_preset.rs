@@ -344,7 +344,11 @@ fn a_presets_rules_are_written_with_it() {
     assert_eq!(tabs(&h.rt), ["Action", "Domain", "Source"]);
     h.click("rule-save");
     settle(&mut h.rt, 120);
-    assert_eq!(dialogs(&h.rt), 1, "Save rule returns to the manager");
+    assert_eq!(
+        dialogs(&h.rt),
+        2,
+        "Save rule returns to the draft dialog over the manager"
+    );
     // A named rule reads as its name, then what it matches.
     assert_eq!(
         texts_under(&h.rt, "preset-rule-summary"),
@@ -424,8 +428,8 @@ fn t10_advanced_rule_ops_rewrite_rules_box() {
     settle(&mut h.rt, 120);
     assert_eq!(
         dialogs(&h.rt),
-        2,
-        "Add rule opens the editor over the manager"
+        3,
+        "Add rule opens the editor over the draft dialog, over the manager"
     );
     h.click("rule-save");
     settle(&mut h.rt, 120);
@@ -840,7 +844,7 @@ fn a_rule_with_an_unknown_action_is_refused_with_cores_error() {
         built(&h.rt, "rule-editor-dialog-dialog"),
         "the editor stays open on a refusal"
     );
-    assert_eq!(dialogs(&h.rt), 2);
+    assert_eq!(dialogs(&h.rt), 3);
     let refusal = words_under(&h.rt, "rule-failure");
     // Core's own sentence, without its `rule N:` prefix: the editor is about
     // one rule.
@@ -874,7 +878,7 @@ fn a_rule_with_an_unknown_action_is_refused_with_cores_error() {
     );
     h.click("rule-save");
     settle(&mut h.rt, 120);
-    assert_eq!(dialogs(&h.rt), 1);
+    assert_eq!(dialogs(&h.rt), 2, "the editor closes onto the draft dialog");
     assert_eq!(
         h.rt.state.preset_form.rules,
         vec![serde_json::json!({"action": "direct"})]
