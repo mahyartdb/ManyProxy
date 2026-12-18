@@ -311,8 +311,8 @@ fn preset_rows() -> Vec<manyproxy_core::RoutePreset> {
     .collect()
 }
 
-/// The manager over the table: the note, then the three presets with their
-/// rule counts and what is attached. Two configs use the first, and the
+/// The manager over the table: the global default, then the three presets with
+/// their rule counts and what is attached. Two configs use the first, and the
 /// third is locked, so the rows say different things and its Edit is
 /// unavailable. No draft is composed: the list is what the manager opens on.
 fn scene_presets(app: &mut App) {
@@ -329,15 +329,15 @@ fn scene_presets(app: &mut App) {
 }
 
 /// The draft dialog over the manager, as New preset opens it: the name, the
-/// rules section, and the import door open on its paste field. The
-/// manager's list stays behind the draft, never inside it.
+/// quick-fill starters, the rules section, and the import door open on its
+/// paste field. The manager's list stays behind the draft, never inside it.
 fn scene_preset_draft(app: &mut App) {
     scene_presets(app);
     app.preset_form = crate::forms::PresetForm {
         composing: true,
         ..crate::forms::PresetForm::blank()
     };
-    app.preset_import_open = true;
+    app.preset_import_open = false;
 }
 
 /// The rule editor over the manager, on a rule that has several attribute
@@ -355,10 +355,9 @@ fn scene_preset_rules(app: &mut App) {
     app.rule_editor = true;
 }
 
-/// The attach picker, from a config that uses a preset: the note, then every
-/// preset with Attach, or Detach on the one the config already uses. The
-/// picker is what a config's `Preset · …` line and its More menu open, over
-/// the table.
+/// The attach picker, from a config that uses a preset: the guide, built-in
+/// Proxy all (no bypass), then every custom preset with Attach, or Detach on
+/// the one the config already uses.
 fn scene_preset_attach(app: &mut App) {
     scene_table(app);
     app.now = Some(now_unix());

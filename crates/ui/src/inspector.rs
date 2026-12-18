@@ -5,6 +5,7 @@
 //! height. The endpoint and the operate row stand outside the scroll, so they
 //! are on screen on the first frame whatever the sections below do.
 
+use manyproxy_core::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
 use manyproxy_core::{
     chain_nodes_of, failure_label, format_bytes, format_last_refresh, is_chain_protocol,
     proxy_urls, requires_lan_confirm, row_source, upstream_host_port, url_test_sparkline,
@@ -696,19 +697,24 @@ fn route_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     )
 }
 
-/// The route's preset line. `Preset · none` when the config uses none, and
-/// the preset's name with "rules are kept but not applied" when it does: the
-/// engine does not apply a preset's rules yet, so an attached one must not
-/// read as if it routes anything. The line is the attach door: it opens the
-/// picker.
+/// The route's preset line. Shows the effective active routing: an attached
+/// custom preset or `Proxy all (no bypass)`, or `Global default (<name>)` when
+/// unattached. The line is the attach door: it opens the picker.
 fn preset_line(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
     let attached = config
         .preset_id
         .as_deref()
-        .and_then(|id| app.preset_name(id));
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
     let words = match attached {
-        Some(name) => tf!("inspector.preset.attached", name = name),
-        None => t!("inspector.preset.none").to_owned(),
+        Some(id) => {
+            let name = app.preset_display_name(id);
+            tf!("inspector.preset.effective", name = name)
+        }
+        None => {
+            let name = app.preset_display_name(&app.global_preset_id);
+            tf!("inspector.preset.global-default", name = name)
+        }
     };
     let id = config.id.clone();
     row()
@@ -974,12 +980,24 @@ fn source_label(app: &App, config: &ProxyConfig) -> String {
 }
 
 fn preset_name(app: &App, config: &ProxyConfig) -> String {
-    config
+    match config
         .preset_id
         .as_deref()
-        .and_then(|id| app.preset_names.get(id))
-        .cloned()
-        .unwrap_or_else(|| t!("inspector.preset.none-word").to_owned())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(GLOBAL_PRESET_BYPASS_LAN_ID) => t!("inspector.preset.bypass-lan").to_owned(),
+        Some(GLOBAL_PRESET_PROXY_ALL_ID) => t!("inspector.preset.proxy-all").to_owned(),
+        Some(id) => app
+            .preset_names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_owned()),
+        None => tf!(
+            "inspector.preset.global-default",
+            name = app.preset_display_name(&app.global_preset_id)
+        ),
+    }
 }
 
 /// A probe's time of day, on the user's wall clock.

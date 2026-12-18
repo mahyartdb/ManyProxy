@@ -1521,6 +1521,7 @@ fn rows_reply_with(rows: Vec<ProxyConfig>, now: i64, error: Option<String>) -> R
         history: HashMap::new(),
         logs: HashMap::new(),
         presets: Vec::new(),
+        global_preset_id: GLOBAL_PRESET_BYPASS_LAN_ID.to_owned(),
         rule_sets: Vec::new(),
         settings: Settings::default(),
         now,

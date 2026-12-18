@@ -41,10 +41,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
+use manyproxy_core::preset::{
+    starter_preset_rules, DefaultPreset, StarterTemplate, GLOBAL_PRESET_BYPASS_LAN_ID,
+    GLOBAL_PRESET_PROXY_ALL_ID,
+};
 use manyproxy_core::{
-    Accent, ColumnId, ColumnLayout, ConfigPatch, Density, EngineController, EngineError,
-    FilterQuery, HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope, LogStore,
-    LogTagIndex, NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase,
+    is_chain_protocol, Accent, ColumnId, ColumnLayout, ConfigPatch, Density, EngineController,
+    EngineError, FilterQuery, HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope,
+    LogStore, LogTagIndex, NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase,
     RowSearchIndex, RuleSetRow, Store, StoreError, Subscription, TextSize, WindowGeometry,
     DEFAULT_TEST_URL,
 };
@@ -242,6 +246,10 @@ enum Job {
         config: String,
         preset: Option<String>,
     },
+    /// Set the global default routing preset (built-in or custom preset id).
+    SetGlobalPreset {
+        id: String,
+    },
     /// Write one new config. The reply carries the row the store made.
     Add {
         input: NewConfig,
@@ -298,6 +306,8 @@ struct RowsReply {
     history: HashMap<String, Vec<HealthHistoryEntry>>,
     logs: HashMap<String, Vec<String>>,
     presets: Vec<RoutePreset>,
+    /// The active global default routing preset id.
+    global_preset_id: String,
     /// The rule sets staged, for whether a rule set a preset names is
     /// there yet.
     rule_sets: Vec<RuleSetRow>,
@@ -431,6 +441,11 @@ enum Msg {
         config: String,
         preset: Option<String>,
         result: Result<ProxyConfig, StoreError>,
+    },
+    /// The global default preset was updated, or why it was not.
+    GlobalPresetSaved {
+        id: String,
+        result: Result<String, StoreError>,
     },
     HealthCleared {
         error: Option<String>,
@@ -730,6 +745,7 @@ impl Worker {
                 Msg::Added { result, lan }
             }
             Job::Update { id, patch } => {
+                self.sync_engine_presets();
                 let was_running = self.engine.is_running(&id);
                 let before = self
                     .store_typed()
@@ -769,6 +785,7 @@ impl Worker {
                     })
                     .collect();
                 let result = self.store_typed().and_then(|store| store.add_batch(inputs));
+                self.sync_engine_presets();
                 Msg::Restored { batch, result }
             }
             Job::UsePort { id, port } => {
@@ -854,7 +871,14 @@ impl Worker {
                 }
             }
             Job::Start { config, generation } => {
-                let result = self.engine.start_one_confirmed(&config);
+                self.sync_engine_presets();
+                let result = match self.chain_direct_error(&config) {
+                    Some(words) => Err(EngineError::BadPreset {
+                        name: config.name.clone(),
+                        detail: words,
+                    }),
+                    None => self.engine.start_one_confirmed(&config),
+                };
                 // A port another program holds has a way out only if a free
                 // port on the same bind exists; the worker looks, so the
                 // suggestion is always one the store would accept.
@@ -1036,6 +1060,7 @@ impl Worker {
             Job::UpdatePreset { id, name, rules } => self.update_preset(&id, &name, &rules),
             Job::RemovePreset { id } => self.remove_preset(&id),
             Job::AttachPreset { config, preset } => self.attach_preset(&config, preset.as_deref()),
+            Job::SetGlobalPreset { id } => self.set_global_preset(&id),
             Job::SaveSetting { setting } => {
                 // What the store holds afterwards is the answer, written or
                 // not: the window lands on the store's truth either way.
@@ -1245,6 +1270,9 @@ impl Worker {
         let outcome = self
             .store_typed()
             .and_then(|store| manyproxy_core::commit_batch(store, batch, ""));
+        if outcome.is_ok() {
+            self.sync_engine_presets();
+        }
         Msg::Imported {
             result: match outcome {
                 Ok(outcome) => Ok(ImportSummary {
@@ -1338,12 +1366,68 @@ impl Worker {
         }
     }
 
+    /// Syncs the store's routing presets and active global default into the
+    /// engine controller so mihomo compiles live rules on start/reload.
+    fn sync_engine_presets(&mut self) {
+        let Ok(store) = self.store_mut() else {
+            return;
+        };
+        let gid = store
+            .global_preset_id()
+            .unwrap_or_else(|_| GLOBAL_PRESET_BYPASS_LAN_ID.to_owned());
+        let presets = store.list_presets().unwrap_or_default();
+        let mut map = HashMap::with_capacity(presets.len() + 1);
+        for preset in &presets {
+            if let Ok(rules) = preset.rules() {
+                map.insert(preset.id.clone(), rules);
+            }
+        }
+        let global_rules = if let Some(default) = DefaultPreset::from_id(&gid) {
+            default.rules()
+        } else {
+            map.get(&gid).cloned().unwrap_or_default()
+        };
+        self.engine.set_preset_rules(map);
+        self.engine.set_global_preset(gid, global_rules);
+    }
+
+    /// Checks whether starting `config` as a chain would emit DIRECT bypass
+    /// rules under its effective preset, returning an actionable refusal notice.
+    fn chain_direct_error(&mut self, config: &ProxyConfig) -> Option<String> {
+        if !is_chain_protocol(&config.protocol) {
+            return None;
+        }
+        let effective_id = config
+            .preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.engine.global_preset_id().trim())
+            .to_owned();
+        if effective_id == GLOBAL_PRESET_PROXY_ALL_ID {
+            return None;
+        }
+        let has_direct = if effective_id == GLOBAL_PRESET_BYPASS_LAN_ID {
+            true
+        } else {
+            self.store_mut()
+                .ok()
+                .and_then(|store| store.get_preset(&effective_id).ok().flatten())
+                .and_then(|preset| preset.rules().ok())
+                .is_some_and(|rules| rules_contain_direct(&rules))
+        };
+        has_direct.then(|| tf!("notice.chain.bypass-lan", name = config.name))
+    }
+
     /// Adds a routing preset. The store judges the name and the rules, and
     /// its typed error says which field it refused.
     fn add_preset(&mut self, name: &str, rules: &[serde_json::Value]) -> Msg {
         let result = self
             .store_typed()
             .and_then(|store| store.create_preset(name, "manual", None, rules));
+        if result.is_ok() {
+            self.sync_engine_presets();
+        }
         Msg::PresetSaved { id: None, result }
     }
 
@@ -1362,6 +1446,9 @@ impl Worker {
                 self.store_typed()
                     .and_then(|store| store.set_preset_rules(id, rules))
             });
+        if result.is_ok() {
+            self.sync_engine_presets();
+        }
         Msg::PresetSaved {
             id: Some(id.to_owned()),
             result,
@@ -1380,6 +1467,9 @@ impl Worker {
             .store_typed()
             .and_then(|store| store.delete_preset_detaching(id))
             .map_err(|error| error.to_string());
+        if result.is_ok() {
+            self.sync_engine_presets();
+        }
         Msg::PresetRemoved {
             id: id.to_owned(),
             name,
@@ -1397,6 +1487,22 @@ impl Worker {
         Msg::PresetAttached {
             config: config.to_owned(),
             preset: preset.map(str::to_owned),
+            result,
+        }
+    }
+
+    /// Persists the global default routing preset and syncs it into the engine.
+    fn set_global_preset(&mut self, id: &str) -> Msg {
+        let result = self.store_typed().and_then(|store| {
+            store
+                .set_global_preset_id(id)
+                .map(|()| id.trim().to_owned())
+        });
+        if result.is_ok() {
+            self.sync_engine_presets();
+        }
+        Msg::GlobalPresetSaved {
+            id: id.to_owned(),
             result,
         }
     }
@@ -1584,11 +1690,28 @@ impl Worker {
                     ids.iter().map(|id| (id.clone(), error.clone())).collect(),
                 ),
                 Ok(rows) => {
+                    self.sync_engine_presets();
                     let configs: Vec<ProxyConfig> = ids
                         .iter()
                         .filter_map(|id| rows.iter().find(|row| &row.id == id).cloned())
                         .collect();
-                    let outcome = self.engine.start_many_additive(&configs, true);
+                    let mut allowed = Vec::with_capacity(configs.len());
+                    let mut blocked = Vec::new();
+                    for config in &configs {
+                        if let Some(words) = self.chain_direct_error(config) {
+                            blocked.push((
+                                config.id.clone(),
+                                EngineError::BadPreset {
+                                    name: config.name.clone(),
+                                    detail: words,
+                                },
+                            ));
+                        } else {
+                            allowed.push(config.clone());
+                        }
+                    }
+                    let mut outcome = self.engine.start_many_additive(&allowed, true);
+                    outcome.failed.extend(blocked);
                     let id_of = |name: &str| {
                         configs
                             .iter()
@@ -1853,6 +1976,9 @@ impl Worker {
             let subscriptions = store.list_subscriptions().unwrap_or_default();
             let traffic = store.traffic_totals().unwrap_or_default();
             let presets = store.list_presets().unwrap_or_default();
+            let global_preset_id = store
+                .global_preset_id()
+                .unwrap_or_else(|_| GLOBAL_PRESET_BYPASS_LAN_ID.to_owned());
             let rule_sets = store.list_rule_sets().unwrap_or_default();
             let snapshots = store.load_health_snapshots().unwrap_or_default();
             let settings = Settings::read(store);
@@ -1882,6 +2008,7 @@ impl Worker {
                         subscriptions,
                         traffic,
                         presets,
+                        global_preset_id,
                         rule_sets,
                         snapshots,
                         settings,
@@ -1900,6 +2027,7 @@ impl Worker {
                 subscriptions,
                 traffic,
                 presets,
+                global_preset_id,
                 rule_sets,
                 snapshots,
                 settings,
@@ -1922,6 +2050,7 @@ impl Worker {
                     self.hydrated = true;
                 }
                 self.ingest_logs(&rows);
+                self.sync_engine_presets();
                 // Once, on the first list: bring back what was serving at
                 // the last exit, behind both switches. With the exit before
                 // it not clean, the snapshot's count rides the reply for
@@ -1972,6 +2101,7 @@ impl Worker {
                     history,
                     logs,
                     presets,
+                    global_preset_id,
                     rule_sets,
                     settings,
                     now,
@@ -1993,6 +2123,7 @@ impl Worker {
                 history: HashMap::new(),
                 logs: HashMap::new(),
                 presets: Vec::new(),
+                global_preset_id: GLOBAL_PRESET_BYPASS_LAN_ID.to_owned(),
                 rule_sets: Vec::new(),
                 settings: Settings::default(),
                 now,
@@ -2055,6 +2186,8 @@ pub struct App {
     preset_names: HashMap<String, String>,
     /// The routing presets, as the worker last read them: the manager's list.
     pub(crate) presets: Vec<RoutePreset>,
+    /// The active global default routing preset id (built-in or custom).
+    pub(crate) global_preset_id: String,
     /// The rule sets staged, as the worker last read them.
     pub(crate) rule_sets: Vec<RuleSetRow>,
     /// The inspector sections the user folded shut.
@@ -2232,6 +2365,8 @@ pub struct App {
     pub(crate) rule_editor: bool,
     /// The draft dialog's import door is open: the paste field shows.
     pub(crate) preset_import_open: bool,
+    /// The manager's Quick Starters collapsible is open.
+    pub(crate) preset_starters_open: bool,
     /// A preset write is in flight.
     preset_committing: bool,
     /// The attach dialog: the config it attaches a preset to. `None` when it
@@ -2314,6 +2449,7 @@ impl App {
             started_at: HashMap::new(),
             preset_names: HashMap::new(),
             presets: Vec::new(),
+            global_preset_id: GLOBAL_PRESET_BYPASS_LAN_ID.to_owned(),
             rule_sets: Vec::new(),
             inspector_closed: HashSet::new(),
             inspector_more: false,
@@ -2386,6 +2522,7 @@ impl App {
             presets_open: false,
             rule_editor: false,
             preset_import_open: false,
+            preset_starters_open: false,
             preset_committing: false,
             attaching: None,
             moving: None,
@@ -2642,7 +2779,46 @@ impl App {
         self.row_action(id, verb);
     }
 
+    /// Fails fast before sending `Job::Start` when a chain row's effective
+    /// routing preset contains a `direct` rule, because DIRECT would bypass
+    /// downstream chain hops.
+    fn chain_direct_refusal(&self, config: &ProxyConfig) -> Option<String> {
+        if !is_chain_protocol(&config.protocol) {
+            return None;
+        }
+        let effective_id = config
+            .preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(self.global_preset_id.trim());
+        if effective_id == GLOBAL_PRESET_PROXY_ALL_ID {
+            return None;
+        }
+        let has_direct = if effective_id == GLOBAL_PRESET_BYPASS_LAN_ID {
+            true
+        } else {
+            self.presets
+                .iter()
+                .find(|preset| preset.id == effective_id)
+                .and_then(|preset| preset.rules().ok())
+                .is_some_and(|rules| rules_contain_direct(&rules))
+        };
+        has_direct.then(|| tf!("notice.chain.bypass-lan", name = config.name))
+    }
+
     fn start(&mut self, config: ProxyConfig) {
+        if let Some(words) = self.chain_direct_refusal(&config) {
+            self.notice = Some(Notice::Error(words.clone()));
+            self.toast(ToastSpec::error(words).action(
+                "toast-change-preset",
+                t!("verb.routing-preset.name"),
+                ToastRun::Open {
+                    surface: "preset-attach",
+                },
+            ));
+            return;
+        }
         let generation = self.next_generation(&config.id);
         // `start_one` is `#[cfg(any(test, feature = "test-support"))]` in core;
         // the interface always takes the confirmed entry point.
@@ -3175,6 +3351,7 @@ impl App {
             "endpoint" => self.open_editor(forms::EditorKind::Endpoint, tx),
             "config" => self.open_editor(forms::EditorKind::Config, tx),
             "subscriptions" => self.open_subscriptions(None, tx),
+            "preset-attach" => self.attach_preset_to_selection(),
             _ => {}
         }
     }
@@ -3656,9 +3833,17 @@ impl App {
     }
 }
 
+/// Whether any rule in `rules` routes traffic `direct`.
+fn rules_contain_direct(rules: &[serde_json::Value]) -> bool {
+    rules.iter().any(|rule| {
+        rule.get("action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("direct"))
+    })
+}
+
 /// Routing presets: the manager from the nav, the preset and rule editors
-/// over it, and the attach picker from a config. Presets are kept and shown;
-/// the engine does not apply their rules yet, and every surface here says so.
+/// over it, and the attach picker from a config.
 impl App {
     /// Takes the presets a reply brought: the list, and the names by id that
     /// the route line and the search index read, derived together so the two
@@ -3674,6 +3859,48 @@ impl App {
     /// The name of the preset with `id`, if it is still in the library.
     pub fn preset_name(&self, id: &str) -> Option<&str> {
         self.preset_names.get(id).map(String::as_str)
+    }
+
+    /// Human-readable name for any preset id: built-in default, custom preset,
+    /// or the raw id as fallback.
+    pub fn preset_display_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == GLOBAL_PRESET_BYPASS_LAN_ID {
+            t!("preset.bypass-lan.title")
+        } else if id == GLOBAL_PRESET_PROXY_ALL_ID {
+            t!("inspector.preset.proxy-all")
+        } else {
+            self.preset_name(id).unwrap_or(id)
+        }
+    }
+
+    /// Persists a new global default routing preset.
+    pub fn set_global_preset(&mut self, id: String) {
+        if self.global_preset_id == id {
+            return;
+        }
+        self.send(Job::SetGlobalPreset { id });
+    }
+
+    /// Creates a custom preset from a built-in starter template in one click,
+    /// skipping if a preset with the same name already exists.
+    pub fn add_starter_preset(&mut self, template: &'static StarterTemplate) {
+        let name = forms::preset::starter_name(template.id);
+        if self.presets.iter().any(|preset| preset.name == name) {
+            self.notice = Some(Notice::Info(tf!(
+                "notice.preset.starter-exists",
+                name = name
+            )));
+            return;
+        }
+        self.send(Job::AddPreset {
+            name: name.to_owned(),
+            rules: starter_preset_rules(template),
+        });
+    }
+
+    /// Fills the open new-preset draft from a built-in starter template.
+    pub fn fill_preset_from_starter(&mut self, template: &'static StarterTemplate) {
+        self.preset_form.apply_starter(template);
     }
 
     /// How many configs in the library use preset `id`.
@@ -4212,6 +4439,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 history,
                 logs,
                 presets,
+                global_preset_id,
                 rule_sets,
                 settings,
                 now,
@@ -4258,6 +4486,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.take_settings(settings);
             app.density = app.settings.density;
             app.set_presets(presets);
+            app.global_preset_id = global_preset_id;
             app.rule_sets = rule_sets;
             app.now = Some(now);
             // Once a reply has brought a row, an empty library is one the
@@ -4426,14 +4655,30 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             // A start that lands is the mark's colour and nothing louder: no
             // toast on success. A refusal speaks once, and stays to be read.
             if let (Err(error), Some(row)) = (&result, app.row(&id).cloned()) {
-                let spec = start_failure(&row, error, next_port);
-                notify::consider(
-                    app,
-                    notify::Event::FailedConfig,
-                    spec.message.clone(),
-                    _tx.window_visible(),
-                );
-                app.toast(spec);
+                if let EngineError::BadPreset { detail, .. } = error {
+                    let words = detail.clone();
+                    app.notice = Some(Notice::Error(tf!(
+                        "notice.row.error",
+                        name = name,
+                        error = words
+                    )));
+                    app.toast(ToastSpec::error(words).action(
+                        "toast-change-preset",
+                        t!("verb.routing-preset.name"),
+                        ToastRun::Open {
+                            surface: "preset-attach",
+                        },
+                    ));
+                } else {
+                    let spec = start_failure(&row, error, next_port);
+                    notify::consider(
+                        app,
+                        notify::Event::FailedConfig,
+                        spec.message.clone(),
+                        _tx.window_visible(),
+                    );
+                    app.toast(spec);
+                }
             }
             set_running(app, &id, running);
             app.sync();
@@ -4865,7 +5110,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         Some(id) => tf!(
                             "notice.preset.attached",
                             name = name,
-                            preset = app.preset_name(id).unwrap_or(id)
+                            preset = app.preset_display_name(id)
                         ),
                         None => tf!("notice.preset.detached", name = name),
                     };
@@ -4881,6 +5126,30 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                     )));
                 }
             }
+            true
+        }
+        Msg::GlobalPresetSaved { id, result } => {
+            match result {
+                Ok(saved_id) => {
+                    app.global_preset_id = saved_id;
+                    let label = app.preset_display_name(&app.global_preset_id).to_owned();
+                    let words = tf!("form.preset.global.updated", name = label);
+                    app.notice = Some(Notice::Info(words.clone()));
+                    app.toast(ToastSpec::success(words));
+                }
+                Err(error) => {
+                    let words = store_words(&error);
+                    app.notice = Some(Notice::Error(tf!(
+                        "form.preset.global.set-failed",
+                        error = trim_sentence(&words)
+                    )));
+                    app.toast(ToastSpec::error(tf!(
+                        "form.preset.global.set-failed",
+                        error = trim_sentence(&words)
+                    )));
+                }
+            }
+            let _ = id;
             true
         }
         Msg::HealthCleared { error } => {

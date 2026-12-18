@@ -6,15 +6,24 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ### Added
 
+- Routing presets are applied. A config's rules now reach mihomo: its own preset if it has one, else the global default. Two global defaults ship: `Bypass LAN & localhost` sends local addresses direct and everything else through the config's proxy, and `Proxy all` sends everything through the proxy. Five one-click starters cover AI and dev tools, streaming, social, local network and tracker blocking, and the New preset dialog fills a draft from any of them in one click. A config can also override the default from its right-click menu or the inspector. A multi-hop chain refuses a preset with direct rules and says to use `Proxy all`, because a direct rule would skip the chain's later hops.
 - Subscription URLs and the release feed can be `https://`. The fetch transport speaks TLS, and every guard it had is unchanged: redirects are followed by hand with the policy checked at every hop, the body stays capped, and the address dialled is the one the policy validated.
+- The row menu acts on the whole selection when the right-clicked row is part of one, and gains `Test`, `Edit` and `Delete`.
 - If the last exit was not clean, the next launch says so once, naming how many configs were still marked serving.
 - Configs that are serving are re-tested every 60 seconds while the window shows, so their health figures stay current without a press. Rows on a crashed shard are skipped.
 - A panic writes a crash report into the app-data folder before the app goes down.
 - The config dialog guides each protocol's fields again: constrained choices for network, TLS and transport, per-protocol blocks with their fields, WireGuard and AmneziaWG key generation and UUID generation, the chain hop picker validating hops exactly as the store does, and a help line on every field. The Advanced JSON editor stays beside it, and edits in either fold into the other.
 - The row menu gains `Move to group`, also in the command palette. Choosing the group the row is already in changes nothing.
+- The window, the taskbar and the tray carry the app icon.
 
 ### Changed
 
+- The top bar repeats nothing: the window title and the library count are gone from it, and the one count it shows is how many configs the current view holds. `Start` or `Stop` sits with the bar's actions and follows the selection; the filter row shows `Clear` only while a filter is active.
+- The Endpoint column shows the address, host first. Endpoints sort numerically, and the Health and Traffic headers sort by their live figures.
+- Each config's state is a round dot: bright while serving, dim while stopped, a spinner while starting, red when failed.
+- The Traffic column names its figures `TX` and `RX`, and a stopped row shows its zeros.
+- The source strip shows a quota bar with its figures.
+- A confirm that acts on four or more configs states the count instead of listing every name.
 - The window's own copy now comes from one catalogue, so other languages can follow as data. This release ships English only. The English wording is unchanged, except two command tooltips where the shortcut now renders as a keycap instead of a sentence. Some library-formatting helpers in core still hold their words directly.
 - The window remembers its size and place between launches. It is saved once it holds still, never while maximised, and comes back clamped to the display.
 - A data folder that refuses a write raises one standing banner naming the folder, until a write succeeds.
@@ -24,6 +33,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 
 ### Fixed
 
+- Share links import with every alias they carry: a VMess link's header type, insecure flag and transport, a VLESS link's packet encoding, WebSocket early data, certificate pinning and Snell fields all reach mihomo, and tracking parameters a link carries no longer stop a config from starting. OpenVPN and AmneziaWG files import and start.
 - The search field's clear button empties the search immediately; it was drawn but did nothing.
 - The subscriptions manager keeps what you typed when you close and reopen it; only pasting an address starts the form over.
 
@@ -41,7 +51,6 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed sidecar digests.
 - The three engines (sing-box, the AmneziaWG fork of it, and Xray) are replaced by one, mihomo. Every protocol they served is still served, and Mieru and TrustTunnel are served too. The engine files in the release ZIP go from about 81 MB to about 22 MB. On first start after the upgrade, ManyProxy closes any engine process the previous version left running, and the three old executables can be deleted.
 - Chains no longer reserve a bridge port behind each hop. A chain is one config with one endpoint.
-- Routing presets can still be imported, edited and attached, but their rules are not applied yet: every config uses its own connection. The preset manager and the attach dialog say so. Making presets apply is planned.
 - VLESS configs that use `encryption` connect much less often than before. Import and start still work; expect most connection attempts through such a config to fail.
 - A config of the custom-config kind, which held a hand-written sing-box or Xray config, is accepted by ManyProxy but fails the engine's config check: mihomo does not read that format. The config stays in the library and can be deleted or exported.
 - The library now builds against the same version of the Windows API bindings as the engine's dependencies, so a dependency update can no longer leave the two out of step.

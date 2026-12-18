@@ -7,19 +7,25 @@
 //! carries `autofocus`, so the keyboard lands there and never on Start, Delete
 //! or Clear.
 
+use manyproxy_core::preset::{
+    builtin_starter_templates, GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID,
+};
 use manyproxy_core::{lan_confirm_description, lan_confirm_text, ColumnLayout, LAN_CONFIRM_TITLE};
-use rune::{col, row, text, El, Tx};
+use rune::{col, el, row, text, El, Tx};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
-    Kit,
+    Badge, Button, ButtonVariant, Checkbox, Collapsible, ControlSize, Dialog, Divider, IconButton,
+    IconButtonVariant, Kit,
 };
 
 use crate::dialog::{
     confirm_footer, dialog_field, field_control, labelled_input, labelled_textarea, named,
 };
-use crate::forms::preset::not_applied_note;
-use crate::forms::preset::{row_detail, rule_set_detail, rule_summary};
+use crate::forms::preset::{
+    row_detail, rule_set_detail, rule_summary, starter_chip_label, starter_domains_preview,
+    starter_name, starter_summary, starter_target_label,
+};
 use crate::lifetime;
+use crate::palette;
 use crate::t;
 use crate::tf;
 use crate::tpf;
@@ -478,32 +484,21 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// rest there is nothing to commit, so the footer holds one Close. The body
 /// scrolls inside; the footer stays pinned.
 ///
-/// Routing presets are kept and shown; the engine does not apply their rules
-/// until a later task. The note says so, and it is the first thing in the
-/// dialog: a user who is about to write a preset reads it first.
+/// Routing presets manager: global default selector, custom presets list,
+/// collapsible one-click starters, and a compact two-line guide.
 fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
-    // The manager is creation-free: the list, its note and Close. A draft
-    // being composed opens its own dialog over the manager, the rule editor's
-    // way, so the add flow never crowds the list.
-    let footer = crate::dialog::sheet_footer(kit, "presets", "preset-close", |app: &mut App| {
-        app.close_presets()
-    });
+    // The manager is creation-free: the global default, custom presets,
+    // starters, and inline guide. A draft being composed opens its own dialog
+    // over the manager so the add flow never crowds the list. The header `×`
+    // and Escape close it, so no second Close button crowds the scroll body.
     let body = preset_list(app, kit)
         .key("preset-scroll")
         .w_full()
-        // The list scrolls inside and the footer stays pinned under it, as
-        // the manager's body always did.
         .grow(1.0)
         .min_h(0.0)
         .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
         .scroll(Default::default());
-    let body = col()
-        .key("preset-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(body)
-        .child(footer);
     dialog(
         Dialog::new("presets-dialog", t!("nav.presets"))
             .open(true)
@@ -522,124 +517,438 @@ fn presets(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     }
 }
 
-/// The preset manager's body: the note, then every preset with its rule count
-/// and what is attached. Creation lives in the draft dialog the New preset
-/// button opens; the manager is the list.
-fn preset_list(app: &App, kit: &'static Kit) -> El {
-    let mut list = col()
-        .key("preset-content")
+/// A selectable option card for the Global Default section: uses `tones.wash`
+/// and a 3×14pt `tones.rim` leading rail when selected (never `bg_accent`).
+fn global_default_card(
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    selected: bool,
+    preset_id: &'static str,
+    kit: &Kit,
+) -> El {
+    let tones = palette::tones(kit.dark);
+    let active_badge = selected.then(|| {
+        Badge::new(t!("form.preset.global.active"))
+            .variant(rune_kit::BadgeVariant::Neutral)
+            .build(kit)
+            .key("preset-global-active-badge")
+    });
+    let mut head = row()
+        .key("preset-global-card-head")
         .w_full()
-        .gap(12.0)
+        .gap(8.0)
+        .center_y()
         .child(
-            text(not_applied_note())
-                .key("preset-not-applied-note")
-                .role("status")
-                .font(kit.ty.ui)
+            text(title)
+                .key("preset-global-card-title")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(badge) = active_badge {
+        head = head.child(badge);
+    }
+    let content = col()
+        .key("preset-global-card-body")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(head)
+        .child(
+            text(description)
+                .key("preset-global-card-desc")
+                .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
-        )
-        .child(
-            col().key("preset-list").w_full().gap(8.0).child(
-                row()
-                    .key("preset-list-head")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(t!("form.preset.list.title"))
-                            .key("preset-list-title")
-                            .font(kit.ty.small_medium)
-                            .color(kit.c.text_muted)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(
-                        Button::new(t!("form.preset.new"))
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
-                            .build(kit)
-                            .key("preset-new"),
-                    ),
-            ),
         );
+    let mut rail_slot = row()
+        .key("preset-global-rail-slot")
+        .w(3.0)
+        .shrink()
+        .center_y()
+        .a11y_hidden();
+    if selected {
+        rail_slot = rail_slot.child(
+            el().key("active-rail")
+                .size(3.0, 14.0)
+                .radius(1.5)
+                .fill(tones.rim)
+                .instant_changes(),
+        );
+    }
+    let mut card = row()
+        .key(key)
+        .role("radio")
+        .label(title)
+        .description(description)
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .gap(9.0)
+        .px(12.0)
+        .py(8.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .border(
+            1.0,
+            if selected {
+                tones.rim
+            } else {
+                kit.c.border_muted
+            },
+        )
+        .on_press(move |app: &mut App| {
+            app.set_global_preset(preset_id.to_owned());
+        });
+    if selected {
+        card = card.fill(tones.wash);
+    }
+    card.child(rail_slot).child(content)
+}
+
+/// The preset manager's body: global default selector, custom presets list
+/// with collapsible one-click starters, and a compact two-line guide.
+fn preset_list(app: &App, kit: &'static Kit) -> El {
+    let global_section = col()
+        .key("preset-global-section")
+        .w_full()
+        .gap(8.0)
+        .child(
+            col()
+                .key("preset-global-head")
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(t!("form.preset.global.section"))
+                        .key("preset-global-title")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_muted),
+                )
+                .child(
+                    text(t!("form.preset.global.guide"))
+                        .key("preset-global-guide")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(global_default_card(
+            "preset-global-bypass",
+            t!("preset.bypass-lan.title"),
+            t!("preset.bypass-lan.description"),
+            app.global_preset_id == GLOBAL_PRESET_BYPASS_LAN_ID,
+            GLOBAL_PRESET_BYPASS_LAN_ID,
+            kit,
+        ))
+        .child(global_default_card(
+            "preset-global-proxy-all",
+            t!("form.preset.global.proxy-all.title"),
+            t!("form.preset.global.proxy-all.description"),
+            app.global_preset_id == GLOBAL_PRESET_PROXY_ALL_ID,
+            GLOBAL_PRESET_PROXY_ALL_ID,
+            kit,
+        ));
+
+    let global_section = if app.global_preset_id != GLOBAL_PRESET_BYPASS_LAN_ID
+        && app.global_preset_id != GLOBAL_PRESET_PROXY_ALL_ID
+    {
+        let active_name = app.preset_display_name(&app.global_preset_id);
+        global_section.child(
+            row()
+                .key("preset-global-custom")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .px(10.0)
+                .py(6.0)
+                .radius(kit.radius.md)
+                .fill(palette::tones(kit.dark).wash)
+                .child(
+                    text(tf!("form.preset.global.custom-note", name = active_name))
+                        .key("preset-global-custom-note")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new(t!("form.preset.global.reset"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|app: &mut App| {
+                            app.set_global_preset(GLOBAL_PRESET_BYPASS_LAN_ID.to_owned())
+                        })
+                        .build(kit)
+                        .key("preset-global-reset"),
+                ),
+        )
+    } else {
+        global_section
+    };
+
+    let mut custom_col = col().key("preset-list").w_full().gap(8.0);
     if app.presets.is_empty() {
-        return list.child(
+        custom_col = custom_col.child(
             text(t!("form.preset.list.empty"))
                 .key("preset-list-empty")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
         );
-    }
-    let editing = app
-        .preset_form
-        .baseline
-        .as_ref()
-        .map(|preset| preset.id.as_str());
-    for preset in &app.presets {
-        let detail = row_detail(preset, app.preset_attachments(&preset.id));
-        let edit = preset.clone();
-        let remove = preset.id.clone();
-        list = list.child(
-            col()
-                .key(format!("preset-row-{}", preset.id))
+    } else {
+        let editing = app
+            .preset_form
+            .baseline
+            .as_ref()
+            .map(|preset| preset.id.as_str());
+        for (idx, preset) in app.presets.iter().enumerate() {
+            let detail = row_detail(preset, app.preset_attachments(&preset.id));
+            let is_global = app.global_preset_id == preset.id;
+            let edit = preset.clone();
+            let remove = preset.id.clone();
+            let set_global_id = preset.id.clone();
+            if idx > 0 {
+                custom_col = custom_col.child(
+                    Divider::horizontal()
+                        .build(kit)
+                        .key(format!("preset-row-divider-{idx}")),
+                );
+            }
+            let mut head = row()
+                .key("preset-row-head")
                 .w_full()
-                .gap(2.0)
+                .gap(8.0)
+                .center_y()
                 .child(
-                    row()
-                        .key("preset-row-head")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
+                    text(preset.name.clone())
+                        .key("preset-row-name")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if is_global {
+                head = head.child(
+                    Badge::new(t!("form.preset.global.badge"))
+                        .variant(rune_kit::BadgeVariant::Neutral)
+                        .build(kit)
+                        .key(format!("preset-global-badge-{}", preset.id)),
+                );
+            }
+            if !is_global {
+                head = head.child(
+                    Button::new(t!("form.preset.global.set"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(t!("form.preset.global.set-help"))
+                        .on_press(move |app: &mut App| app.set_global_preset(set_global_id.clone()))
+                        .build(kit)
+                        .key(format!("preset-set-global-{}", preset.id)),
+                );
+            }
+            head = head
+                .child(
+                    Button::new(t!("dialog.edit"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .expanded(editing == Some(preset.id.as_str()))
+                        // A locked preset's rules are not edited: the
+                        // button says why instead of refusing a press.
+                        .disabled(preset.locked)
+                        .help(if preset.locked {
+                            t!("form.preset.locked-help")
+                        } else {
+                            t!("form.preset.edit-help")
+                        })
+                        .on_press_tx(move |app: &mut App, tx: &mut Tx| app.edit_preset(&edit, tx))
+                        .build(kit)
+                        .key(format!("preset-edit-{}", preset.id)),
+                )
+                .child(
+                    Button::new(t!("dialog.remove"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |app: &mut App| app.remove_preset(&remove))
+                        .build(kit)
+                        .key(format!("preset-remove-{}", preset.id)),
+                );
+            custom_col = custom_col.child(
+                col()
+                    .key(format!("preset-row-{}", preset.id))
+                    .w_full()
+                    .gap(2.0)
+                    .child(head)
+                    .child(
+                        text(detail)
+                            .key("preset-row-detail")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    let your_presets = col()
+        .key("preset-your-section")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .key("preset-list-head")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(t!("form.preset.list.title"))
+                        .key("preset-list-title")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new(t!("form.preset.starters"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .expanded(app.preset_starters_open)
+                        .on_press(|app: &mut App| {
+                            app.preset_starters_open = !app.preset_starters_open
+                        })
+                        .build(kit)
+                        .key("preset-starters-toggle"),
+                )
+                .child(
+                    Button::new(t!("form.preset.new"))
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
+                        .build(kit)
+                        .key("preset-new"),
+                ),
+        )
+        .child(custom_col);
+
+    let mut starters = Collapsible::new(t!("form.preset.starters"), app.preset_starters_open)
+        .arrow_always()
+        .on_toggle(|app: &mut App| app.preset_starters_open = !app.preset_starters_open)
+        .child(
+            text(t!("form.preset.starter.guide"))
+                .key("preset-starters-guide")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+    for template in builtin_starter_templates() {
+        let name = starter_name(template.id);
+        let exists = app.presets.iter().any(|preset| preset.name == name);
+        let domains = starter_domains_preview(template);
+        starters = starters.child(
+            row()
+                .key(format!("preset-starter-row-{}", template.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .key("preset-starter-info")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
                         .child(
-                            text(preset.name.clone())
-                                .key("preset-row-name")
-                                .font(kit.ty.ui_medium)
-                                .color(kit.c.text_base)
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
+                            row()
+                                .key("preset-starter-head")
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(name)
+                                        .key("preset-starter-name")
+                                        .font(kit.ty.ui_medium)
+                                        .color(kit.c.text_base)
+                                        .truncate(),
+                                )
+                                .child(
+                                    Badge::new(starter_target_label(template.target))
+                                        .variant(rune_kit::BadgeVariant::Subtle)
+                                        .build(kit)
+                                        .key(format!("preset-starter-target-{}", template.id)),
+                                ),
+                        )
+                        .child(
+                            text(starter_summary(template.id))
+                                .key("preset-starter-summary")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
                                 .truncate(),
                         )
                         .child(
-                            Button::new(t!("dialog.edit"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .expanded(editing == Some(preset.id.as_str()))
-                                // A locked preset's rules are not edited: the
-                                // button says why instead of refusing a press.
-                                .disabled(preset.locked)
-                                .help(if preset.locked {
-                                    t!("form.preset.locked-help")
-                                } else {
-                                    t!("form.preset.edit-help")
-                                })
-                                .on_press_tx(move |app: &mut App, tx: &mut Tx| {
-                                    app.edit_preset(&edit, tx)
-                                })
-                                .build(kit)
-                                .key(format!("preset-edit-{}", preset.id)),
-                        )
-                        .child(
-                            Button::new(t!("dialog.remove"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |app: &mut App| app.remove_preset(&remove))
-                                .build(kit)
-                                .key(format!("preset-remove-{}", preset.id)),
+                            text(domains)
+                                .key("preset-starter-domains")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
+                                .truncate(),
                         ),
                 )
                 .child(
-                    text(detail)
-                        .key("preset-row-detail")
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .truncate(),
+                    Button::new(if exists {
+                        t!("form.preset.starter.added")
+                    } else {
+                        t!("form.preset.starter.add")
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(exists)
+                    .on_press(move |app: &mut App| app.add_starter_preset(template))
+                    .build(kit)
+                    .key(format!("preset-starter-add-{}", template.id)),
                 ),
         );
     }
-    list
+
+    let guide = col()
+        .key("preset-guide")
+        .w_full()
+        .gap(4.0)
+        .child(Divider::horizontal().build(kit).key("preset-guide-divider"))
+        .child(
+            text(t!("form.preset.starters.guide"))
+                .key("preset-guide-rules")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(t!("form.preset.starters.tip"))
+                .key("preset-guide-tip")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+
+    col()
+        .key("preset-content")
+        .w_full()
+        .gap(12.0)
+        .child(global_section)
+        .child(
+            Divider::horizontal()
+                .build(kit)
+                .key("preset-global-divider"),
+        )
+        .child(your_presets)
+        .child(starters.build(kit).key("preset-starters"))
+        .child(guide)
 }
 
 /// The draft dialog, over the manager: the preset being added or edited, with
@@ -715,7 +1024,11 @@ fn preset_draft(app: &App, kit: &'static Kit) -> El {
                     .on_change(|app: &mut App, _| app.preset_form.touch())
                     .build(kit),
             ),
-        ))
+        ));
+    if form.baseline.is_none() {
+        draft = draft.child(preset_draft_starters(kit));
+    }
+    draft = draft
         .child(preset_rules(app, kit))
         .child(Divider::horizontal().build(kit).key("preset-rules-divider"))
         .child(preset_import(app, kit));
@@ -729,7 +1042,47 @@ fn preset_draft(app: &App, kit: &'static Kit) -> El {
                 .wrap(),
         );
     }
-    draft.child(preset_rule_sets(app, kit))
+    let rule_set_refs = form.rule_set_refs();
+    if !rule_set_refs.is_empty() || !app.rule_sets.is_empty() {
+        draft = draft.child(preset_rule_sets(app, kit));
+    }
+    draft
+}
+
+/// Quick-fill chips for a brand-new preset: one click populates Name (when
+/// blank) and Rules from a built-in starter template. Wraps cleanly inside
+/// the 560pt dialog width.
+fn preset_draft_starters(kit: &Kit) -> El {
+    let mut grid = col().key("preset-draft-starter-chips").w_full().gap(6.0);
+    let templates = builtin_starter_templates();
+    for (row_idx, pair) in templates.chunks(3).enumerate() {
+        let mut line = row()
+            .key(format!("preset-draft-starter-row-{row_idx}"))
+            .w_full()
+            .gap(6.0);
+        for template in pair {
+            line = line.child(
+                Button::new(starter_chip_label(template.id))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |app: &mut App| app.fill_preset_from_starter(template))
+                    .build(kit)
+                    .key(format!("preset-draft-starter-{}", template.id)),
+            );
+        }
+        grid = grid.child(line);
+    }
+    col()
+        .key("preset-draft-starters")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(t!("form.preset.starter.fill-label"))
+                .key("preset-draft-starters-label")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        )
+        .child(grid)
 }
 
 /// The import door: a disclosure that holds the paste field and its Add its
@@ -782,30 +1135,44 @@ fn preset_import(app: &App, kit: &'static Kit) -> El {
 
 /// The draft's rules: one row each, with Edit and Delete, and Add rule.
 fn preset_rules(app: &App, kit: &'static Kit) -> El {
-    let mut list = col().key("preset-rules").w_full().gap(8.0).child(
-        row()
-            .key("preset-rules-head")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(crate::forms::import::counted(
-                    app.preset_form.rules.len(),
-                    "rule",
-                    "rules",
-                ))
-                .key("preset-rules-title")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_muted),
-            )
-            .child(
-                Button::new(t!("form.preset.add-rule"))
-                    .control_size(ControlSize::Small)
-                    .on_press(|app: &mut App| app.open_rule_editor(None))
-                    .build(kit)
-                    .key("preset-rule-add"),
-            ),
-    );
+    let mut list = col()
+        .key("preset-rules")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(t!("form.preset.rules-guide"))
+                .key("preset-rules-guide")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("preset-rules-head")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(crate::forms::import::counted(
+                        app.preset_form.rules.len(),
+                        "rule",
+                        "rules",
+                    ))
+                    .key("preset-rules-title")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    Button::new(t!("form.preset.add-rule"))
+                        .control_size(ControlSize::Small)
+                        .on_press(|app: &mut App| app.open_rule_editor(None))
+                        .build(kit)
+                        .key("preset-rule-add"),
+                ),
+        );
     if let Some((_, words)) = app
         .preset_form
         .live_error()
@@ -997,33 +1364,84 @@ fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     );
 }
 
-/// The attach picker, from a config: the note, then one row per preset with
-/// Attach, or Detach on the one the config already uses. With no preset in
-/// the library it says where presets come from. The list scrolls inside the
-/// kit's standard panel, as the manager's does: a `.fit()` panel cannot size
-/// itself to a scroll's content, and three presets overran it.
+/// The attach picker, from a config: a 1-line guide, the built-in Proxy all
+/// (no bypass) choice so chain configs can opt out in one click even with zero
+/// custom presets, then one row per custom preset with Attach or Detach.
 fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     let Some(config) = app.attaching.as_deref().and_then(|id| app.row(id)) else {
         return;
     };
-    let mut list = col().key("preset-attach-list").w_full().gap(12.0).child(
-        text(not_applied_note())
-            .key("preset-not-applied-note")
-            .role("status")
-            .font(kit.ty.ui)
-            .color(kit.c.text_muted)
-            .wrap(),
-    );
+    let proxy_all_attached = config.preset_id.as_deref() == Some(GLOBAL_PRESET_PROXY_ALL_ID);
+    let mut list = col()
+        .key("preset-attach-list")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(t!("form.preset.attach.guide"))
+                .key("preset-attach-guide")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("preset-attach-proxy-all")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .key("preset-attach-proxy-all-info")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(t!("inspector.preset.proxy-all"))
+                                .key("preset-attach-name")
+                                .font(kit.ty.ui_medium)
+                                .color(kit.c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(t!("form.preset.global.proxy-all.description"))
+                                .key("preset-attach-proxy-all-desc")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(if proxy_all_attached {
+                    Button::new(t!("form.preset.detach"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|app: &mut App| app.attach_preset(None))
+                        .build(kit)
+                        .key("preset-detach")
+                } else {
+                    Button::new(t!("form.preset.attach"))
+                        .control_size(ControlSize::Small)
+                        .on_press(|app: &mut App| {
+                            app.attach_preset(Some(GLOBAL_PRESET_PROXY_ALL_ID.to_owned()))
+                        })
+                        .build(kit)
+                        .key("preset-attach-proxy-all-btn")
+                }),
+        );
     if app.presets.is_empty() {
         list = list.child(
             text(t!("form.preset.attach.empty"))
                 .key("preset-attach-empty")
-                .font(kit.ty.ui)
+                .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
         );
     }
-    let mut rows = col().key("preset-attach-rows").w_full().gap(8.0);
+    let mut rows = col().key("preset-attach-rows").w_full().gap(8.0).child(
+        Divider::horizontal()
+            .build(kit)
+            .key("preset-attach-divider"),
+    );
     for preset in &app.presets {
         let attached = config.preset_id.as_deref() == Some(preset.id.as_str());
         let id = preset.id.clone();

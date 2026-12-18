@@ -3,16 +3,19 @@
 //! the words the manager and the attach dialog say.
 //!
 //! Belongs: the draft, the fold that turns a rule draft into the rule it
-//! stores, the rule sets a preset references, and the note that the engine
-//! does not apply a preset's rules yet. Not here: the store write, which the
-//! worker makes (`crate::lib`), the dialog's layout (`crate::sheet`), or the
-//! rule editor's body (`crate::forms::rules`).
+//! stores, the rule sets a preset references, and the words the manager and
+//! the attach dialog say. Not here: the store write, which the worker makes
+//! (`crate::lib`), the dialog's layout (`crate::sheet`), or the rule editor's
+//! body (`crate::forms::rules`).
 //!
 //! A rule is kept as core keeps it, a JSON object, so the store's own
 //! validator is the one judge of a rule and the editor never holds a second
 //! shape of it.
 
-use manyproxy_core::preset::{rule_attribute_tabs, set_rule_action, validate_preset_rules};
+use manyproxy_core::preset::{
+    rule_attribute_tabs, set_rule_action, starter_preset_rules, validate_preset_rules,
+    PresetTarget, StarterTemplate,
+};
 use manyproxy_core::{RoutePreset, RuleSetRow};
 use rune::TextEdit;
 use rune::Tx;
@@ -24,15 +27,64 @@ use crate::tf;
 use crate::tk;
 use crate::tpf;
 
-/// The note every preset surface carries: what the engine does with a
-/// preset's rules today, which is nothing. It goes when the engine applies
-/// them.
-pub fn not_applied_note() -> &'static str {
-    t!("preset.not-applied-note")
-}
-
 /// The rule sets a preset references live under this heading.
 pub const RULE_SETS_TITLE: &str = "Rule sets";
+
+pub fn starter_chip_label(id: &str) -> &'static str {
+    match id {
+        "ai-dev" => t!("form.preset.starter.chip.ai-dev"),
+        "streaming" => t!("form.preset.starter.chip.streaming"),
+        "social" => t!("form.preset.starter.chip.social"),
+        "lan-bypass" => t!("form.preset.starter.chip.lan-bypass"),
+        "block-ads-trackers" => t!("form.preset.starter.chip.block-ads-trackers"),
+        _ => t!("form.preset.starters"),
+    }
+}
+
+pub fn starter_name(id: &str) -> &'static str {
+    match id {
+        "ai-dev" => t!("preset.starter.ai-dev"),
+        "streaming" => t!("preset.starter.streaming"),
+        "social" => t!("preset.starter.social"),
+        "lan-bypass" => t!("preset.starter.lan-bypass"),
+        "block-ads-trackers" => t!("preset.starter.block-ads-trackers"),
+        _ => t!("form.preset.starters"),
+    }
+}
+
+pub fn starter_summary(id: &str) -> &'static str {
+    match id {
+        "ai-dev" => t!("preset.starter.summary.ai-dev"),
+        "streaming" => t!("preset.starter.summary.streaming"),
+        "social" => t!("preset.starter.summary.social"),
+        "lan-bypass" => t!("preset.starter.summary.lan-bypass"),
+        "block-ads-trackers" => t!("preset.starter.summary.block-ads-trackers"),
+        _ => "",
+    }
+}
+
+pub fn starter_target_label(target: PresetTarget) -> &'static str {
+    match target {
+        PresetTarget::Proxy => t!("preset.target.proxy"),
+        PresetTarget::Direct => t!("preset.target.direct"),
+        PresetTarget::Reject => t!("preset.target.reject"),
+    }
+}
+
+pub fn starter_domains_preview(template: &StarterTemplate) -> String {
+    let preview = template
+        .domains
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if template.domains.len() > 3 {
+        tf!("preset.starter.domains", domains = preview)
+    } else {
+        preview
+    }
+}
 
 /// The attribute keys the rule editor offers on each tab, each with the
 /// shape its value takes. The tabs themselves are core's
@@ -316,6 +368,17 @@ impl PresetForm {
             }
             Err(error) => Err(rule_error_words(&error.message)),
         }
+    }
+
+    /// Fills the draft from a built-in starter template: sets the name when
+    /// blank and replaces the rules with the starter's validated rules.
+    pub fn apply_starter(&mut self, template: &StarterTemplate) {
+        if self.effective_name().is_empty() {
+            self.name
+                .replace_text(crate::forms::preset::starter_name(template.id));
+        }
+        self.rules = starter_preset_rules(template);
+        self.touch();
     }
 
     /// The draft's element key: one per preset, and one for a new preset.

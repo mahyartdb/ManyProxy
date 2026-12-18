@@ -1,7 +1,7 @@
-//! Routing presets, end to end: the manager from the nav, the rule editor
-//! over it, the attach picker from a config, and the one truth every surface
-//! here must say: a preset's rules are kept and shown, and the engine does not
-//! apply them yet.
+//! Routing presets, end to end: the manager from the nav, global default
+//! persistence + engine sync, one-click starter templates, the rule editor
+//! over the manager, the attach picker from a config, and chain safety refusal
+//! when a direct-emitting preset applies.
 //!
 //! The old interface kept its preset tests in `tests/filters.rs`,
 //! `tests/nav.rs`, `tests/engine.rs` and `tests/library.rs`; the old
@@ -11,6 +11,9 @@
 
 use std::sync::mpsc;
 
+use manyproxy_core::preset::{
+    builtin_starter_templates, GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID,
+};
 use manyproxy_core::{NewConfig, RoutePreset, Secret, Store};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -202,16 +205,17 @@ fn routing_presets_utility_opens_the_presets_sheet() {
         element(&h.rt, "presets-dialog-dialog").label.as_deref(),
         Some("Routing presets")
     );
-    // The manager's footer: one Close at rest, and the commit when a draft
-    // is composed.
-    assert_eq!(
-        element(&h.rt, "preset-close").label.as_deref(),
-        Some("Close")
-    );
+    // The header close and Escape dismiss the manager, so no duplicate Close
+    // button crowds the scrollable body.
+    assert!(!built(&h.rt, "preset-close"), "no duplicate Close footer");
     assert!(!built(&h.rt, "preset-commit"), "nothing to commit at rest");
-    assert_eq!(
-        words_under(&h.rt, "preset-not-applied-note"),
-        crate::forms::preset::not_applied_note()
+    assert!(
+        !built(&h.rt, "preset-not-applied-note"),
+        "presets are live now; no stale not-applied note"
+    );
+    assert!(
+        built(&h.rt, "preset-global-bypass") && built(&h.rt, "preset-global-proxy-all"),
+        "global default options stand at the top"
     );
     // Escape closes it, and the manager keeps nothing.
     escape(&mut h.rt);
@@ -234,7 +238,7 @@ fn presets_dialog_opens_with_footer() {
     h.rt.update(|app, tx| app.open_presets(tx));
     settle(&mut h.rt, 120);
     assert!(built(&h.rt, "presets-dialog-dialog"));
-    assert!(built(&h.rt, "preset-close"), "its own footer");
+    assert!(!built(&h.rt, "preset-close"), "header close dismisses it");
     let rows: Vec<String> =
         h.rt.elements()
             .into_iter()
@@ -1136,11 +1140,11 @@ fn preset_attach_and_detach_commit() {
     assert_eq!(dialogs(&h.rt), 0, "Escape closes the picker");
 }
 
-/// Old `tests/filters.rs`: every surface that offers attaching says the
-/// presets are not applied. Here the manager and the attach picker carry the
-/// note, word for word, as a status a reader hears.
+/// Presets are live: manager shows global default, custom presets, collapsible
+/// starters, and zero stale "not applied" warnings across manager, attach
+/// picker, and inspector.
 #[test]
-fn every_preset_surface_says_its_rules_are_not_applied() {
+fn preset_manager_shows_global_default_starters_and_no_not_applied_note() {
     let mut store = library();
     let preset = add_preset(&mut store, "Office", office_rules());
     let work = h_row_id(&store, "Work");
@@ -1148,50 +1152,232 @@ fn every_preset_surface_says_its_rules_are_not_applied() {
         .set_config_preset(&work, Some(&preset.id))
         .expect("attach");
     let mut h = harness(store);
-    let note = crate::forms::preset::not_applied_note();
-    assert!(note.contains("not applied"), "the note says it: {note}");
     // The manager.
     h.rt.update(|app, tx| app.open_presets(tx));
     settle(&mut h.rt, 120);
-    let manager = element(&h.rt, "preset-not-applied-note");
-    assert_eq!(manager.role, "status");
-    assert_eq!(manager.text.as_deref(), Some(note));
+    assert!(
+        !built(&h.rt, "preset-not-applied-note"),
+        "no stale not-applied note in the manager"
+    );
+    assert!(built(&h.rt, "preset-global-bypass"));
+    assert!(built(&h.rt, "preset-global-proxy-all"));
+    assert!(
+        a11y_state(&h.rt, "preset-global-bypass", "checked"),
+        "Bypass LAN is the default global selection"
+    );
+    assert!(
+        built(&h.rt, "preset-guide-rules") && built(&h.rt, "preset-guide-tip"),
+        "compact guide stands at the bottom"
+    );
+    // Starters open on toggle and show all 5 built-in templates.
+    reveal(&mut h, "preset-starters-toggle");
+    h.click("preset-starters-toggle");
+    settle(&mut h.rt, 120);
+    for template in builtin_starter_templates() {
+        assert!(
+            built(&h.rt, &format!("preset-starter-add-{}", template.id)),
+            "starter {} is offered",
+            template.id
+        );
+    }
     h.rt.update(|app, _| app.close_presets());
     h.frame();
     // The attach picker.
     h.rt.update(|app, _| app.open_attach(&work));
     settle(&mut h.rt, 120);
-    let attach = element(&h.rt, "preset-not-applied-note");
-    assert_eq!(attach.role, "status");
-    assert_eq!(attach.text.as_deref(), Some(note));
-    // The note stands above the first preset row, so it is read before the
-    // Attach or Detach on it.
     assert!(
-        attach.rect[1] < element(&h.rt, &format!("preset-attach-row-{}", preset.id)).rect[1],
-        "the note stands above the preset it warns about"
+        !built(&h.rt, "preset-not-applied-note"),
+        "no stale not-applied note in attach picker"
     );
+    assert!(built(&h.rt, "preset-attach-guide"));
+    assert!(built(&h.rt, "preset-attach-proxy-all"));
+    assert!(built(&h.rt, "preset-attach-proxy-all-btn"));
     h.rt.update(|app, _| app.close_attach());
     h.frame();
-    // The inspector's route line, for the attached config and for none.
+    // The inspector's route line shows effective active routing cleanly.
     h.rt.update(|app, _| {
         app.inspector.set_open(true);
         app.select_config(&work);
     });
     h.frame();
     settle(&mut h.rt, 60);
-    let attached = words_under(&h.rt, "route-preset-text");
-    assert!(attached.starts_with("Preset \u{b7} Office"), "{attached}");
-    assert!(
-        attached.contains("rules are kept but not applied"),
-        "{attached}"
+    assert_eq!(
+        words_under(&h.rt, "route-preset-text"),
+        "Preset \u{b7} Office",
+        "attached custom preset reads without stale not-applied suffix"
     );
     let spare = h.row("Spare").id.clone();
     h.rt.update(|app, _| app.select_config(&spare));
     h.frame();
     assert_eq!(
         words_under(&h.rt, "route-preset-text"),
-        "Preset \u{b7} none",
-        "a config with no preset has nothing to apply"
+        "Global default (Bypass LAN & localhost)",
+        "unattached config shows the active global default"
+    );
+}
+
+/// Clicking Proxy all in the manager persists the global default in the store
+/// and syncs it into `EngineController`.
+#[test]
+fn switching_global_default_persists_and_syncs_engine() {
+    let mut h = harness(library());
+    assert_eq!(
+        h.worker.engine.global_preset_id(),
+        GLOBAL_PRESET_BYPASS_LAN_ID,
+        "load syncs BypassLan into engine"
+    );
+    h.rt.update(|app, tx| app.open_presets(tx));
+    settle(&mut h.rt, 120);
+    h.click("preset-global-proxy-all");
+    drain(&mut h);
+    let Some(Ok(store)) = h.worker.library.as_ref() else {
+        panic!("the library is open");
+    };
+    assert_eq!(
+        store.global_preset_id().expect("stored global preset"),
+        GLOBAL_PRESET_PROXY_ALL_ID,
+        "persisted to store"
+    );
+    assert_eq!(
+        h.worker.engine.global_preset_id(),
+        GLOBAL_PRESET_PROXY_ALL_ID,
+        "synced into EngineController"
+    );
+    assert_eq!(
+        h.rt.state.global_preset_id, GLOBAL_PRESET_PROXY_ALL_ID,
+        "reflected on App"
+    );
+    assert!(
+        a11y_state(&h.rt, "preset-global-proxy-all", "checked"),
+        "Proxy all card is now selected"
+    );
+}
+
+/// One-click starter creates a ready-to-use preset with 7 domain-suffix rules
+/// and disables its Add button so no duplicate is created.
+#[test]
+fn one_click_starter_creates_preset_and_attaches() {
+    let mut h = harness(library());
+    h.rt.update(|app, tx| app.open_presets(tx));
+    settle(&mut h.rt, 120);
+    reveal(&mut h, "preset-starters-toggle");
+    h.click("preset-starters-toggle");
+    settle(&mut h.rt, 120);
+    reveal(&mut h, "preset-starter-add-ai-dev");
+    h.click("preset-starter-add-ai-dev");
+    drain(&mut h);
+    let created = stored(&mut h, "AI & Dev Tools");
+    let rules = created.rules().expect("rules parse");
+    assert_eq!(rules.len(), 1, "one starter rule block");
+    assert_eq!(rules[0]["action"], "route");
+    assert_eq!(
+        rules[0]["domain_suffix"]
+            .as_array()
+            .expect("domain_suffix array")
+            .len(),
+        7,
+        "7 AI & Dev domains"
+    );
+    reveal(&mut h, "preset-starter-add-ai-dev");
+    assert!(
+        a11y_state(&h.rt, "preset-starter-add-ai-dev", "disabled"),
+        "Add button disables as Added once created"
+    );
+    assert_eq!(
+        element(&h.rt, "preset-starter-add-ai-dev").label.as_deref(),
+        Some("Added")
+    );
+    // Clicking again does not create a duplicate even if forced.
+    h.rt.update(|app, _| {
+        let template = builtin_starter_templates()
+            .iter()
+            .find(|t| t.id == "ai-dev")
+            .expect("ai-dev starter");
+        app.add_starter_preset(template);
+    });
+    drain(&mut h);
+    assert_eq!(
+        h.worker_stored_names(),
+        ["AI & Dev Tools"],
+        "no duplicate starter created"
+    );
+    // Quick-fill chip in New preset populates Name + Rules and omits empty rule-sets noise.
+    h.click("preset-new");
+    settle(&mut h.rt, 120);
+    assert!(built(&h.rt, "preset-draft-starters"));
+    assert!(built(&h.rt, "preset-rules-guide"));
+    assert!(
+        !built(&h.rt, "preset-rule-sets"),
+        "empty rule sets stay hidden on a clean draft"
+    );
+    h.click("preset-draft-starter-ai-dev");
+    settle(&mut h.rt, 120);
+    assert_eq!(h.rt.state.preset_form.effective_name(), "AI & Dev Tools");
+    assert_eq!(h.rt.state.preset_form.rules.len(), 1);
+    assert!(h.rt.state.preset_form.can_commit());
+    h.click("preset-cancel");
+    settle(&mut h.rt, 120);
+    // Promoting a custom preset to global shows Active global + Reset to Bypass LAN.
+    reveal(&mut h, "preset-set-global-1");
+    h.click("preset-set-global-1");
+    drain(&mut h);
+    assert!(built(&h.rt, "preset-global-custom-note"));
+    assert!(words_under(&h.rt, "preset-global-custom-note").contains("AI & Dev Tools"));
+    reveal(&mut h, "preset-global-reset");
+    h.click("preset-global-reset");
+    drain(&mut h);
+    assert_eq!(h.rt.state.global_preset_id, GLOBAL_PRESET_BYPASS_LAN_ID);
+    assert!(!built(&h.rt, "preset-global-custom-note"));
+}
+
+/// Starting a chain row whose effective preset emits DIRECT (default BypassLan)
+/// refuses fast before spawn with clear guidance; attaching Proxy all lets it
+/// start cleanly.
+#[test]
+fn chain_with_bypass_lan_refuses_start_with_clear_guidance() {
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    let chain = store
+        .add(NewConfig {
+            name: "Tokyo Chain".to_owned(),
+            protocol: "chain".to_owned(),
+            params: Secret::new(
+                r#"{"nodes":[{"type":"shadowsocks","server":"198.51.100.9","server_port":8388,"method":"aes-128-gcm","password":"hop1"}]}"#,
+            ),
+            group: "work".to_owned(),
+            bind_ip: "127.0.0.1".to_owned(),
+            port: "10902".to_owned(),
+        })
+        .expect("chain adds");
+    let mut h = harness(store);
+    h.click(&format!("row-{}", chain.id));
+    h.click("start-stop");
+    // Fails fast on UI thread before queuing any engine job.
+    assert!(
+        h.jobs.try_recv().is_err(),
+        "chain with BypassLan fails fast before sending Job::Start"
+    );
+    assert!(!h.worker.engine.is_running(&chain.id));
+    let status = status_text(&h.rt);
+    assert!(
+        status.contains("Tokyo Chain") && status.contains("Proxy all (no bypass)"),
+        "actionable guidance names chain and Proxy all: {status}"
+    );
+    // Attach Proxy all (no bypass) in 1 click and start succeeds.
+    h.rt.update(|app, _| app.open_attach(&chain.id));
+    settle(&mut h.rt, 120);
+    h.click("preset-attach-proxy-all-btn");
+    drain(&mut h);
+    assert_eq!(
+        row_preset(&mut h, "Tokyo Chain").as_deref(),
+        Some(GLOBAL_PRESET_PROXY_ALL_ID)
+    );
+    escape(&mut h.rt);
+    h.click("start-stop");
+    drain(&mut h);
+    assert!(
+        h.worker.engine.is_running(&chain.id),
+        "chain starts cleanly once set to Proxy all: {}",
+        status_text(&h.rt)
     );
 }
 
@@ -1259,7 +1445,7 @@ fn attaching_a_preset_shows_it_in_the_inspector_without_changing_the_route() {
     settle(&mut h.rt, 60);
     let before = route_facts(&h.rt);
     assert!(
-        before.contains(&"Preset \u{b7} none".to_owned()),
+        before.contains(&"Global default (Bypass LAN & localhost)".to_owned()),
         "{before:?}"
     );
     let (socks_before, running_before) = (before[1].clone(), h.rt.state.running.clone());
@@ -1270,7 +1456,7 @@ fn attaching_a_preset_shows_it_in_the_inspector_without_changing_the_route() {
     escape(&mut h.rt);
     let after = route_facts(&h.rt);
     assert!(
-        after.contains(&"Preset \u{b7} Office \u{b7} rules are kept but not applied".to_owned()),
+        after.contains(&"Preset \u{b7} Office".to_owned()),
         "{after:?}"
     );
     // The route the config serves is what it was: the attach wrote one field
