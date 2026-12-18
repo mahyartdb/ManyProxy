@@ -14,6 +14,9 @@ version = "0.2.1"
 [dependencies]
 manyproxy-core = { path = "crates/core" }
 manyproxy-ui = { path = "crates/ui" }
+# The bin only sets the Windows app icon resource before `run`. Same rev as
+# every other `rune` line; no features of its own.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b5aa2ce22bf251d320717f252bff455adae28e59", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"

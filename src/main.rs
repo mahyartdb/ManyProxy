@@ -46,6 +46,11 @@ fn install_crash_hook() {
 
 fn main() {
     install_crash_hook();
+    // Windows loads the embedded ICO resource per window at the size it
+    // shows, so the title bar, taskbar and Alt+Tab never decode or resize
+    // pixels at launch. Resource id 1 is build.rs's `1 ICON "assets/icon.ico"`.
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
     manyproxy_ui::run();
 }
 

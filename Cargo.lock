@@ -1876,6 +1876,7 @@ dependencies = [
  "embed-resource",
  "manyproxy-core",
  "manyproxy-ui",
+ "rune",
 ]
 
 [[package]]

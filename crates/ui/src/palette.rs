@@ -195,15 +195,19 @@ pub fn failed_fill(kit: &Kit) -> Color {
     kit.c.danger.icon
 }
 
-/// The tray icon's side, in pixels: the tray's small-icon size at 100%.
-pub const TRAY_ICON_SIZE: u32 = 16;
+/// The tray icon's side, in pixels: 32, so Windows scales the notification
+/// area's 16px draw down from a smooth double-resolution source instead of
+/// up from a blurry one.
+pub const TRAY_ICON_SIZE: u32 = 32;
 
 /// The tray icon, as the row's mark drawn large on a transparent ground, so
 /// the product has one state language. The square stands in the middle two
 /// thirds of the icon, clear of the tray's own highlight: serving is the
 /// filled square, stopped the hollow one (a ring of the same 1.25-per-10
 /// stroke), failed the diamond, and starting the square with its left half
-/// filled. Straight RGBA rows, as `rune::TrayIcon` takes them.
+/// filled. Straight RGBA rows, as `rune::TrayIcon` takes them. Everything
+/// below scales with `TRAY_ICON_SIZE`, so the 32px render is the same mark
+/// at double resolution.
 pub fn tray_icon(dark: bool, phase: RowPhase) -> Vec<u8> {
     let t = tones(dark);
     let side = TRAY_ICON_SIZE;
