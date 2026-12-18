@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
 use crate::*;
 
@@ -7,8 +8,8 @@ use crate::*;
 /// pass. Everything here is a mirror the app already keeps fresh on its normal
 /// ticks, so sorting is a pure render-time computation.
 pub struct SortContext<'a> {
-    /// Latest successful URL-test sample per row, in milliseconds.
-    pub latency: &'a HashMap<String, u64>,
+    /// Latest probe verdict per row, from which `Latency` reads `latency_ms`.
+    pub health: &'a HashMap<String, RowHealth>,
     /// Per-row current (session) data-plane counters, rx then tx.
     pub data_traffic: &'a HashMap<String, (u64, u64)>,
     /// Per-row accumulated counters in the store's counting window, rx then tx.
@@ -20,15 +21,48 @@ pub struct SortContext<'a> {
 }
 
 impl SortContext<'_> {
-    pub fn numeric(&self, key: LibrarySortKey, row_id: &str) -> Option<u64> {
+    /// An empty world: no probes, no traffic, no resolved caches.
+    pub fn empty() -> Self {
+        static EMPTY_HEALTH: std::sync::LazyLock<HashMap<String, RowHealth>> =
+            std::sync::LazyLock::new(HashMap::new);
+        static EMPTY_PAIRS: std::sync::LazyLock<HashMap<String, (u64, u64)>> =
+            std::sync::LazyLock::new(HashMap::new);
+        static EMPTY_TEXT: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        Self {
+            health: &EMPTY_HEALTH,
+            data_traffic: &EMPTY_PAIRS,
+            totals: &EMPTY_PAIRS,
+            out_ips: &EMPTY_TEXT,
+            upstreams: &EMPTY_TEXT,
+        }
+    }
+
+    pub fn numeric(
+        &self,
+        key: LibrarySortKey,
+        row_id: &str,
+        running: &HashSet<String>,
+    ) -> Option<u64> {
         match key {
-            LibrarySortKey::Latency => self.latency.get(row_id).copied(),
-            LibrarySortKey::Download => self.data_traffic.get(row_id).map(|(rx, _)| *rx),
-            LibrarySortKey::Upload => self.data_traffic.get(row_id).map(|(_, tx)| *tx),
-            LibrarySortKey::TrafficTotal => self
-                .totals
-                .get(row_id)
-                .map(|(rx, tx)| rx.saturating_add(*tx)),
+            LibrarySortKey::Latency => self.health.get(row_id).and_then(|h| h.latency_ms),
+            LibrarySortKey::Download => Some(if running.contains(row_id) {
+                self.data_traffic.get(row_id).map_or(0, |(rx, _)| *rx)
+            } else {
+                0
+            }),
+            LibrarySortKey::Upload => Some(if running.contains(row_id) {
+                self.data_traffic.get(row_id).map_or(0, |(_, tx)| *tx)
+            } else {
+                0
+            }),
+            LibrarySortKey::TrafficTotal => Some(if running.contains(row_id) {
+                self.totals
+                    .get(row_id)
+                    .map_or(0, |(rx, tx)| rx.saturating_add(*tx))
+            } else {
+                0
+            }),
             LibrarySortKey::TrafficDown => self.totals.get(row_id).map(|(rx, _)| *rx),
             LibrarySortKey::TrafficUp => self.totals.get(row_id).map(|(_, tx)| *tx),
             _ => None,
@@ -82,6 +116,32 @@ fn compare_optional_text(
     }
 }
 
+fn parse_bind_ip(bind: &str) -> Option<IpAddr> {
+    let trimmed = bind.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<IpAddr>().ok().map(|ip| match ip {
+        IpAddr::V6(v6) => v6.to_canonical(),
+        IpAddr::V4(_) => ip,
+    })
+}
+
+fn compare_endpoint(a: &ProxyConfig, b: &ProxyConfig, descending: bool) -> Ordering {
+    match (parse_bind_ip(&a.bind_ip), parse_bind_ip(&b.bind_ip)) {
+        (Some(ip_a), Some(ip_b)) => {
+            // IpAddr orders V4 before V6 and compares octets numerically.
+            let order = ip_a.cmp(&ip_b).then_with(|| a.port.cmp(&b.port));
+            (if descending { order.reverse() } else { order })
+                .then_with(|| row_id_order(&a.id, &b.id))
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.port.cmp(&b.port).then_with(|| row_id_order(&a.id, &b.id)),
+    }
+}
+
 /// T-27: one key, one direction. Known values rank by the key (direction
 /// applied); unknown or missing values are pinned last regardless of direction
 /// and ordered by row id among themselves, so a list never jumps between ticks.
@@ -92,6 +152,7 @@ pub fn compare_library_rows(
     sort: LibrarySort,
     a: &ProxyConfig,
     b: &ProxyConfig,
+    running: &HashSet<String>,
 ) -> Ordering {
     if sort.key == LibrarySortKey::TypeSecurity {
         return compare_type_security(a, b);
@@ -107,9 +168,7 @@ pub fn compare_library_rows(
         );
     }
     if sort.key == LibrarySortKey::Endpoint {
-        let order = a.bind_ip.cmp(&b.bind_ip).then_with(|| a.port.cmp(&b.port));
-        return (if descending { order.reverse() } else { order })
-            .then_with(|| row_id_order(&a.id, &b.id));
+        return compare_endpoint(a, b, descending);
     }
     if matches!(
         sort.key,
@@ -127,8 +186,8 @@ pub fn compare_library_rows(
         );
     }
     match (
-        context.numeric(sort.key, &a.id),
-        context.numeric(sort.key, &b.id),
+        context.numeric(sort.key, &a.id, running),
+        context.numeric(sort.key, &b.id, running),
     ) {
         (Some(left), Some(right)) => {
             let order = left.cmp(&right);
@@ -661,18 +720,21 @@ mod tests {
     }
 
     fn context<'a>(
-        latency: &'a HashMap<String, u64>,
+        health: &'a HashMap<String, RowHealth>,
         out_ips: &'a HashMap<String, String>,
         upstreams: &'a HashMap<String, String>,
     ) -> SortContext<'a> {
         SortContext {
-            latency,
+            health,
             data_traffic: &EMPTY_PAIRS,
             totals: &EMPTY_PAIRS,
             out_ips,
             upstreams,
         }
     }
+
+    static EMPTY_RUNNING: std::sync::LazyLock<HashSet<String>> =
+        std::sync::LazyLock::new(HashSet::new);
 
     static EMPTY_PAIRS: std::sync::LazyLock<HashMap<String, (u64, u64)>> =
         std::sync::LazyLock::new(HashMap::new);
@@ -907,13 +969,13 @@ mod tests {
 
     #[test]
     fn text_columns_sort_with_blanks_last() {
-        let latency = HashMap::new();
+        let health = HashMap::new();
         let out_ips = HashMap::new();
         let upstreams = HashMap::from([
             ("1".to_string(), "z.example:443".to_string()),
             ("2".to_string(), "a.example:443".to_string()),
         ]);
-        let context = context(&latency, &out_ips, &upstreams);
+        let context = context(&health, &out_ips, &upstreams);
         let mut fast = row("1");
         fast.name = "Zulu".to_string();
         let mut slow = row("2");
@@ -923,7 +985,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Name, SortDirection::Ascending),
                 &slow,
-                &fast
+                &fast,
+                &EMPTY_RUNNING
             ),
             Ordering::Less,
             "names sort as text"
@@ -933,7 +996,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Upstream, SortDirection::Ascending),
                 &slow,
-                &fast
+                &fast,
+                &EMPTY_RUNNING
             ),
             Ordering::Less,
             "upstreams read the resolved cache"
@@ -945,7 +1009,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Name, SortDirection::Descending),
                 &blank,
-                &fast
+                &fast,
+                &EMPTY_RUNNING
             ),
             Ordering::Greater,
             "blank names stay pinned last"
@@ -954,10 +1019,7 @@ mod tests {
 
     #[test]
     fn endpoint_sort_ranks_bind_then_port() {
-        let latency = HashMap::new();
-        let out_ips = HashMap::new();
-        let upstreams = HashMap::new();
-        let context = context(&latency, &out_ips, &upstreams);
+        let context = SortContext::empty();
         let mut first = row("1");
         first.bind_ip = "127.0.0.1".to_string();
         first.port = 10801;
@@ -969,10 +1031,155 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Endpoint, SortDirection::Ascending),
                 &first,
-                &second
+                &second,
+                &EMPTY_RUNNING
             ),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn endpoint_sort_is_numeric_by_octets_then_port() {
+        let make = |id: &str, bind: &str, port: u16| {
+            let mut r = row(id);
+            r.bind_ip = bind.to_string();
+            r.port = port;
+            r
+        };
+        let mut rows = vec![
+            make("11", "bad.invalid", 10801),
+            make("7", "::1", 10801),
+            make("4", "127.0.0.10", 10801),
+            make("10", "127.0.0.2", 10802),
+            make("2", "10.0.0.2", 10801),
+            make("1", "9.0.0.1", 10801),
+            make("12", "::ffff:10.0.0.1", 10801),
+            make("9", "127.0.0.1", 10802),
+            make("8", "127.0.0.1", 10801),
+            make("5", "127.0.0.2", 10802),
+            make("3", "127.0.0.2", 10801),
+            make("6", "127.0.0.2", 80),
+        ];
+        let ids = |list: &[ProxyConfig]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+
+        let ctx = SortContext::empty();
+        sort_rows_in_place(
+            &ctx,
+            sort(LibrarySortKey::Endpoint, SortDirection::Ascending),
+            &mut rows,
+            &EMPTY_RUNNING,
+        );
+        assert_eq!(
+            ids(&rows),
+            ["1", "12", "2", "8", "9", "6", "3", "5", "10", "4", "7", "11"],
+            "ascending sorts numerically by canonical IP (IPv4 before IPv6), port, then row id, with unparseable pinned last"
+        );
+
+        sort_rows_in_place(
+            &ctx,
+            sort(LibrarySortKey::Endpoint, SortDirection::Descending),
+            &mut rows,
+            &EMPTY_RUNNING,
+        );
+        assert_eq!(
+            ids(&rows),
+            ["7", "4", "5", "10", "3", "6", "9", "8", "2", "12", "1", "11"],
+            "descending reverses IP and port while unparseable stays last and ties keep ascending row id"
+        );
+    }
+
+    #[test]
+    fn traffic_total_and_latency_sort_numerically_with_missing_pinned_last() {
+        let live = |ms: u64| RowHealth {
+            state: RowState::Live,
+            latency_ms: Some(ms),
+            cause: None,
+            cause_kind: None,
+        };
+        let health = HashMap::from([
+            ("1".to_string(), live(40)),
+            ("2".to_string(), live(200)),
+            ("10".to_string(), live(90)),
+        ]);
+        let (out_ips, upstreams) = (HashMap::new(), HashMap::new());
+        let running = HashSet::from(["1".to_string(), "2".to_string(), "10".to_string()]);
+        let stopped = row("4");
+        let totals = HashMap::from([
+            ("1".to_string(), (500u64, 500u64)),
+            ("2".to_string(), (4_000u64, 1_000u64)),
+            ("10".to_string(), (300u64, 700u64)),
+            ("5".to_string(), (9_000u64, 9_000u64)),
+        ]);
+        let context = SortContext {
+            health: &health,
+            data_traffic: &EMPTY_PAIRS,
+            totals: &totals,
+            out_ips: &out_ips,
+            upstreams: &upstreams,
+        };
+
+        let mut rows = vec![row("2"), row("3"), row("10"), row("1"), stopped.clone()];
+        sort_rows_in_place(
+            &context,
+            sort(LibrarySortKey::TrafficTotal, SortDirection::Ascending),
+            &mut rows,
+            &running,
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["3", "4", "1", "10", "2"],
+            "stopped rows sort as 0 bytes and serving rows rank by rx+tx"
+        );
+        sort_rows_in_place(
+            &context,
+            sort(LibrarySortKey::TrafficTotal, SortDirection::Descending),
+            &mut rows,
+            &running,
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["2", "1", "10", "3", "4"],
+            "descending flips serving totals while ties keep numeric row-id order"
+        );
+
+        let mut health_rows = vec![row("2"), row("3"), row("10"), row("1")];
+        sort_rows_in_place(
+            &context,
+            sort(LibrarySortKey::Latency, SortDirection::Ascending),
+            &mut health_rows,
+            &EMPTY_RUNNING,
+        );
+        assert_eq!(
+            health_rows
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "10", "2", "3"],
+            "latency ascending reads RowHealth::latency_ms and pins untested last"
+        );
+        sort_rows_in_place(
+            &context,
+            sort(LibrarySortKey::Latency, SortDirection::Descending),
+            &mut health_rows,
+            &EMPTY_RUNNING,
+        );
+        assert_eq!(
+            health_rows
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "10", "1", "3"],
+            "latency descending reverses measured values and pins untested last"
+        );
+    }
+
+    fn sort_rows_in_place(
+        context: &SortContext,
+        sort: LibrarySort,
+        rows: &mut [ProxyConfig],
+        running: &HashSet<String>,
+    ) {
+        rows.sort_by(|a, b| compare_library_rows(context, sort, a, b, running));
     }
 
     /// Row ids are numeric strings, so "2" must precede "10" or the tie-break
@@ -990,21 +1197,27 @@ mod tests {
     /// never floats unmeasured rows to the top.
     #[test]
     fn missing_values_pin_last_in_both_directions() {
-        let latency = HashMap::from([("1".to_string(), 40u64), ("2".to_string(), 90u64)]);
+        let live = |ms: u64| RowHealth {
+            state: RowState::Live,
+            latency_ms: Some(ms),
+            cause: None,
+            cause_kind: None,
+        };
+        let health = HashMap::from([("1".to_string(), live(40)), ("2".to_string(), live(90))]);
         let out_ips = HashMap::new();
         let upstreams = HashMap::new();
-        let context = context(&latency, &out_ips, &upstreams);
+        let context = context(&health, &out_ips, &upstreams);
         let (fast, slow, unknown) = (row("1"), row("2"), row("3"));
 
         for direction in [SortDirection::Ascending, SortDirection::Descending] {
             let sort = sort(LibrarySortKey::Latency, direction);
             assert_eq!(
-                compare_library_rows(&context, sort, &unknown, &fast),
+                compare_library_rows(&context, sort, &unknown, &fast, &EMPTY_RUNNING),
                 Ordering::Greater,
                 "unmeasured sorts after measured ({direction:?})"
             );
             assert_eq!(
-                compare_library_rows(&context, sort, &fast, &unknown),
+                compare_library_rows(&context, sort, &fast, &unknown, &EMPTY_RUNNING),
                 Ordering::Less
             );
         }
@@ -1013,7 +1226,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Latency, SortDirection::Ascending),
                 &fast,
-                &slow
+                &slow,
+                &EMPTY_RUNNING
             ),
             Ordering::Less,
             "ascending ranks the lower latency first"
@@ -1023,7 +1237,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Latency, SortDirection::Descending),
                 &fast,
-                &slow
+                &slow,
+                &EMPTY_RUNNING
             ),
             Ordering::Greater,
             "descending flips the measured order"
@@ -1033,7 +1248,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::Latency, SortDirection::Ascending),
                 &row("3"),
-                &row("12")
+                &row("12"),
+                &EMPTY_RUNNING
             ),
             Ordering::Less,
             "two unmeasured rows fall back to numeric id order"
@@ -1044,22 +1260,22 @@ mod tests {
     /// the numeric keys' pinned-last rule.
     #[test]
     fn out_ip_key_ranks_text_and_pins_blanks() {
-        let latency = HashMap::new();
+        let health = HashMap::new();
         let out_ips = HashMap::from([
             ("1".to_string(), "203.0.113.9".to_string()),
             ("2".to_string(), "198.51.100.1".to_string()),
             ("3".to_string(), "   ".to_string()),
         ]);
         let upstreams = HashMap::new();
-        let context = context(&latency, &out_ips, &upstreams);
+        let context = context(&health, &out_ips, &upstreams);
         let ascending = sort(LibrarySortKey::OutIp, SortDirection::Ascending);
         assert_eq!(
-            compare_library_rows(&context, ascending, &row("2"), &row("1")),
+            compare_library_rows(&context, ascending, &row("2"), &row("1"), &EMPTY_RUNNING),
             Ordering::Less,
             "text order, not numeric order"
         );
         assert_eq!(
-            compare_library_rows(&context, ascending, &row("3"), &row("1")),
+            compare_library_rows(&context, ascending, &row("3"), &row("1"), &EMPTY_RUNNING),
             Ordering::Greater,
             "blank egress counts as unmeasured"
         );
@@ -1068,7 +1284,8 @@ mod tests {
                 &context,
                 sort(LibrarySortKey::OutIp, SortDirection::Descending),
                 &row("2"),
-                &row("1")
+                &row("1"),
+                &EMPTY_RUNNING
             ),
             Ordering::Greater,
             "descending flips the text order"

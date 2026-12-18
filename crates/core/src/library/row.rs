@@ -130,8 +130,8 @@ impl RowView {
         }
     }
 
-    /// The endpoint the chip shows: `:port` for the default bind, and
-    /// `host:port` for anything else. An IPv6 host is bracketed.
+    /// The endpoint the chip shows: always `host:port` (IPv6 bracketed),
+    /// falling back to the default loopback if blank.
     pub fn endpoint_display(&self) -> String {
         endpoint_display(&self.bind, self.port)
     }
@@ -142,11 +142,11 @@ impl RowView {
     }
 }
 
-/// The chip's label. The default bind is the loopback every row starts with,
-/// so the chip reads `:10801` there and `host:port` everywhere else.
+/// The chip's label: always host-first `host:port` (IPv6 bracketed), never a
+/// bare `:port`.
 pub fn endpoint_display(bind: &str, port: u16) -> String {
-    if bind.trim() == DEFAULT_BIND {
-        format!(":{port}")
+    if bind.trim().is_empty() {
+        endpoint_full(DEFAULT_BIND, port)
     } else {
         endpoint_full(bind, port)
     }
@@ -239,11 +239,12 @@ mod tests {
         }
     }
 
-    /// The chip reads `:port` for the default bind and `host:port` for the
-    /// rest, with an IPv6 literal bracketed.
+    /// The chip always reads host-first `host:port`, with IPv6 literals
+    /// bracketed and a blank bind falling back to the default loopback.
     #[test]
-    fn endpoint_display_follows_the_default_bind() {
-        assert_eq!(endpoint_display(DEFAULT_BIND, 10801), ":10801");
+    fn endpoint_display_always_shows_host_and_port() {
+        assert_eq!(endpoint_display(DEFAULT_BIND, 10801), "127.0.0.1:10801");
+        assert_eq!(endpoint_display("", 10801), "127.0.0.1:10801");
         assert_eq!(endpoint_display("0.0.0.0", 10801), "0.0.0.0:10801");
         assert_eq!(endpoint_display("::1", 10801), "[::1]:10801");
         assert_eq!(endpoint_display("[::1]", 10801), "[::1]:10801");

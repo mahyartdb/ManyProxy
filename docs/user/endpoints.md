@@ -1,8 +1,8 @@
 # Endpoints
 
 Every config serves on a local endpoint — a bind address and a port. The
-Endpoint column shows it as `:port` on the default bind (`127.0.0.1`) and
-`host:port` otherwise, with IPv6 addresses bracketed.
+Endpoint column shows it as `host:port` (for example `127.0.0.1:10801`), with
+IPv6 addresses bracketed.
 
 ## Reading the chip
 
