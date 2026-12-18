@@ -8,7 +8,7 @@ use rune_kit::SortDir;
 
 use super::*;
 use batch_tests::{click_at, click_with, focused_row, grid_rect, hold, press, selected_rows};
-use dialog_tests::texts_under;
+use dialog_tests::{built, texts_under};
 
 /// The table scene's six rows, on the harness, loaded as the worker would.
 fn table_library() -> Store {
@@ -1238,7 +1238,7 @@ fn deleting_a_selected_row_clears_the_set() {
         Vec::<String>::new(),
         "deleting a selected row clears the set whole"
     );
-    assert_eq!(status_text(&h.rt), "No configuration selected");
+    assert!(!built(&h.rt, "status-line"));
     assert_eq!(h.rt.state.rows.len(), 5);
     // The kit keeps the cursor on the row it named and offers no writer to
     // clear it, so the stale cursor stays and is inert: the next key enters

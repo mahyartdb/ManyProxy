@@ -6,6 +6,7 @@ use rune::motion_gate::AllowRow;
 use rune::{row, Cx, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
+use dialog_tests::built;
 
 /// Ctrl+I (Cmd on macOS): the inspector's chord.
 fn ctrl_i() -> KeyEvent {
@@ -458,22 +459,37 @@ fn the_band_shows_the_library_total() {
     let mut rt = runtime_at((1100.0, 720.0));
     seed_running(&mut rt);
     rt.frame(1.0 / 60.0);
-    let count = element(&rt, "shown-count").text;
+    let count = element(&rt, "filter-count");
     assert_eq!(
-        count.as_deref(),
-        Some("6 configs"),
-        "the band carries the library total"
+        count.text.as_deref(),
+        Some("6 of 6"),
+        "the band carries the one scope count"
+    );
+    assert!(
+        count.path.contains("/toolbar"),
+        "the count lives in the band: {}",
+        count.path
+    );
+    assert!(
+        !built(&rt, "shown-count"),
+        "the duplicate band count is gone"
+    );
+    assert!(
+        !rt.elements().iter().any(|e| !e.exiting
+            && e.path.contains("/toolbar")
+            && e.text.as_deref() == Some("ManyProxy")),
+        "the band does not duplicate the OS window title"
+    );
+    assert!(
+        built(&rt, "band-divider"),
+        "the band groups config actions apart from workspace tools"
     );
     rt.update(|app, _| {
         seed(app, vec![app.rows[0].clone()]);
     });
     rt.frame(1.0 / 60.0);
-    let count = element(&rt, "shown-count").text;
-    assert_eq!(
-        count.as_deref(),
-        Some("1 config"),
-        "and the singular at one"
-    );
+    let count = element(&rt, "filter-count").text;
+    assert_eq!(count.as_deref(), Some("1 of 1"), "and tracks scope changes");
 }
 
 #[test]
@@ -488,7 +504,8 @@ fn exactly_one_element_is_filled_with_the_accent() {
         rt.elements()
             .into_iter()
             .filter(|e| {
-                e.fill.a >= 0.999
+                !e.exiting
+                    && e.fill.a >= 0.999
                     && e.fill.r == accent.r
                     && e.fill.g == accent.g
                     && e.fill.b == accent.b
@@ -505,6 +522,35 @@ fn exactly_one_element_is_filled_with_the_accent() {
     assert_eq!(
         filled[0], "start-stop",
         "and it is the one primary on screen"
+    );
+
+    // Two or more selected rows swap in the batch bar: the band hides its
+    // single Start so nothing competes for the accent.
+    rt.update(|app, _| {
+        app.table.select(crate::row_key("1"));
+        app.cursor_moved();
+    });
+    rt.frame(1.0 / 60.0);
+    batch_tests::click_with(
+        &mut rt,
+        "row-2",
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.table.selected_len(), 2);
+    assert!(
+        !built(&rt, "start-stop"),
+        "single Start hides when the batch bar takes over"
+    );
+    assert!(
+        accent_filled(&rt).is_empty(),
+        "and no element holds the accent during multi-select"
     );
 
     // A dialog's commit is the primary on screen. The shell behind a modal is
@@ -832,9 +878,12 @@ fn focus_order_follows_the_shell() {
         } else if focused.path.contains("/toolbar")
             || focused.path.contains("/controls")
             || focused.path.contains("/filter-")
+            || focused.path.contains("/start-stop")
             || focused.path.contains("/add-action")
             || focused.path.contains("/import-action")
             || focused.path.contains("/columns-action")
+            || focused.path.contains("/band-palette")
+            || focused.path.contains("/palette")
         {
             "band"
         } else if focused.path.contains("/table") || focused.path.contains("/row-") {

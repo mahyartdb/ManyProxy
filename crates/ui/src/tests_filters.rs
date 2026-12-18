@@ -3,6 +3,7 @@
 
 use super::*;
 use batch_tests::{click_with, focused_row, press, selected_rows};
+use dialog_tests::built;
 use manyproxy_core::{
     FilterQuery, LatencyBucket, LatencyFacet, LibraryScope, PortPredicate, Secret, StatusFacet,
     Subscription,
@@ -106,16 +107,25 @@ fn filter_row_renders_search_status_protocol_filter_count_clear() {
         "filter-protocol",
         "filter-menu",
         "filter-count",
-        "filter-clear",
     ] {
-        assert!(
-            h.rt.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some(key)),
-            "{key} is in the filter row"
-        );
+        assert!(built(&h.rt, key), "{key} is in the chrome");
     }
+    assert!(
+        !built(&h.rt, "filter-clear"),
+        "Clear stays hidden while no filter is active"
+    );
+    assert!(
+        !built(&h.rt, "status-line"),
+        "no redundant empty-selection status at rest"
+    );
     assert_eq!(filter_count(&h.rt), "4 of 4");
+
+    h.click("filter-status");
+    h.click("status-running");
+    assert!(
+        built(&h.rt, "filter-clear"),
+        "Clear appears once a filter is active"
+    );
 }
 
 #[test]
@@ -233,7 +243,10 @@ fn switching_scope_clears_the_selection() {
         Vec::<String>::new(),
         "a scope change clears the set"
     );
-    assert_eq!(status_text(&h.rt), "No configuration selected");
+    assert!(
+        !built(&h.rt, "status-line"),
+        "no selection status once selection clears"
+    );
     assert!(h.rt.state.batch.is_none());
 }
 
@@ -405,6 +418,11 @@ fn clear_empties_every_facet_and_leaves_the_scope() {
         app.search_edit.text = "Configuration".to_owned();
         app.sync();
     });
+    h.frame();
+    assert!(
+        built(&h.rt, "filter-clear"),
+        "Clear appears while filters are active"
+    );
     h.click("filter-clear");
     assert_eq!(h.rt.state.query, FilterQuery::default());
     assert!(h.rt.state.group_filter.is_empty());

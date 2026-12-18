@@ -10,10 +10,10 @@ use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
 use crate::batch;
 use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
-use crate::{t, tp};
+use crate::{t, tf};
 use nav::NavSelection;
 
-/// The slot that holds the status line and Start/Stop, or the batch bar.
+/// The slot that holds the filter row or the batch bar.
 pub const SLOT: f32 = 36.0;
 
 /// A standing banner's height, between the band and the slot.
@@ -61,46 +61,61 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
         .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
-/// The band: the title, the library total, the Columns sheet's entry point,
-/// Import and Add. The contract's `N of M` is the filtered count and belongs
-/// to the filter row; until that lands the band carries the total. The
-/// palette's trigger is the band's last control; Search arrives with its
-/// task.
+/// The band: the current scope's count in the leading slot (no OS title
+/// duplicate), and trailing controls grouped into primary action, config
+/// actions (`Import`, `Add`), a divider, and workspace tools (`Columns`,
+/// `Palette`).
 fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
-    let total = app.rows.len();
-    Toolbar::new()
-        .title(t!("app.title"))
-        .leading(
-            text(tp!("band.config-count", total))
-                .key("shown-count")
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        )
-        .trailing(
-            Button::new(t!("band.import"))
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
-                .build(kit)
-                .key("import-action"),
-        )
-        .trailing(
-            Button::new(t!("band.add"))
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(|app: &mut App, tx| {
-                    app.open_editor_for_new(crate::EditorKind::Config, tx)
-                })
-                .build(kit)
-                .key("add-action"),
-        )
-        .trailing(
-            Button::new(t!("band.columns"))
-                .variant(ButtonVariant::Ghost)
-                .expanded(app.sheet)
-                .on_press(|app: &mut App| app.sheet = true)
-                .build(kit)
-                .key("columns-action"),
-        )
-        .trailing(palette)
+    let show_primary = !app.load_failed && !app.rows.is_empty() && app.table.selected_len() < 2;
+    let mut bar = Toolbar::new();
+    if matches!(&app.nav, NavSelection::Scope(scope) if scope == &app.scope) {
+        bar = bar.leading(
+            text(tf!(
+                "filter.count",
+                shown = app.visible.len(),
+                total = app.scope_total()
+            ))
+            .key("filter-count")
+            .role("status")
+            .font(kit.ty.mono.features("'tnum' 1"))
+            .color(kit.c.text_muted)
+            .truncate(),
+        );
+    }
+    if show_primary {
+        bar = bar.trailing(filters::primary_button(app, kit));
+    }
+    bar.trailing(
+        Button::new(t!("band.import"))
+            .variant(ButtonVariant::Ghost)
+            .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
+            .build(kit)
+            .key("import-action"),
+    )
+    .trailing(
+        Button::new(t!("band.add"))
+            .variant(ButtonVariant::Ghost)
+            .on_press_tx(|app: &mut App, tx| app.open_editor_for_new(crate::EditorKind::Config, tx))
+            .build(kit)
+            .key("add-action"),
+    )
+    .trailing(
+        el().key("band-divider")
+            .w(1.0)
+            .h(16.0)
+            .mx(4.0)
+            .fill(kit.c.border_base)
+            .a11y_hidden(),
+    )
+    .trailing(
+        Button::new(t!("band.columns"))
+            .variant(ButtonVariant::Ghost)
+            .expanded(app.sheet)
+            .on_press(|app: &mut App| app.sheet = true)
+            .build(kit)
+            .key("columns-action"),
+    )
+    .trailing(palette)
 }
 
 /// The `SplitView`: nav, band, main column, inspector. The panes are the

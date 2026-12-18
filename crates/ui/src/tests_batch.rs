@@ -1,6 +1,7 @@
 //! R2c: the selection grammar, the batch bar and the hovered row's actions.
 
 use super::*;
+use dialog_tests::built;
 use manyproxy_core::EngineController;
 
 /// The ids of the rows the tree marks selected, in the order the table
@@ -212,7 +213,7 @@ fn header_and_blank_table_clicks_clear_selection() {
         Vec::<String>::new(),
         "a press below the rows clears the set"
     );
-    assert_eq!(status_text(&h.rt), "No configuration selected");
+    assert!(!built(&h.rt, "status-line"));
     assert!(
         h.jobs.try_recv().is_err(),
         "clearing never reaches the worker"
@@ -318,7 +319,7 @@ fn t44_ui_escape_clears_the_selection_only_without_dialog() {
         "and opens nothing"
     );
     assert!(h.rt.state.confirm.is_none() && !h.rt.state.sheet && h.rt.state.row_menu.is_none());
-    assert_eq!(status_text(&h.rt), "No configuration selected");
+    assert!(!built(&h.rt, "status-line"));
 
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
     press(&mut h.rt, Key::Escape);
@@ -329,9 +330,8 @@ fn t44_ui_escape_clears_the_selection_only_without_dialog() {
     );
 
     press(&mut h.rt, Key::Escape);
-    assert_eq!(
-        status_text(&h.rt),
-        "No configuration selected",
+    assert!(
+        !dialog_tests::built(&h.rt, "status-line"),
         "Escape with nothing selected does nothing"
     );
     assert!(

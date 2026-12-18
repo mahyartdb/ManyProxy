@@ -4067,7 +4067,9 @@ pub fn run() {
     // arguments to this process and exits instead of opening a second
     // library. Both before any window, as the kit asks.
     rune::url_schemes([lifetime::LINK_SCHEME]);
-    if !rune::single_instance(lifetime::APP_ID) {
+    // A headless render shares the desktop's single-instance name with a
+    // running copy: claiming it would hand the flags to that copy and exit.
+    if !rune::is_headless() && !rune::single_instance(lifetime::APP_ID) {
         return;
     }
     let spec = spec();
@@ -4177,12 +4179,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     overlays.extend(lifetime::tray_sync_element(app, dark));
     root(window, overlays)
 }
-/// The status line for one selected row or none: the row's name and its
-/// phase, or nothing. A lingering keyboard cursor with an empty set reads as
-/// nothing selected.
-fn selection_text(app: &App) -> String {
-    match app.single_selected() {
-        Some(row) => format!(
+/// The status line for one selected row: the row's name and its phase, or
+/// `None` when nothing is selected. A lingering keyboard cursor with an empty
+/// set reads as nothing selected.
+pub(crate) fn selection_text(app: &App) -> Option<String> {
+    app.single_selected().map(|row| {
+        format!(
             "{} · {}",
             row.name,
             if app.running.contains(&row.id) {
@@ -4190,9 +4192,8 @@ fn selection_text(app: &App) -> String {
             } else {
                 "Stopped"
             }
-        ),
-        None => "No configuration selected".to_owned(),
-    }
+        )
+    })
 }
 
 /// The one place a worker reply changes `App`; the window and the tests share it.

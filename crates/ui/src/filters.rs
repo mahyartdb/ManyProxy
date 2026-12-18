@@ -1,6 +1,7 @@
 //! The filter row: search, the status and protocol facets, the long-tail
-//! Filter menu, the true count and Clear. It occupies the 36pt slot under the
-//! band; the batch bar takes that slot back when two or more rows are selected.
+//! Filter menu, the conditional status line and Clear. It occupies the 36pt
+//! slot under the band; the batch bar takes that slot back when two or more
+//! rows are selected.
 //!
 //! Filtering is view state over the rows the view already holds. It never
 //! reaches the worker and never touches the store: [`crate::App::sync`]
@@ -173,18 +174,9 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     };
     let filter_menu = filter_menu.build(kit, layer);
 
-    let selected = app.single_selected();
-    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
-        t!("batch.verb.stop")
-    } else {
-        t!("batch.verb.start")
-    };
-    let (status_text, status_color) = match &app.notice {
-        Some(Notice::Info(words)) => (words.clone(), kit.c.text_muted),
-        Some(Notice::Error(words)) => (words.clone(), kit.c.danger.fg),
-        None => (crate::selection_text(app), kit.c.text_muted),
-    };
-    row_el()
+    let status = status_text(app, kit);
+    let has_filter = has_active_filters(app);
+    let mut bar = row_el()
         .key("controls")
         .w_full()
         .h(crate::shell::SLOT)
@@ -197,8 +189,8 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .label(t!("filter.search.label"))
                 .leading_icon(kit.glyph.search)
                 .clear_button()
-                // 140pt keeps the filter row inside the narrowest legal table (360pt, the inspector at 420).
-                .width(Some(140.0))
+                // 200pt at rest, shrinking to 140pt inside the narrowest legal table (360pt, the inspector at 420).
+                .width(Some(200.0))
                 .height(28.0)
                 .on_edit(|app: &mut App| &mut app.search_edit)
                 .on_change(|app: &mut App, _| app.search_changed())
@@ -210,56 +202,74 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                     app.search_changed();
                 })
                 .build(kit)
+                .min_w(140.0)
+                .shrink()
                 .key("filter-search"),
         )
         .child(status_menu)
         .child(protocol_menu)
         .child(filter_menu)
-        .child(el().key("filter-spacer").grow(1.0).a11y_hidden())
-        .child(
-            text(status_text.clone())
+        .child(el().key("filter-spacer").grow(1.0).a11y_hidden());
+    if let Some((words, color)) = status {
+        bar = bar.child(
+            text(words.clone())
                 .key("status-line")
                 .role("status")
-                .label(status_text)
+                .label(words)
                 .font(kit.ty.ui)
-                .color(status_color)
+                .color(color)
                 .truncate()
                 .shrink()
                 .min_w(0.0)
                 .max_w(240.0),
-        )
-        .child(
-            text(tf!(
-                "filter.count",
-                shown = app.visible.len(),
-                total = app.scope_total()
-            ))
-            .key("filter-count")
-            .role("status")
-            .font(kit.ty.mono.features("'tnum' 1"))
-            .color(kit.c.text_muted),
-        )
-        .child(
+        );
+    }
+    if has_filter {
+        bar = bar.child(
             Button::new(t!("filter.clear"))
                 .variant(ButtonVariant::Ghost)
                 .on_press(|app: &mut App| app.clear_filters())
                 .build(kit)
                 .key("filter-clear"),
-        )
-        .child(
-            Button::new(action)
-                // Behind a modal the shell is inert, and its Start is no
-                // longer the primary on screen: the modal's commit is, and
-                // only one element wears the accent.
-                .variant(if app.modal_open() {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Submit
-                })
-                .on_press(|app: &mut App| app.primary())
-                .build(kit)
-                .key("start-stop"),
-        )
+        );
+    }
+    bar
+}
+
+/// The shell's single primary action (`Start` or `Stop`): acts on the one
+/// selected row when one is selected, and wears the accent whenever no modal
+/// owns it.
+pub fn primary_button(app: &App, kit: &'static Kit) -> El {
+    let selected = app.single_selected();
+    let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
+        t!("batch.verb.stop")
+    } else {
+        t!("batch.verb.start")
+    };
+    Button::new(action)
+        // Behind a modal the shell is inert, and its Start is no
+        // longer the primary on screen: the modal's commit is, and
+        // only one element wears the accent.
+        .variant(if app.modal_open() {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Submit
+        })
+        .on_press(|app: &mut App| app.primary())
+        .build(kit)
+        .key("start-stop")
+}
+
+fn has_active_filters(app: &App) -> bool {
+    app.query.is_active() || !app.group_filter.is_empty() || !app.search_edit.text.is_empty()
+}
+
+fn status_text(app: &App, kit: &Kit) -> Option<(String, rune::Color)> {
+    match &app.notice {
+        Some(Notice::Info(words)) => Some((words.clone(), kit.c.text_muted)),
+        Some(Notice::Error(words)) => Some((words.clone(), kit.c.danger.fg)),
+        None => crate::selection_text(app).map(|words| (words, kit.c.text_muted)),
+    }
 }
 
 /// The no-match surface: the library has rows, the query keeps none. It is not
