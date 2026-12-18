@@ -757,7 +757,8 @@ const LIBRARY_ENVELOPE_KEYS: [&str; 4] = ["schema", "schema_version", "created",
 
 /// T-22: the envelope keys are metadata, not payload, so the checksum covers
 /// the payload object without them. Rebuilt key by key because `serde_json`'s
-/// `preserve_order` feature is live in this build (gpui-kit pulls it in) and
+/// `preserve_order` feature is declared directly on this crate's
+/// `serde_json` dependency (crates/core/Cargo.toml) and
 /// `Map::remove` there is a swap-remove that would reshuffle the payload.
 fn envelope_free_payload(obj: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
     let payload = obj
@@ -4319,7 +4320,7 @@ fn unique_name_suffix(ts: i64) -> String {
     format!("{ts}-{}-{n}", std::process::id())
 }
 
-/// T-32: the persisted window rectangle in gpui logical points — the payload
+/// T-32: the persisted window rectangle in logical points — the payload
 /// behind [`Store::META_GEOMETRY`]. Absent or corrupt meta reads as `None`, so
 /// the caller keeps its own default rectangle.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,7 +1,7 @@
 //! The pure row view model the library row paints.
 //!
 //! Belongs: the fields one row needs to draw itself, and nothing else.
-//! Not here: gpui, the store, or any engine call.
+//! Not here: GUI code, the store, or any engine call.
 //!
 //! The model never clones a [`Secret`]. A row's params are sealed material
 //! the row never reads; the view borrows the config and copies the handful of

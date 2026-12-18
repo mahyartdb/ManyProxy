@@ -238,6 +238,9 @@ Live proofs need a local `mihomo.exe` plus `MANYPROXY_MIHOMO_BIN`
 and `MANYPROXY_LIVE_CHECK=1`; CI runs
 them from `.github/workflows/live.yml` only.
 
+The UI is built on Rune (`anomalyco/rune`, pinned via the
+`[patch]` table in `Cargo.toml`); `cargo run` builds it from the same lockfile.
+
 ## Reference: claim > code map (audit)
 
 Every test named here exists in the tree at the time of writing.

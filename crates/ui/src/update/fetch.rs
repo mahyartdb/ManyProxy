@@ -6,7 +6,7 @@
 //! (`Store::refresh_with_body_running`), or when one runs (the worker).
 //!
 //! The URL parsing, the redirect handling and the resolver deadline were the
-//! old interface's too (`update/fetch.rs`, over gpui's `http_client` and
+//! old interface's too (`update/fetch.rs`, over its `http_client` and
 //! `http::Uri`). The policy they answer to is core's: `subscription_fetch_
 //! policy` and `subscription_fetch_policy_resolved` gate every hop, and
 //! `SUBSCRIPTION_MAX_BYTES`, `SUBSCRIPTION_TIMEOUT_SECS` and

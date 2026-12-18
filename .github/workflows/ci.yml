@@ -24,7 +24,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 # Windows only: the app links winreg/tray-icon and build.rs embeds Windows
-# resources. A Linux runner would need the full GPUI system dependency set
+# resources. A Linux runner would need the full Rune system dependency set
 # (x11/wayland/vulkan) before it could compile anything, so the matrix stays
 # cheap instead of pretending to cover it.
 #

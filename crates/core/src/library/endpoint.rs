@@ -1,5 +1,5 @@
 //! Pure endpoint syntax, collision and suggestion logic for the endpoint
-//! editor. No gpui and no store writes: the editor validates a draft with this
+//! editor. No GUI dependency and no store writes: the editor validates a draft with this
 //! module and only then touches `store.update`.
 
 use std::net::IpAddr;

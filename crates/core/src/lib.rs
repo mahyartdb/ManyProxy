@@ -1,8 +1,8 @@
 //! ManyProxy's pure logic: store, engine lifecycle, config import, health
 //! probes, presets, update checks.
 //! Belongs: anything that runs without a window.
-//! Not here: gpui or anything that needs one — `cargo tree -p manyproxy-core`
-//! is the proof that this crate never pulls the UI stack.
+//! Not here: the UI runtime (Rune) or anything that needs one — `cargo tree
+//! -p manyproxy-core` is the proof that this crate never pulls the UI stack.
 
 pub mod consts;
 pub mod dpapi;

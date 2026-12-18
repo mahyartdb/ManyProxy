@@ -1,10 +1,12 @@
 ---
 name: ManyProxy
 description: Local-only proxy library for Windows — a railway signal-box instrument panel.
-# Every role below names a gpui-kit `Theme` field. The values come from the
-# signed lab skin, ported into `crates/ui/src/skin.rs` — that file is the only
-# place that names a color. `crates/ui/src/appearance.rs` stamps the skin onto
-# the theme and pins the palette claims in tests.
+# Every role below resolves in `crates/ui/src/palette.rs`: rune-kit's
+# `Palette` tokens via `Kit::from_palette`, plus the contract's own tones
+# (`Tones`) where the kit's `Palette` has no slot — that file is the only
+# place that names a color (CI's color-literal step enforces it).
+# `crates/ui/src/appearance.rs` reads the accent into the seed and pins the
+# contrast claims in tests.
 tokens:
   ink: foreground
   paper: background

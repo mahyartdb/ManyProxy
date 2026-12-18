@@ -7,7 +7,7 @@ The UI is a library list, an inspector, and the dialogs around them.
 ## Boundaries
 
 Two crates and a bin. `manyproxy-core` holds the logic and links no GUI at
-all — `cargo tree -p manyproxy-core` finding `gpui` is the failure this split
+all — `cargo tree -p manyproxy-core` finding `rune` is the failure this split
 exists to prevent. `manyproxy-ui` holds every element, `AppView`, and the
 tests. The root package is a shell around `manyproxy_ui::run()`.
 
@@ -48,8 +48,9 @@ defers its dialog until `Root` exists (`after_root`).
 
 The UI is single-threaded. The render path does no blocking I/O and does not
 parse config params — the library caches upstream once per `set_rows`.
-Engine polls, due subscriptions, reprobes and traffic all run on gpui timers
-started once by `start_background_ticks`; tick bodies may block because they
+Engine polls, due subscriptions, reprobes and traffic all run on Rune
+runtime wakes (`tx.wake_after`) re-armed each frame by the `AppSpec::poll`
+hook; tick bodies may block because they
 are not the render path. Engine children own dedicated log-reader threads,
 and the instance pipe has its own listener thread that hands argv to the UI
 through a channel.
@@ -59,8 +60,9 @@ through a channel.
 One vocabulary, three shapes: a ≤160 ms ease-out entry, a ≤160 ms accent
 settle on the row that starts or stops, and toasts for completed actions
 (delete also carries Undo). All of it returns zero duration under
-`cx.reduce_motion()`. Nothing loops. The kit owns dialog and sheet entry —
-the dialog's 250 ms is `gpui_component::dialog::ANIMATION_DURATION`, the
+`cx.is_reduced_motion()` propagates through the runtime. Nothing loops.
+The kit owns dialog and sheet entry — the dialog panel rides the kit's
+`Motion::overlay` spring (`rune::tok::motion::SNAPPY`), the
 sheet's 150 ms is an inline literal in its entry style — immutable kit
 timing, so the app does not wrap another fade inside it. The kit's toast
 entry/exit is 400 ms / 200 ms — longer than the budget — which is why the

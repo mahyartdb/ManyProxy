@@ -1,7 +1,7 @@
 //! The console's pure model: tabs, scope, log rows and the poll cadence.
 //!
 //! Belongs: everything the console computes that the UI only paints.
-//! Not here: gpui, the engine, or time formatting — the UI renders the clock.
+//! Not here: GUI code, the engine, or time formatting — the UI renders the clock.
 
 use std::collections::{HashMap, HashSet};
 
