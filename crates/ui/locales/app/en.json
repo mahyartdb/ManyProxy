@@ -706,6 +706,7 @@
   "form.preset.detach": "Detach",
   "form.preset.edit-help": "Edit this preset's name and rules",
   "form.preset.intake.add-rules": "Add its rules",
+  "form.preset.intake.field": "Link or JSON",
   "form.preset.intake.hint": "Paste a throne://route link or a preset's JSON. Its rules are added to this preset.",
   "form.preset.intake.label": "Import rules",
   "form.preset.list.empty": "No routing presets yet. New preset adds one: paste a throne://route link or a preset's JSON, or write its rules.",

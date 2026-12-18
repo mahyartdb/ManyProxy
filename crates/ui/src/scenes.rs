@@ -333,7 +333,11 @@ fn scene_presets(app: &mut App) {
 /// manager's list stays behind the draft, never inside it.
 fn scene_preset_draft(app: &mut App) {
     scene_presets(app);
-    app.new_preset(&mut Tx::guest());
+    app.preset_form = crate::forms::PresetForm {
+        composing: true,
+        ..crate::forms::PresetForm::blank()
+    };
+    app.preset_import_open = true;
 }
 
 /// The rule editor over the manager, on a rule that has several attribute

@@ -755,12 +755,12 @@ fn preset_import(app: &App, kit: &'static Kit) -> El {
             .child(dialog_field(
                 kit,
                 "preset-field-intake",
-                t!("form.preset.intake.label"),
+                t!("form.preset.intake.field"),
                 false,
                 field_error("intake").or(Some(t!("form.preset.intake.hint"))),
                 field_control(
                     "preset-intake",
-                    labelled_textarea(t!("form.preset.intake.label"), &form.intake)
+                    labelled_textarea(t!("form.preset.intake.field"), &form.intake)
                         .placeholder("throne://route/\u{2026}")
                         .rows(2)
                         .auto_grow(2, 6)
