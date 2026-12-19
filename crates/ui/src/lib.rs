@@ -423,29 +423,37 @@ enum Msg {
         label: String,
         result: Result<bool, String>,
     },
-    /// A preset was added, written, or why it was not.
+    /// A preset was added, written, or why it was not. `reapplied` says what
+    /// the write did to each row that was serving on the preset's rules.
     PresetSaved {
         /// `Some` when the draft edited an existing preset.
         id: Option<String>,
         result: Result<RoutePreset, StoreError>,
+        reapplied: Vec<(String, Restart)>,
     },
     /// A preset was removed, or why it was not. `removed` is false when it was
-    /// already gone.
+    /// already gone. `reapplied` says what the removal did to each row that
+    /// was serving on the preset and now inherits the global default.
     PresetRemoved {
         id: String,
         name: String,
         result: Result<bool, String>,
+        reapplied: Vec<(String, Restart)>,
     },
     /// A preset was attached to a config, or detached from it, or why not.
+    /// `reapplied` says whether a row that was serving took the new rules.
     PresetAttached {
         config: String,
         preset: Option<String>,
         result: Result<ProxyConfig, StoreError>,
+        reapplied: Vec<(String, Restart)>,
     },
-    /// The global default preset was updated, or why it was not.
+    /// The global default preset was updated, or why it was not. `reapplied`
+    /// says what the change did to each row that was serving on the old one.
     GlobalPresetSaved {
         id: String,
         result: Result<String, StoreError>,
+        reapplied: Vec<(String, Restart)>,
     },
     HealthCleared {
         error: Option<String>,
@@ -543,6 +551,16 @@ enum Restart {
         refused: EngineError,
         rollback: RollbackFailure,
     },
+}
+
+/// Which presets moved, so the rows whose effective rules changed can be
+/// found: the global default, one preset's rules, one config's own
+/// attachment, or the named rows, whose preset was just removed.
+enum PresetChange {
+    GlobalDefault,
+    Preset(String),
+    Config(String),
+    Detached(Vec<String>),
 }
 
 /// Which step of a rollback failed, when the previous settings could not be
@@ -1428,7 +1446,11 @@ impl Worker {
         if result.is_ok() {
             self.sync_engine_presets();
         }
-        Msg::PresetSaved { id: None, result }
+        Msg::PresetSaved {
+            id: None,
+            result,
+            reapplied: Vec::new(),
+        }
     }
 
     /// Writes a preset. The rules are judged before the store is touched, and
@@ -1448,10 +1470,17 @@ impl Worker {
             });
         if result.is_ok() {
             self.sync_engine_presets();
+            let reapplied = self.reapply_presets(PresetChange::Preset(id.to_owned()));
+            return Msg::PresetSaved {
+                id: Some(id.to_owned()),
+                result,
+                reapplied,
+            };
         }
         Msg::PresetSaved {
             id: Some(id.to_owned()),
             result,
+            reapplied: Vec::new(),
         }
     }
 
@@ -1463,17 +1492,38 @@ impl Worker {
             .ok()
             .and_then(|store| store.get_preset(id).ok().flatten())
             .map_or_else(|| id.to_owned(), |preset| preset.name);
+        // Read before the delete detaches them: these rows inherit the
+        // global default after it, whose rules may differ. When the preset
+        // was the global default, the store resets the default to Bypass
+        // LAN, so every row that inherited it moves too.
+        let was_attached = self.list().unwrap_or_default();
+        let was_global = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.global_preset_id().ok())
+            .is_some_and(|global| global == id);
         let result = self
             .store_typed()
             .and_then(|store| store.delete_preset_detaching(id))
             .map_err(|error| error.to_string());
-        if result.is_ok() {
+        let reapplied = if result.is_ok() {
             self.sync_engine_presets();
-        }
+            let moved: Vec<String> = was_attached
+                .iter()
+                .filter(|row| {
+                    row.preset_id.as_deref() == Some(id) || (was_global && row.preset_id.is_none())
+                })
+                .map(|row| row.id.clone())
+                .collect();
+            self.reapply_presets(PresetChange::Detached(moved))
+        } else {
+            Vec::new()
+        };
         Msg::PresetRemoved {
             id: id.to_owned(),
             name,
             result,
+            reapplied,
         }
     }
 
@@ -1484,10 +1534,18 @@ impl Worker {
         let result = self
             .store_typed()
             .and_then(|store| store.set_config_preset(config, preset));
+        // The engine's presets did not move, but the row's effective rules
+        // did: it reads a different preset now.
+        let reapplied = if result.is_ok() {
+            self.reapply_presets(PresetChange::Config(config.to_owned()))
+        } else {
+            Vec::new()
+        };
         Msg::PresetAttached {
             config: config.to_owned(),
             preset: preset.map(str::to_owned),
             result,
+            reapplied,
         }
     }
 
@@ -1500,11 +1558,59 @@ impl Worker {
         });
         if result.is_ok() {
             self.sync_engine_presets();
+            let reapplied = self.reapply_presets(PresetChange::GlobalDefault);
+            return Msg::GlobalPresetSaved {
+                id: id.to_owned(),
+                result,
+                reapplied,
+            };
         }
         Msg::GlobalPresetSaved {
             id: id.to_owned(),
             result,
+            reapplied: Vec::new(),
         }
+    }
+
+    /// The preset a row's rules come from: its own, or the global default
+    /// when it has none. A blank id is no id.
+    fn effective_preset_id(row: &ProxyConfig, global: &str) -> String {
+        row.preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(global.trim())
+            .to_owned()
+    }
+
+    /// Puts the rows a preset change reaches back on the rules that serve
+    /// now. The engine's own state is all that moves: a row's stored config
+    /// is the same before and after, so there is no store write to undo. One
+    /// start is the re-apply: the engine regenerates its document with the
+    /// rules compiled from the presets as just synced, and on a refusal puts
+    /// its own state back, so the row keeps serving its previous rules.
+    /// [`sync_engine_presets`](Self::sync_engine_presets) must run first.
+    fn reapply_presets(&mut self, changed: PresetChange) -> Vec<(String, Restart)> {
+        let global = self.engine.global_preset_id().to_owned();
+        let rows = self.list().unwrap_or_default();
+        let reaches = |row: &ProxyConfig| match &changed {
+            PresetChange::GlobalDefault => row.preset_id.is_none(),
+            PresetChange::Preset(id) => Self::effective_preset_id(row, &global) == *id,
+            PresetChange::Config(id) => row.id == *id,
+            PresetChange::Detached(ids) => ids.contains(&row.id),
+        };
+        let mut reapplied = Vec::new();
+        for row in rows.iter().filter(|row| reaches(row)) {
+            if !self.engine.is_running(&row.id) {
+                continue;
+            }
+            let restart = match self.engine.start_one_confirmed(row) {
+                Ok(()) => Restart::Restarted,
+                Err(refused) => Restart::RolledBack(refused),
+            };
+            reapplied.push((row.id.clone(), restart));
+        }
+        reapplied
     }
 
     /// Restarts a serving row on the settings just saved. One start is the
@@ -5013,27 +5119,35 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
-        Msg::PresetSaved { id, result } => {
+        Msg::PresetSaved {
+            id,
+            result,
+            reapplied,
+        } => {
             app.preset_committing = false;
             match result {
                 Ok(preset) => {
-                    let rules = forms::preset::rules_words(
-                        preset.rules().map(|rules| rules.len()).unwrap_or(0),
-                    );
-                    let words = tf!(
-                        "notice.preset.saved",
-                        name = preset.name,
-                        verb = text_named(if id.is_some() {
-                            "notice.preset.verb.saved"
-                        } else {
-                            "notice.preset.verb.added"
-                        }),
-                        rules = rules
-                    );
                     app.preset_form = forms::PresetForm::blank();
                     app.load();
-                    app.notice = Some(Notice::Info(words.clone()));
-                    app.toast(ToastSpec::success(words));
+                    // The manager's own success words stand down when rows
+                    // were put on the new rules: that count is the story.
+                    if !report_reapplies(app, &reapplied) {
+                        let rules = forms::preset::rules_words(
+                            preset.rules().map(|rules| rules.len()).unwrap_or(0),
+                        );
+                        let words = tf!(
+                            "notice.preset.saved",
+                            name = preset.name,
+                            verb = text_named(if id.is_some() {
+                                "notice.preset.verb.saved"
+                            } else {
+                                "notice.preset.verb.added"
+                            }),
+                            rules = rules
+                        );
+                        app.notice = Some(Notice::Info(words.clone()));
+                        app.toast(ToastSpec::success(words));
+                    }
                 }
                 Err(error) => {
                     let what = text_named(if id.is_some() {
@@ -5051,7 +5165,12 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
-        Msg::PresetRemoved { id, name, result } => {
+        Msg::PresetRemoved {
+            id,
+            name,
+            result,
+            reapplied,
+        } => {
             match result {
                 Ok(true) => {
                     // The draft was on the preset that is gone: it is a blank
@@ -5066,9 +5185,13 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         app.rule_editor = false;
                     }
                     app.load();
-                    let words = tf!("notice.preset.removed", name = name);
-                    app.notice = Some(Notice::Info(words.clone()));
-                    app.toast(ToastSpec::success(words));
+                    // The removal's own success words stand down when rows
+                    // were put on the default's rules: that count is the story.
+                    if !report_reapplies(app, &reapplied) {
+                        let words = tf!("notice.preset.removed", name = name);
+                        app.notice = Some(Notice::Info(words.clone()));
+                        app.toast(ToastSpec::success(words));
+                    }
                 }
                 Ok(false) => {
                     let words = tf!("notice.preset.already-removed", name = name);
@@ -5098,6 +5221,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             config,
             preset,
             result,
+            reapplied,
         } => {
             match result {
                 Ok(row) => {
@@ -5106,15 +5230,22 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                         *slot = row;
                     }
                     app.sync();
-                    let words = match preset.as_deref() {
-                        Some(id) => tf!(
-                            "notice.preset.attached",
-                            name = name,
-                            preset = app.preset_display_name(id)
-                        ),
-                        None => tf!("notice.preset.detached", name = name),
-                    };
-                    app.notice = Some(Notice::Info(words));
+                    // The attach's own words stand down when the row took the
+                    // new rules as it served: that is the story.
+                    if !report_reapplies(app, &reapplied) {
+                        let words = match preset.as_deref() {
+                            Some(id) => tf!(
+                                "notice.preset.attached",
+                                name = name,
+                                preset = app.preset_display_name(id)
+                            ),
+                            None => tf!("notice.preset.detached", name = name),
+                        };
+                        app.notice = Some(Notice::Info(words));
+                    }
+                    // The engine may have re-applied the row: `running` is
+                    // the engine's word, read back whole.
+                    app.load();
                 }
                 Err(error) => {
                     let name = app.row(&config).map_or(config, |row| row.name.clone());
@@ -5128,14 +5259,23 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
-        Msg::GlobalPresetSaved { id, result } => {
+        Msg::GlobalPresetSaved {
+            id,
+            result,
+            reapplied,
+        } => {
             match result {
                 Ok(saved_id) => {
                     app.global_preset_id = saved_id;
-                    let label = app.preset_display_name(&app.global_preset_id).to_owned();
-                    let words = tf!("form.preset.global.updated", name = label);
-                    app.notice = Some(Notice::Info(words.clone()));
-                    app.toast(ToastSpec::success(words));
+                    // The change's own success words stand down when rows
+                    // were put on the new default: that count is the story.
+                    if !report_reapplies(app, &reapplied) {
+                        let label = app.preset_display_name(&app.global_preset_id).to_owned();
+                        let words = tf!("form.preset.global.updated", name = label);
+                        app.notice = Some(Notice::Info(words.clone()));
+                        app.toast(ToastSpec::success(words));
+                    }
+                    app.load();
                 }
                 Err(error) => {
                     let words = store_words(&error);
@@ -5540,6 +5680,48 @@ fn set_running(app: &mut App, id: &str, running: bool) {
         app.running.remove(id);
         app.started_at.remove(id);
     }
+}
+
+/// What a preset change's re-applies say, said once: every refusal is its
+/// own error notice and toast naming the row and why it kept its previous
+/// rules. Returns whether anything was said: then the caller's own success
+/// words stand down, so one action never stacks two success toasts and a
+/// refusal is never covered by a success line.
+fn report_reapplies(app: &mut App, reapplied: &[(String, Restart)]) -> bool {
+    let mut refused = false;
+    for (id, restart) in reapplied {
+        if let Restart::RolledBack(why) = restart {
+            refused = true;
+            let name = app
+                .row(id)
+                .map_or_else(|| id.clone(), |row| row.name.clone());
+            // The engine names the row inside its own preset refusal; the
+            // notice already does, so the envelope is not said twice.
+            let words = match why {
+                EngineError::BadPreset { detail, .. } => detail.clone(),
+                other => crate::forms::engine_words(other),
+            };
+            let error = tf!(
+                "notice.preset.reapply-failed",
+                name = name,
+                error = trim_sentence(&words)
+            );
+            app.notice = Some(Notice::Error(error.clone()));
+            app.toast(ToastSpec::error(error));
+        }
+    }
+    let moved = reapplied
+        .iter()
+        .filter(|(_, restart)| matches!(restart, Restart::Restarted))
+        .count();
+    if moved > 0 {
+        let words = tp!("notice.preset.reapplied", moved);
+        app.toast(ToastSpec::success(words.clone()));
+        if !refused {
+            app.notice = Some(Notice::Info(words));
+        }
+    }
+    moved > 0 || refused
 }
 
 /// The kit keys a row by its element key, `row-{id}`; state tracks the domain id.

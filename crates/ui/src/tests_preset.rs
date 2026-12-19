@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use manyproxy_core::preset::{
     builtin_starter_templates, GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID,
 };
-use manyproxy_core::{NewConfig, RoutePreset, Secret, Store};
+use manyproxy_core::{FakeHandle, NewConfig, RoutePreset, Secret, Store};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
@@ -1494,6 +1494,363 @@ fn route_facts(rt: &Runtime<App>) -> Vec<String> {
         .map(|key| words_under(rt, key))
         .collect()
 }
+
+// --- A preset change reaches the rows that serve ----------------------------
+
+/// Starts `names` through the window, as a user does, and lands the jobs:
+/// the worker syncs the presets before each start, so what serves is
+/// compiled from the store as it stands.
+fn serve(h: &mut Harness, names: &[&str]) {
+    for name in names {
+        let id = h.row(name).id.clone();
+        h.rt.update(|app, _| app.select_config(&id));
+        h.click("start-stop");
+        h.run_jobs();
+        assert!(
+            h.worker.engine.is_running(&id),
+            "{name} serves: {}",
+            status_text(&h.rt)
+        );
+    }
+}
+
+/// The document the engine last handed its main shard, as JSON.
+fn served_document(handle: &FakeHandle) -> serde_json::Value {
+    serde_json::from_str(
+        &handle
+            .last_config()
+            .expect("the engine was handed a document"),
+    )
+    .expect("the document is JSON")
+}
+
+/// The rules compiled for `port`'s listener: every rule scoped to it.
+fn rules_for_port(document: &serde_json::Value, port: u16) -> Vec<String> {
+    document["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|rule| rule.contains(&format!("IN-PORT,{port}")))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A preset edit reaches the rows that serve with it: the two serving rows
+/// are re-applied on the new rules, the stopped one is left alone, and one
+/// notice counts the rows that moved.
+#[test]
+fn editing_a_preset_reapplies_to_its_serving_rows() {
+    let (engine, handle) = EngineController::fake();
+    let mut store = library();
+    let preset = add_preset(&mut store, "Office", office_rules());
+    for name in ["Work", "Home", "Spare"] {
+        let id = h_row_id(&store, name);
+        store
+            .set_config_preset(&id, Some(&preset.id))
+            .expect("attach");
+    }
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    serve(&mut h, &["Work", "Home"]);
+    let spare = h.row("Spare").id;
+    let before = rules_for_port(&served_document(&handle), 10801);
+    assert!(
+        before
+            .iter()
+            .any(|rule| rule.contains("DOMAIN-SUFFIX,corp.example")),
+        "the old rules serve: {before:?}"
+    );
+
+    h.rt.update(|app, tx| {
+        app.open_presets(tx);
+        let preset = app.presets[0].clone();
+        app.edit_preset(&preset, tx);
+        app.preset_form.rules =
+            vec![serde_json::json!({"action": "reject", "domain_suffix": ["ads.example"]})];
+    });
+    settle(&mut h.rt, 120);
+    let checks_before = handle.check_calls();
+    h.click("preset-commit");
+    drain(&mut h);
+
+    // One re-apply per serving row: each hands the engine a regenerated
+    // document, and mihomo's check runs on each.
+    assert_eq!(
+        handle.check_calls(),
+        checks_before + 2,
+        "the two serving rows were re-applied"
+    );
+    let after = rules_for_port(&served_document(&handle), 10801);
+    assert!(
+        after
+            .iter()
+            .any(|rule| rule.contains("DOMAIN-SUFFIX,ads.example")),
+        "the new rules serve: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|rule| rule.contains("corp.example")),
+        "the old rule is gone: {after:?}"
+    );
+    for name in ["Work", "Home"] {
+        let id = h.row(name).id;
+        assert!(h.worker.engine.is_running(&id), "{name} keeps serving");
+        assert!(
+            h.rt.state.running.contains(&id),
+            "{name} reads serving: {:?}",
+            status_text(&h.rt)
+        );
+    }
+    assert!(
+        !h.worker.engine.is_running(&spare),
+        "the stopped row was not started"
+    );
+    assert_eq!(
+        status_text(&h.rt),
+        "2 serving configs now use the new rules.",
+        "{}",
+        toast_words(&h.rt)
+    );
+    assert_eq!(h.rt.state.toasts.len(), 1, "one toast, not one per row");
+}
+
+/// The global default moves: only the rows that inherit it are re-applied.
+/// A row with its own preset compiles the same rules as before.
+#[test]
+fn changing_the_global_default_reapplies_only_to_inheriting_rows() {
+    let (engine, handle) = EngineController::fake();
+    let mut store = library();
+    let preset = add_preset(&mut store, "Office", office_rules());
+    let home = h_row_id(&store, "Home");
+    store
+        .set_config_preset(&home, Some(&preset.id))
+        .expect("attach");
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    serve(&mut h, &["Work", "Home"]);
+    let (alpha, beta) = (h.row("Work").id, h.row("Home").id);
+    let beta_before = rules_for_port(&served_document(&handle), 10802);
+
+    h.rt.update(|app, tx| app.open_presets(tx));
+    settle(&mut h.rt, 120);
+    let checks_before = handle.check_calls();
+    h.click("preset-global-proxy-all");
+    drain(&mut h);
+
+    assert_eq!(
+        handle.check_calls(),
+        checks_before + 1,
+        "one re-apply: the inheriting row alone"
+    );
+    let document = served_document(&handle);
+    // Proxy all pins the listener to its proxy and scopes no rules to it.
+    let alpha_listener = document["listeners"]
+        .as_array()
+        .expect("listeners")
+        .iter()
+        .find(|listener| listener["port"] == serde_json::json!(10801))
+        .expect("the inheriting row's listener");
+    assert!(
+        !alpha_listener["proxy"].is_null(),
+        "the inheriting row is pinned to its proxy now: {alpha_listener}"
+    );
+    assert_eq!(
+        rules_for_port(&document, 10802),
+        beta_before,
+        "the row with its own preset is untouched"
+    );
+    for id in [&alpha, &beta] {
+        assert!(h.worker.engine.is_running(id), "{id} keeps serving");
+    }
+    assert_eq!(
+        status_text(&h.rt),
+        "1 serving config now uses the new rules.",
+        "{}",
+        toast_words(&h.rt)
+    );
+}
+
+/// A chain cannot serve a preset that goes direct. When an edit makes the
+/// preset a serving chain row uses direct-only, the engine refuses the
+/// re-apply, the row keeps its previous rules, and one error notice says
+/// so by name.
+#[test]
+fn a_refused_reapply_keeps_the_previous_rules() {
+    let (engine, handle) = EngineController::fake();
+    let mut store = Store::open_in_memory().expect("in-memory store opens");
+    let chain = store
+        .add(NewConfig {
+            name: "Tokyo Chain".to_owned(),
+            protocol: "chain".to_owned(),
+            params: Secret::new(CHAIN_PARAMS),
+            group: "work".to_owned(),
+            bind_ip: "127.0.0.1".to_owned(),
+            port: "10902".to_owned(),
+        })
+        .expect("chain adds");
+    let preset = add_preset(&mut store, "No bypass", office_rules());
+    // A chain may not serve `direct` rules, so the preset starts without
+    // them: a route-only preset.
+    store
+        .set_preset_rules(
+            &preset.id,
+            &[serde_json::json!({"action": "route", "domain_suffix": ["corp.example"]})],
+        )
+        .expect("route-only rules");
+    store
+        .set_config_preset(&chain.id, Some(&preset.id))
+        .expect("attach");
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    serve(&mut h, &["Tokyo Chain"]);
+    let before = rules_for_port(&served_document(&handle), 10902);
+    assert!(
+        before.iter().any(|rule| rule.contains("corp.example")),
+        "the chain serves the route-only preset: {before:?}"
+    );
+
+    h.rt.update(|app, tx| {
+        app.open_presets(tx);
+        let preset = app.presets[0].clone();
+        app.edit_preset(&preset, tx);
+        app.preset_form.rules = vec![serde_json::json!({"action": "direct"})];
+    });
+    settle(&mut h.rt, 120);
+    h.click("preset-commit");
+    drain(&mut h);
+
+    assert!(
+        h.worker.engine.is_running(&chain.id),
+        "the chain still serves"
+    );
+    assert!(
+        h.rt.state.running.contains(&chain.id),
+        "and reads serving: {:?}",
+        status_text(&h.rt)
+    );
+    let after = rules_for_port(&served_document(&handle), 10902);
+    assert_eq!(after, before, "it serves its previous rules");
+    let status = status_text(&h.rt);
+    assert!(
+        status.starts_with("Tokyo Chain keeps its previous rules: "),
+        "the notice names the row and what it kept: {status}"
+    );
+    assert!(
+        status.contains("cannot use \"direct\" rules"),
+        "and the engine's refusal: {status}"
+    );
+    assert_eq!(
+        status.matches("Tokyo Chain").count(),
+        1,
+        "the row is named once, not again inside the engine's envelope: {status}"
+    );
+    assert_eq!(h.rt.state.toasts.len(), 1, "one error toast");
+}
+
+/// Removing a preset detaches its rows, and a detached row that serves is
+/// re-applied on the global default it inherits now.
+#[test]
+fn removing_a_preset_reapplies_its_detached_serving_rows() {
+    let (engine, handle) = EngineController::fake();
+    let mut store = library();
+    let preset = add_preset(&mut store, "Office", office_rules());
+    for name in ["Work", "Home"] {
+        let id = h_row_id(&store, name);
+        store
+            .set_config_preset(&id, Some(&preset.id))
+            .expect("attach");
+    }
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    serve(&mut h, &["Work"]);
+    let work = h.row("Work").id;
+    let before = rules_for_port(&served_document(&handle), 10801);
+
+    h.rt.update(|app, tx| app.open_presets(tx));
+    settle(&mut h.rt, 120);
+    let checks_before = handle.check_calls();
+    h.click(&format!("preset-remove-{}", preset.id));
+    settle(&mut h.rt, 120);
+    h.click("remove-preset-remove");
+    drain(&mut h);
+
+    assert_eq!(row_preset(&mut h, "Work"), None, "detached");
+    assert_eq!(row_preset(&mut h, "Home"), None, "detached");
+    assert_eq!(
+        handle.check_calls(),
+        checks_before + 1,
+        "the serving row alone is re-applied: the stopped one never served"
+    );
+    let after = rules_for_port(&served_document(&handle), 10801);
+    assert_ne!(after, before, "it serves the global default's rules now");
+    assert!(
+        after
+            .iter()
+            .any(|rule| rule.contains("IP-CIDR,127.0.0.0/8")),
+        "Bypass LAN, the default: {after:?}"
+    );
+    assert!(h.worker.engine.is_running(&work), "and keeps serving");
+    assert_eq!(
+        status_text(&h.rt),
+        "1 serving config now uses the new rules.",
+        "{}",
+        toast_words(&h.rt)
+    );
+}
+
+/// Attaching a preset to a row that serves applies it at once: the store
+/// write lands and the engine re-applies the row on the new rules, with no
+/// Stop and Start.
+#[test]
+fn attaching_a_preset_to_a_serving_row_applies_at_once() {
+    let (engine, handle) = EngineController::fake();
+    let mut store = library();
+    let preset = add_preset(&mut store, "Office", office_rules());
+    let mut h = Harness::with_engine(store, engine);
+    h.load();
+    serve(&mut h, &["Work"]);
+    let work = h.row("Work").id;
+    let checks_before = handle.check_calls();
+
+    h.rt.update(|app, _| app.open_attach(&work));
+    settle(&mut h.rt, 120);
+    h.click(&format!("preset-attach-{}", preset.id));
+    drain(&mut h);
+
+    assert_eq!(
+        row_preset(&mut h, "Work").as_deref(),
+        Some(preset.id.as_str()),
+        "attached"
+    );
+    assert_eq!(
+        handle.check_calls(),
+        checks_before + 1,
+        "the engine re-applied the row"
+    );
+    let after = rules_for_port(&served_document(&handle), 10801);
+    assert!(
+        after
+            .iter()
+            .any(|rule| rule.contains("DOMAIN-SUFFIX,corp.example")),
+        "the preset's rules serve: {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|rule| rule.contains("IP-CIDR,127.0.0.0/8")),
+        "the global default's direct rule is gone from this port: {after:?}"
+    );
+    assert!(h.worker.engine.is_running(&work), "still serving");
+    assert_eq!(
+        status_text(&h.rt),
+        "1 serving config now uses the new rules.",
+        "{}",
+        toast_words(&h.rt)
+    );
+}
+
+/// The chain a row may serve: two hops, as the editor writes them.
+const CHAIN_PARAMS: &str = r#"{"nodes":[{"type":"shadowsocks","server":"198.51.100.9","server_port":8388,"method":"aes-128-gcm","password":"hop1"}]}"#;
 
 // --- The scan ---------------------------------------------------------------
 
