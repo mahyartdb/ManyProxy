@@ -1,6 +1,9 @@
 
 name: live
 
+# The one proof CI cannot give on its own: the generated documents checked
+# by the real, digest-pinned engine. Runs on every push to a release branch
+# and by hand with another mihomo version.
 on:
   workflow_dispatch:
     inputs:
@@ -8,6 +11,8 @@ on:
         description: "Pinned mihomo version (generator target)"
         required: true
         default: "1.19.34"
+  push:
+    branches: [master, integration]
 
 concurrency:
   group: live-${{ github.ref }}
@@ -19,6 +24,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  MIHOMO_VERSION: "1.19.34"
 
 jobs:
   live-windows:
@@ -36,11 +42,27 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # CI's test job owns writes to this key; this job only reads, so
+          # the dependency layer is built once for both.
+          shared-key: windows
+          save-if: false
+
+      # A push uses the pin this file carries; a hand-run may name another
+      # version. `inputs.*` is empty off a dispatch, so the pin stands.
+      - name: Resolve the mihomo pin
+        shell: pwsh
+        env:
+          DISPATCHED: ${{ inputs.mihomo_version }}
+        run: |
+          if ("${env:DISPATCHED}" -ne "") { "MIHOMO_VERSION=${env:DISPATCHED}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - name: Fetch pinned mihomo (no silent downloads in the app itself; print URL, download)
         shell: pwsh
-        env:
-          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:MIHOMO_VERSION
@@ -53,13 +75,11 @@ jobs:
       - name: Verify mihomo amd64 zip against the committed pin
         uses: ./.github/actions/verify-sidecar
         with:
-          file: ${{ runner.temp }}\mihomo-windows-amd64-compatible-v${{ inputs.mihomo_version }}.zip
+          file: ${{ runner.temp }}\mihomo-windows-amd64-compatible-v${{ env.MIHOMO_VERSION }}.zip
           name: mihomo-windows-amd64-compatible-v1.19.34.zip
 
-      - name: Fetch pinned mihomo (extract and probe the pinned version)
+      - name: Extract mihomo and confirm it reports the pinned version
         shell: pwsh
-        env:
-          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:MIHOMO_VERSION
@@ -79,14 +99,20 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $reported -notlike "*$version*") { throw "target\debug\mihomo.exe reports '$reported' (exit $LASTEXITCODE), expected the pinned $version" }
           Write-Host $reported
 
-      - name: Live proofs (gated; hermetic suite runs first un-gated)
+      # Only the live tests: fmt, clippy and the hermetic suite are CI's job
+      # and already ran on this push. `MANYPROXY_LIVE_CHECK` turns on the
+      # tests the suite skips by default, and the filter keeps the run to
+      # them, so a red here names the engine, never an unrelated test.
+      - name: Live proofs against the real mihomo
         shell: pwsh
         env:
-          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
           MANYPROXY_LIVE_CHECK: "1"
           MANYPROXY_MIHOMO_BIN: "target\\debug\\mihomo.exe"
         run: |
-          cargo test --locked
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Opt-in live tests ran against mihomo $env:MIHOMO_VERSION (target\debug\mihomo.exe): mihomo -t over every generated document per protocol and the two-hop chain, plus a real start on the minimal document."
+          $ErrorActionPreference = "Stop"
+          # Exactly the tests the suite skips without MANYPROXY_LIVE_CHECK,
+          # by name: a substring would catch hermetic tests that merely have
+          # `live` in their name.
+          cargo nextest run --locked -E 'test(mihomo_live_check_via_real_binary) | test(mihomo_generated_documents_pass_the_real_binary_per_protocol) | test(mihomo_live_check_refuses_juicity_and_shadowtls) | test(mihomo_live_check_compiles_all_presets_starters_and_rich_matchers) | test(mihomo_live_traffic_proves_bypass_lan_direct_and_proxy_all_isolation) | test(t48_stub_executable_lifecycle)' 2>&1 | Tee-Object -FilePath live.log
+          if ($LASTEXITCODE -ne 0) { throw "the live mihomo tests failed (exit $LASTEXITCODE) — the generator and the pinned engine disagree; see live.log" }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Live tests ran against mihomo ${{ env.MIHOMO_VERSION }} (target\debug\mihomo.exe): mihomo -t over every generated document per protocol and the two-hop chain, a real start on the minimal document, the preset documents, and the refusal pin for juicity and shadow-tls."

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, integration]
   pull_request:
-    branches: [master]
+    branches: [master, integration]
 
 # A newer push on the same branch or PR supersedes this run; no reason to
 # keep paying for a runner that can only produce a stale result.
@@ -27,7 +27,6 @@ env:
 # resources. A Linux runner would need the full Rune system dependency set
 # (x11/wayland/vulkan) before it could compile anything, so the matrix stays
 # cheap instead of pretending to cover it.
-#
 # Clippy and test are separate jobs, not steps of one: clippy compiles
 # through clippy-driver, whose artifacts never mix with cargo test's, so in
 # the old single job the two phases simply queued (55s + 177s). Parallel
@@ -98,7 +97,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          # Both release branches save; a PR run only reads. `cancel-in-progress`
+          # above means one writer per branch, so the two never fight.
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/integration' }}
           cache-on-failure: true
       - uses: taiki-e/install-action@v2
         with:

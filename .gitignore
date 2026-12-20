@@ -2,11 +2,14 @@
 
 # Scratch output from browser-automation tooling (unrelated to this app).
 .playwright-mcp/
-# Local cargo build config (shared target dir with the Herdr worktrees).
+# Local cargo build config.
 .cargo/
 
 # Local live-test sandbox (app + throwaway db).
 .sandbox-run/
+
+# Staged release exe beside mihomo.exe and a real test library, for manual passes.
+/smoke-stage/
 
 # Headless renders and tree dumps from the app's --snap and --tree flags.
 /out/
