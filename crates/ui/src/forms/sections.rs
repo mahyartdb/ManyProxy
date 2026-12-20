@@ -20,19 +20,19 @@ use std::collections::BTreeMap;
 
 use manyproxy_core::{
     fold_amneziawg_into_params, fold_anytls_into_params, fold_chain_nodes_into_params,
-    fold_dial_into_params, fold_extra_into_params, fold_http_into_params,
-    fold_hysteria_into_params, fold_mux_into_params, fold_naive_into_params,
+    fold_dial_into_params, fold_http_into_params, fold_hysteria_into_params,
+    fold_masque_into_params, fold_mux_into_params, fold_naive_into_params,
     fold_shadowsocks_inner_into_params, fold_shadowtls_into_params, fold_snell_into_params,
-    fold_socks_into_params, fold_ssh_into_params, fold_tls_forced_into_params,
-    fold_tls_optional_into_params, fold_tls_vmess_into_params, fold_transport_into_params,
-    fold_trojan_inner_into_params, fold_tuic_into_params, fold_vless_inner_into_params,
-    fold_vmess_inner_into_params, fold_wireguard_into_params, fold_xray_into_params,
-    guided_prefill_bool, guided_prefill_value, vmess_cipher_value, vmess_tls_enabled, AmneziaFold,
-    AnytlsFold, DialFold, ExtraFold, HttpFold, HysteriaFold, MuxFold, NaiveFold, ShadowTlsFold,
-    SnellFold, SocksFold, SshFold, TlsForcedFold, TlsOptionalFold, TransportFold, TuicFold,
-    WireguardFold, XrayFold, AWG_VERSIONS, HY_AUTH_TYPES, NAIVE_CC_MODES, SHADOWTLS_VERSIONS,
-    SNELL_VERSIONS, SOCKS_VERSIONS, SS_METHODS, TUIC_CC_MODES, TUIC_RELAY_MODES, VMESS_CIPHERS,
-    XRAY_FLOWS, XRAY_MUX_MODES, XRAY_NETWORKS,
+    fold_socks_into_params, fold_ssh_into_params, fold_tailscale_into_params,
+    fold_tls_forced_into_params, fold_tls_optional_into_params, fold_tls_vmess_into_params,
+    fold_transport_into_params, fold_trojan_inner_into_params, fold_tuic_into_params,
+    fold_vless_inner_into_params, fold_vmess_inner_into_params, fold_wireguard_into_params,
+    fold_xray_into_params, guided_prefill_bool, guided_prefill_value, vmess_cipher_value,
+    vmess_tls_enabled, AmneziaFold, AnytlsFold, DialFold, HttpFold, HysteriaFold, MasqueFold,
+    MuxFold, NaiveFold, ShadowTlsFold, SnellFold, SocksFold, SshFold, TailscaleFold, TlsForcedFold,
+    TlsOptionalFold, TransportFold, TuicFold, WireguardFold, XrayFold, AWG_VERSIONS, HY_AUTH_TYPES,
+    NAIVE_CC_MODES, SHADOWTLS_VERSIONS, SNELL_VERSIONS, SOCKS_VERSIONS, SS_METHODS, TUIC_CC_MODES,
+    TUIC_RELAY_MODES, VMESS_CIPHERS, XRAY_FLOWS, XRAY_MUX_MODES, XRAY_NETWORKS,
 };
 use rune::{col, row, text, El, TextEdit, Tx};
 use rune_kit::{
@@ -40,9 +40,7 @@ use rune_kit::{
     Switch,
 };
 
-use crate::dialog::{
-    dialog_field, field_control, labelled_input, labelled_masked_input, labelled_textarea,
-};
+use crate::dialog::{dialog_field, field_control, labelled_input, labelled_masked_input};
 use crate::i18n::text_named;
 use crate::t;
 
@@ -137,6 +135,14 @@ pub mod field {
     pub const WG_MTU: &str = "wg_mtu";
     pub const WG_WORKERS: &str = "wg_workers";
     pub const WG_SYS_IFC: &str = "wg_sys_ifc";
+    pub const TS_HOSTNAME: &str = "ts_hostname";
+    pub const TS_CONTROL_URL: &str = "ts_control_url";
+    pub const TS_EPHEMERAL: &str = "ts_ephemeral";
+    pub const MQ_PUBLIC_KEY: &str = "mq_public_key";
+    pub const MQ_ADDRESS: &str = "mq_address";
+    pub const MQ_SNI: &str = "mq_sni";
+    pub const MQ_INSECURE: &str = "mq_insecure";
+    pub const MQ_MTU: &str = "mq_mtu";
     pub const AWG_ENABLE: &str = "awg_enable";
     pub const AWG_VERSION: &str = "awg_version";
     pub const AWG_JC: &str = "awg_jc";
@@ -175,9 +181,6 @@ pub mod field {
     pub const XRAY_NETWORK: &str = "xray_network";
     pub const XRAY_MODE: &str = "xray_mode";
     pub const XRAY_MUX: &str = "xray_mux";
-    pub const EXTRA_EXE: &str = "extra_exe";
-    pub const EXTRA_ARGS: &str = "extra_args";
-    pub const EXTRA_CONFIG: &str = "extra_config";
     pub const S1_NETWORK: &str = "s1_network";
     pub const S1_PATH: &str = "s1_path";
     pub const S1_HOST: &str = "s1_host";
@@ -261,6 +264,12 @@ const ALL_FIELDS: &[&str] = &[
     field::WG_DNS,
     field::WG_MTU,
     field::WG_WORKERS,
+    field::TS_HOSTNAME,
+    field::TS_CONTROL_URL,
+    field::MQ_PUBLIC_KEY,
+    field::MQ_ADDRESS,
+    field::MQ_SNI,
+    field::MQ_MTU,
     field::AWG_VERSION,
     field::AWG_JC,
     field::AWG_JMIN,
@@ -296,9 +305,6 @@ const ALL_FIELDS: &[&str] = &[
     field::XRAY_NETWORK,
     field::XRAY_MODE,
     field::XRAY_MUX,
-    field::EXTRA_EXE,
-    field::EXTRA_ARGS,
-    field::EXTRA_CONFIG,
     field::S1_NETWORK,
     field::S1_PATH,
     field::S1_HOST,
@@ -329,6 +335,8 @@ const ALL_FLAGS: &[&str] = &[
     field::NAIVE_QUIC,
     field::SNELL_REUSE,
     field::WG_SYS_IFC,
+    field::TS_EPHEMERAL,
+    field::MQ_INSECURE,
     field::AWG_ENABLE,
     field::AWG_TRAILERS,
     field::AWG_COOKIES,
@@ -431,8 +439,9 @@ impl Sections {
                 | "shadowtls"
                 | "wireguard"
                 | "amneziawg"
+                | "tailscale"
+                | "masque"
                 | "xray"
-                | "extra-core"
                 | "chain"
         )
     }
@@ -906,21 +915,58 @@ impl Sections {
                     guided_prefill_value(params_raw, &["xray_mux"]),
                 );
             }
-            "extra-core" => {
+            "tailscale" => {
                 put(
                     self,
-                    field::EXTRA_EXE,
-                    guided_prefill_value(params_raw, &["exe", "binary"]),
+                    field::TS_HOSTNAME,
+                    guided_prefill_value(params_raw, &["hostname"]),
                 );
                 put(
                     self,
-                    field::EXTRA_ARGS,
-                    guided_prefill_value(params_raw, &["args"]),
+                    field::TS_CONTROL_URL,
+                    guided_prefill_value(params_raw, &["control_url", "control-url", "controlurl"]),
+                );
+                flag(
+                    self,
+                    field::TS_EPHEMERAL,
+                    guided_prefill_bool(params_raw, &["ephemeral"]),
+                );
+            }
+            "masque" => {
+                put(
+                    self,
+                    field::MQ_PUBLIC_KEY,
+                    guided_prefill_value(params_raw, &["public_key", "publickey"]),
                 );
                 put(
                     self,
-                    field::EXTRA_CONFIG,
-                    manyproxy_core::extra_config_prefill(params_raw),
+                    field::MQ_ADDRESS,
+                    guided_prefill_value(params_raw, &["address", "local_address", "ip"]),
+                );
+                put(
+                    self,
+                    field::MQ_SNI,
+                    guided_prefill_value(params_raw, &["sni", "peer"]),
+                );
+                flag(
+                    self,
+                    field::MQ_INSECURE,
+                    guided_prefill_bool(
+                        params_raw,
+                        &[
+                            "insecure",
+                            "allowInsecure",
+                            "allow_insecure",
+                            "allowinsecure",
+                            "skip-cert-verify",
+                            "skip_cert_verify",
+                        ],
+                    ),
+                );
+                put(
+                    self,
+                    field::MQ_MTU,
+                    guided_prefill_value(params_raw, &["mtu"]),
                 );
             }
             _ => {}
@@ -1375,12 +1421,24 @@ impl Sections {
                     mux: self.choice(field::XRAY_MUX),
                 },
             ),
-            "extra-core" => fold_extra_into_params(
+            "tailscale" => fold_tailscale_into_params(
                 params_raw,
-                &ExtraFold {
-                    exe: self.text(field::EXTRA_EXE),
-                    args: self.text(field::EXTRA_ARGS),
-                    config: self.text(field::EXTRA_CONFIG),
+                &TailscaleFold {
+                    auth_key: String::new(),
+                    hostname: self.text(field::TS_HOSTNAME),
+                    control_url: self.text(field::TS_CONTROL_URL),
+                    ephemeral: self.flag(field::TS_EPHEMERAL),
+                },
+            ),
+            "masque" => fold_masque_into_params(
+                params_raw,
+                &MasqueFold {
+                    private_key: String::new(),
+                    public_key: self.text(field::MQ_PUBLIC_KEY),
+                    address: self.text(field::MQ_ADDRESS),
+                    sni: self.text(field::MQ_SNI),
+                    insecure: self.flag(field::MQ_INSECURE),
+                    mtu: self.text(field::MQ_MTU),
                 },
             ),
             _ => params_raw.to_owned(),
@@ -1637,33 +1695,6 @@ fn secret_row(kit: &'static Kit, key: &'static str, value: &Sections, placeholde
             format!("config-{key}"),
             labelled_masked_input(&label, &edit)
                 .placeholder(placeholder)
-                .on_edit(on_edit)
-                .on_change(on_change)
-                .build(kit),
-        ),
-    )
-}
-
-/// A multi-line field bound to a section field.
-fn area_row(kit: &'static Kit, key: &'static str, value: &Sections, rows: usize) -> El {
-    let edit = value
-        .fields
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| TextEdit::new(""));
-    let label = named(&guided_key(key, "label"));
-    let help = named(&guided_key(key, "help"));
-    let (on_edit, on_change) = edit_accessor(key);
-    section_field(
-        kit,
-        key,
-        &label,
-        &help,
-        field_control(
-            format!("config-{key}"),
-            labelled_textarea(&label, &edit)
-                .rows(rows)
-                .auto_grow(rows, 10)
                 .on_edit(on_edit)
                 .on_change(on_change)
                 .build(kit),
@@ -2025,10 +2056,35 @@ fn block(
                 s,
             ));
         }
-        "extra-core" => {
-            rows.push(text_row(kit, field::EXTRA_EXE, s, "mihomo.exe"));
-            rows.push(text_row(kit, field::EXTRA_ARGS, s, ""));
-            rows.push(area_row(kit, field::EXTRA_CONFIG, s, 4));
+        "tailscale" => {
+            rows.push(text_row(kit, field::TS_HOSTNAME, s, ""));
+            rows.push(text_row(
+                kit,
+                field::TS_CONTROL_URL,
+                s,
+                "https://controlplane.tailscale.com",
+            ));
+            rows.push(switch_row(
+                kit,
+                field::TS_EPHEMERAL,
+                s.flag(field::TS_EPHEMERAL),
+            ));
+        }
+        "masque" => {
+            rows.push(text_row(kit, field::MQ_PUBLIC_KEY, s, ""));
+            rows.push(text_row(kit, field::MQ_ADDRESS, s, "10.0.0.2/32"));
+            rows.push(caption(
+                kit,
+                "config-masque-address-caption",
+                "form.config.guided.masque-address",
+            ));
+            rows.push(text_row(kit, field::MQ_SNI, s, ""));
+            rows.push(switch_row(
+                kit,
+                field::MQ_INSECURE,
+                s.flag(field::MQ_INSECURE),
+            ));
+            rows.push(text_row(kit, field::MQ_MTU, s, "1280"));
         }
         "chain" => rows.push(chain_block(form, kit, layer)),
         _ => {}
@@ -2295,8 +2351,9 @@ fn dial_section(form: &super::config::ConfigForm, kit: &'static Kit) -> El {
 
 /// The old chain_block: the hop picker and the hop list. Only hops the
 /// engine's own rules let stand are offered: `chain_hop_rule` decides per
-/// row, and a chain, an extra-core or full-config row, and a protocol no
-/// engine serves are never in the list.
+/// row, and a chain row and a protocol no engine serves are never in the
+/// list. The removed `custom-config` and `extra-core` kinds can no longer be
+/// stored, so no row of either kind can reach it.
 fn chain_block(form: &super::config::ConfigForm, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     let hops = manyproxy_core::chain_nodes_of(&form.params.text);
     let mut options: Vec<ComboboxOption> = vec![ComboboxOption::new(

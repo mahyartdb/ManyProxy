@@ -148,11 +148,12 @@ const CANONICAL: &[(&str, &[&str])] = &[
 ];
 
 /// True when a health probe can reach this protocol's row at its own
-/// `bind`/`port`. The probe is one loopback dial that does not depend on the
-/// protocol. False only for the protocols `engine::validate_activation`
-/// refuses, which have no endpoint. `extra-core` and `custom-config` rows get
-/// no listener from the engine, but the process they hand off to is expected
-/// to serve `bind`/`port`, so probing it reports whether it does.
+/// `bind`/`port`. The one mihomo engine gives every served row a loopback
+/// listener there, and the probe is one loopback dial that does not depend on
+/// the protocol. False exactly for the protocols `engine::validate_activation`
+/// refuses, which never get a listener: the kinds with no mihomo outbound
+/// type (`juicity`, `shadowtls`, `noise`) and the two retired kinds that held
+/// another engine's config (`custom-config`, `extra-core`).
 pub fn is_probeable_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol).is_some_and(|protocol| {
         !matches!(
@@ -160,8 +161,8 @@ pub fn is_probeable_protocol(protocol: &str) -> bool {
             Protocol::Juicity
                 | Protocol::Shadowtls
                 | Protocol::Noise
-                | Protocol::Tailscale
-                | Protocol::Masque
+                | Protocol::CustomConfig
+                | Protocol::ExtraCore
         )
     })
 }
@@ -315,16 +316,16 @@ mod tests {
         }
     }
 
-    /// The protocols Start refuses: the mihomo generator has no outbound
-    /// type for them, so they have no listener for a probe to dial. The last
-    /// two are outside the picker and the importer rejects their links, so
-    /// no stored row carries them; Start refuses them all the same.
+    /// The protocols Start refuses, in `Protocol::ALL` order: the kinds the
+    /// mihomo generator has no outbound type for, and the two retired kinds
+    /// (another engine's config; schema v8 deletes their rows). None gets a
+    /// listener for a probe to dial.
     const UNSERVABLE: &[Protocol] = &[
         Protocol::Shadowtls,
         Protocol::Noise,
+        Protocol::CustomConfig,
+        Protocol::ExtraCore,
         Protocol::Juicity,
-        Protocol::Tailscale,
-        Protocol::Masque,
     ];
 
     /// What Start does with one row of `protocol`, judged by the engine. `Ok`
@@ -391,11 +392,13 @@ mod tests {
                 json!({"server": "198.51.100.9", "server_port": 1194, "username": "u", "password": "p", "ca": "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----"})
             }
             "tailscale" => {
-                json!({"auth_key": "tskey-auth-abc"})
+                json!({"auth_key": "tskey-auth-abc", "ephemeral": true})
             }
             "masque" => {
-                json!({"server": "198.51.100.9", "server_port": 443, "uuid": UUID,
-                       "public_key": "PUBLIC", "private_key": "PRIVATE"})
+                json!({"server": "198.51.100.9", "server_port": 443,
+                       "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE",
+                       "private_key": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH",
+                       "address": "10.0.0.2/32"})
             }
             _ => json!({"server": "198.51.100.9", "server_port": 443}),
         };
@@ -445,25 +448,26 @@ mod tests {
             "awg",
             "xray-vless",
             "custom",
-            "custom_config",
-            "extracore",
             "chained",
+            // Served through a loopback listener like every other row.
+            "tailscale",
+            "masque",
         ] {
             assert!(is_probeable_protocol(alias), "alias {alias} is probeable");
         }
         for (raw, why) in [
             ("dial-up", "not a protocol"),
-            ("juicity", "importable, no mihomo outbound type"),
-            ("shadowtls", "importable, no mihomo outbound type"),
-            ("noise", "importable, no mihomo outbound type"),
+            ("juicity", "storable, no mihomo outbound type"),
+            ("shadowtls", "storable, no mihomo outbound type"),
+            ("shadow-tls", "alias of a kind with no mihomo outbound type"),
+            ("noise", "storable, no mihomo outbound type"),
             (
-                "tailscale",
-                "outside the picker, a mesh VPN not a proxy hop",
+                "custom-config",
+                "retired: held another engine's config, Start refuses it",
             ),
-            (
-                "masque",
-                "outside the picker, mihomo needs a local address the row has no field for",
-            ),
+            ("custom_config", "alias of a retired kind"),
+            ("extra-core", "retired: ran another engine's executable"),
+            ("extracore", "alias of a retired kind"),
         ] {
             assert!(!is_probeable_protocol(raw), "{why}: {raw}");
         }
@@ -471,8 +475,9 @@ mod tests {
 
     #[test]
     fn picker_protocols_parse_and_the_unservable_are_named() {
-        // The picker lists the 28 importable protocols. Under mihomo all but
-        // `juicity` start; mihomo has no juicity outbound type.
+        // The picker lists the 28 storable protocols. Under mihomo all but
+        // three start: mihomo has no juicity, shadowtls or noise outbound
+        // type (their rows may still be stored from older imports).
         let picker = crate::store::VALID_PROTOCOLS;
         assert_eq!(picker.len(), 28);
         let mut unservable_in_picker = Vec::new();
@@ -488,16 +493,15 @@ mod tests {
             [Protocol::Shadowtls, Protocol::Noise, Protocol::Juicity],
             "exactly these picker protocols cannot start"
         );
-        // Every protocol outside the picker is one of the two remaining kinds,
-        // which the importer does not offer yet, and Start refuses them too.
+        // The only protocols outside the picker are the two retired kinds:
+        // `Protocol` still parses them so a stored row is refused by name.
         for protocol in Protocol::ALL {
             let name = protocol.as_str();
-            if !picker.contains(&name) {
-                assert!(
-                    matches!(protocol, Protocol::Tailscale | Protocol::Masque),
-                    "{name} is outside the picker"
-                );
-            }
+            assert_eq!(
+                picker.contains(&name),
+                !matches!(protocol, Protocol::CustomConfig | Protocol::ExtraCore),
+                "{name} is in the picker exactly when it is storable"
+            );
         }
     }
 
@@ -547,12 +551,7 @@ mod tests {
                 }
             }
         }
-        for protocol in [
-            Protocol::Xray,
-            Protocol::CustomOutbound,
-            Protocol::CustomConfig,
-            Protocol::ExtraCore,
-        ] {
+        for protocol in [Protocol::Xray, Protocol::CustomOutbound] {
             assert!(
                 is_egress_only_protocol(protocol.as_str()),
                 "{} is egress-only",
@@ -565,8 +564,8 @@ mod tests {
             .count();
         assert_eq!(
             others,
-            Protocol::ALL.len() - 4,
-            "exactly four are egress-only"
+            Protocol::ALL.len() - 2,
+            "exactly two are egress-only"
         );
     }
 }

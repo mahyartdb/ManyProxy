@@ -18,35 +18,36 @@ take `mihomo.exe` from a fresh release ZIP, or from
 beside `manyproxy.exe`. You can replace a shipped engine with a newer build of
 the same program; keep the file name.
 
-## An engine of your own
-
-You can also serve a config through an executable ManyProxy does not ship. Add
-a config of the `extra-core` kind, name the executable, and give it its own
-config. Several such configs can serve at once, each on its own. The
-executable must be in the app folder, and you refer to it by its plain file
-name: a path is refused.
-
 ## What changed in this version
 
 ManyProxy used to ship three engines: sing-box, an AmneziaWG fork of it, and
 Xray. One mihomo process now does the work of all three, and the engine files
 in the ZIP go from about 81 MB to about 22 MB.
 
-- Every protocol the three engines served is still served, and two more are:
-  Mieru and TrustTunnel.
+- Every protocol the three engines served is still served, and three more are:
+  Mieru, TrustTunnel, and OpenVPN (from its `.ovpn` file). Tailscale and
+  MASQUE are served too.
 - Xray configs are served by mihomo as ordinary VLESS. The `xray` protocol is
   still a valid choice.
 - Chains no longer use bridge ports, so a chain is one config with one
   endpoint and nothing reserved behind it.
-- Routing presets can still be imported, edited and attached, but the engine
-  does not apply their rules. Each config always uses its own connection. The
-  presets are kept so they can be used again later.
+- Routing presets compile to rules inside each config's own endpoint and are
+  applied when it serves.
 
 ## Upgrading from an earlier version
 
 When ManyProxy starts after the upgrade it closes any sing-box, fork or Xray
 process that the previous version left running. You can delete those three
 executables; ManyProxy no longer uses them.
+
+Two row kinds from earlier versions are removed: `custom-config` (a
+hand-written config for another engine) and `extra-core` (a config that named
+an executable ManyProxy does not ship). On first start after this change,
+ManyProxy backs the library up beside itself, deletes both kinds, and says
+how many configs were removed and where the backup is. Neither kind can be
+added again: mihomo is the one engine, and a config written for another engine
+could never serve. `juicity` and `shadowtls` links are refused at import for
+the same reason: mihomo has no outbound for either protocol.
 
 ## Reserved ports
 

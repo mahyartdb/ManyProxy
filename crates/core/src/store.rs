@@ -36,14 +36,14 @@ pub const VALID_PROTOCOLS: &[&str] = &[
     "naive",
     "xray",
     "custom-outbound",
-    "custom-config",
-    "extra-core",
     "chain",
     "direct",
     "mieru",
     "juicity",
     "trusttunnel",
     "openvpn",
+    "tailscale",
+    "masque",
 ];
 
 pub const AUTO_PORT_START: u16 = 10801;
@@ -1594,13 +1594,41 @@ fn decode_bind_host_extras(raw: &str) -> Vec<String> {
 }
 
 fn canonical_protocol(raw: &str) -> Option<String> {
-    // The enum still knows tailscale and masque beyond this list; the store
-    // does not offer them yet, and an unstorable protocol must stay an
-    // "unknown protocol".
+    // `Protocol` still parses `custom-config` and `extra-core` (their aliases
+    // too) so a stored row of either kind is recognised and refused by name;
+    // neither is storable, so they stay "unknown protocols" here.
     Protocol::parse(raw)
         .map(Protocol::as_str)
         .filter(|protocol| VALID_PROTOCOLS.contains(protocol))
         .map(str::to_string)
+}
+
+/// The kinds the v8 migration deleted: each held a whole config for an engine
+/// the app no longer ships, so a row of that kind could never serve.
+const RETIRED_ENGINE_KINDS: &[(&str, &[&str])] = &[
+    (
+        "custom-config",
+        &[
+            "custom_config",
+            "custom-full",
+            "custom_full",
+            "custom-full-config",
+        ],
+    ),
+    ("extra-core", &["extra", "extra_core", "extracore"]),
+];
+
+/// The refusal for a row of a retired kind, when `protocol` spells one.
+fn retired_engine_kind_refusal(protocol: &str) -> Option<String> {
+    let lowered = protocol.trim().to_ascii_lowercase();
+    let kind = RETIRED_ENGINE_KINDS
+        .iter()
+        .find(|(kind, aliases)| lowered == *kind || aliases.contains(&lowered.as_str()))
+        .map(|(kind, _)| *kind)?;
+    Some(format!(
+        "the \"{kind}\" row kind was removed because it held another engine's config; \
+         mihomo is the only engine ManyProxy runs, so no row of that kind can serve"
+    ))
 }
 
 pub fn protocol_params_template(protocol: &str) -> String {
@@ -1609,10 +1637,7 @@ pub fn protocol_params_template(protocol: &str) -> String {
     }
     let canonical = canonical_protocol(protocol).unwrap_or_else(|| protocol.trim().to_string());
 
-    if matches!(
-        canonical.as_str(),
-        "direct" | "chain" | "custom-outbound" | "custom-config" | "extra-core"
-    ) {
+    if matches!(canonical.as_str(), "direct" | "chain" | "custom-outbound") {
         return format!("{{\"type\":\"{canonical}\"}}");
     }
     let port: u16 = match canonical.as_str() {
@@ -1627,6 +1652,12 @@ pub fn protocol_params_template(protocol: &str) -> String {
         "type".to_string(),
         serde_json::Value::String(canonical.clone()),
     );
+    if canonical == "tailscale" {
+        // A tailscale row joins a mesh through the control server its
+        // `auth-key` names; it dials no server of its own.
+        blank(&mut params, "auth_key");
+        return serde_json::Value::Object(params).to_string();
+    }
     params.insert(
         "server".to_string(),
         serde_json::Value::String(String::new()),
@@ -1671,6 +1702,11 @@ pub fn protocol_params_template(protocol: &str) -> String {
             blank(&mut params, "proto");
             blank(&mut params, "ca");
         }
+        "masque" => {
+            blank(&mut params, "private_key");
+            blank(&mut params, "public_key");
+            blank(&mut params, "address");
+        }
         _ => {}
     }
     serde_json::Value::Object(params).to_string()
@@ -1679,7 +1715,7 @@ pub fn protocol_params_template(protocol: &str) -> String {
 pub fn is_virtual_protocol(protocol: &str) -> bool {
     matches!(
         canonical_protocol(protocol).as_deref(),
-        Some("chain" | "custom-outbound" | "custom-config" | "extra-core" | "direct")
+        Some("chain" | "custom-outbound" | "direct")
     )
 }
 
@@ -3031,30 +3067,18 @@ pub fn fold_xray_into_params(params_raw: &str, fold: &XrayFold) -> String {
     }
 }
 
+/// The `tailscale` row's own fields, besides its credential. `auth_key` is
+/// the guided identity row's, and a section fold passes it empty: an empty
+/// value never writes, so the identity is never cleared from here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExtraFold {
-    pub exe: String,
-    pub args: String,
-    pub config: String,
+pub struct TailscaleFold {
+    pub auth_key: String,
+    pub hostname: String,
+    pub control_url: String,
+    pub ephemeral: bool,
 }
 
-fn fold_extra_config(obj: &mut serde_json::Map<String, serde_json::Value>, value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() {
-        return false;
-    }
-    let next = serde_json::from_str::<serde_json::Value>(value)
-        .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
-    match obj.get("config") {
-        Some(current) if current == &next => false,
-        _ => {
-            obj.insert("config".to_string(), next);
-            true
-        }
-    }
-}
-
-pub fn fold_extra_into_params(params_raw: &str, fold: &ExtraFold) -> String {
+pub fn fold_tailscale_into_params(params_raw: &str, fold: &TailscaleFold) -> String {
     let mut value: serde_json::Value = match serde_json::from_str(params_raw) {
         Ok(value) => value,
         Err(_) => return params_raw.to_string(),
@@ -3064,9 +3088,20 @@ pub fn fold_extra_into_params(params_raw: &str, fold: &ExtraFold) -> String {
         None => return params_raw.to_string(),
     };
     let mut changed = false;
-    changed |= fold_text_aliases(obj, "exe", &["exe", "binary"], &fold.exe);
-    changed |= fold_text_aliases(obj, "args", &["args"], &fold.args);
-    changed |= fold_extra_config(obj, &fold.config);
+    changed |= fold_text_aliases(
+        obj,
+        "auth_key",
+        &["auth_key", "auth-key", "authkey"],
+        &fold.auth_key,
+    );
+    changed |= fold_text_aliases(obj, "hostname", &["hostname"], &fold.hostname);
+    changed |= fold_text_aliases(
+        obj,
+        "control_url",
+        &["control_url", "control-url", "controlurl"],
+        &fold.control_url,
+    );
+    changed |= fold_bool_aliases(obj, "ephemeral", &["ephemeral"], fold.ephemeral);
     if changed {
         value.to_string()
     } else {
@@ -3074,56 +3109,71 @@ pub fn fold_extra_into_params(params_raw: &str, fold: &ExtraFold) -> String {
     }
 }
 
-pub fn extra_config_prefill(params_raw: &str) -> String {
-    let obj = serde_json::from_str::<serde_json::Value>(params_raw)
-        .ok()
-        .and_then(|value| value.as_object().cloned());
-    let Some(obj) = obj else {
-        return String::new();
-    };
-    let hit = obj
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("config"))
-        .map(|(_, value)| value);
-    match hit {
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(serde_json::Value::Object(_)) | Some(serde_json::Value::Array(_)) => {
-            hit.expect("config value present").to_string()
-        }
-        _ => String::new(),
-    }
+/// The `masque` row's own fields, besides its private key. `private_key` is
+/// the guided identity row's, and a section fold passes it empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MasqueFold {
+    pub private_key: String,
+    pub public_key: String,
+    pub address: String,
+    pub sni: String,
+    pub insecure: bool,
+    pub mtu: String,
 }
 
-pub fn validate_extra_params(params_raw: &str) -> Result<(), String> {
-    let obj = serde_json::from_str::<serde_json::Value>(params_raw)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .ok_or_else(|| "extra-core params must be JSON object".to_string())?;
-    let exe_ok = ["exe", "binary"].iter().any(|wanted| {
-        obj.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case(wanted)
-                && matches!(value, serde_json::Value::String(text) if !text.trim().is_empty())
-        })
-    });
-    if !exe_ok {
-        return Err("extra-core params need exe (pick the executable with Browse)".to_string());
+pub fn fold_masque_into_params(params_raw: &str, fold: &MasqueFold) -> String {
+    let mut value: serde_json::Value = match serde_json::from_str(params_raw) {
+        Ok(value) => value,
+        Err(_) => return params_raw.to_string(),
+    };
+    let obj = match value.as_object_mut() {
+        Some(obj) => obj,
+        None => return params_raw.to_string(),
+    };
+    let mut changed = false;
+    changed |= fold_text_aliases(
+        obj,
+        "private_key",
+        &["private_key", "privatekey"],
+        &fold.private_key,
+    );
+    changed |= fold_text_aliases(
+        obj,
+        "public_key",
+        &["public_key", "publickey"],
+        &fold.public_key,
+    );
+    // mihomo spells the local address `ip`; the params key every layer
+    // reads is `address`.
+    changed |= fold_text_aliases(
+        obj,
+        "address",
+        &["address", "local_address", "ip"],
+        &fold.address,
+    );
+    changed |= fold_text_aliases(obj, "sni", &["sni", "peer"], &fold.sni);
+    changed |= fold_bool_aliases(
+        obj,
+        "insecure",
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow_insecure",
+            "allowinsecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+        ],
+        fold.insecure,
+    );
+    // mihomo reads the MTU as a number; text that is not one is left as the
+    // user typed it in Advanced rather than silently dropped or coerced.
+    if fold.mtu.trim().parse::<u64>().is_ok() {
+        changed |= fold_number_text(obj, "mtu", &fold.mtu);
     }
-    let config = obj
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("config"))
-        .map(|(_, value)| value);
-    match config {
-        None => {
-            Err("extra-core params need config (passed to the executable as -c <file>)".to_string())
-        }
-        Some(serde_json::Value::String(text)) if text.trim().is_empty() => {
-            Err("extra-core params need config (passed to the executable as -c <file>)".to_string())
-        }
-        Some(serde_json::Value::String(text)) => serde_json::from_str::<serde_json::Value>(text)
-            .map(|_| ())
-            .map_err(|_| "extra-core config string must be valid JSON".to_string()),
-        Some(serde_json::Value::Object(_)) | Some(serde_json::Value::Array(_)) => Ok(()),
-        Some(_) => Err("extra-core config must be a JSON object or a JSON string".to_string()),
+    if changed {
+        value.to_string()
+    } else {
+        params_raw.to_string()
     }
 }
 
@@ -3141,18 +3191,15 @@ pub enum ChainHopRule {
 /// predicates decide, so the editor can never offer a row Start refuses.
 /// `Err` is the refusal a `NeverAHop` carries, naming why.
 pub fn chain_hop_rule(row: &ProxyConfig) -> Result<ChainHopRule, String> {
-    use crate::engine::{is_chain_protocol, is_custom_config_protocol, is_extra_core_protocol};
+    use crate::engine::is_chain_protocol;
     if is_chain_protocol(&row.protocol) {
         return Err(
             "chain hops cannot nest a chain (chains are flat — pick a non-chain row)".to_string(),
         );
     }
-    if is_extra_core_protocol(&row.protocol) || is_custom_config_protocol(&row.protocol) {
-        return Err(OUTSIDE_MAIN_ENGINE_HOP.to_string());
-    }
     // A row Start refuses has no listener to hop through either: the
-    // engine's served set decides (juicity, shadowtls, noise, and the three
-    // kinds outside the picker), so the two can never drift apart. `direct`
+    // engine's served set decides (the kinds with no mihomo outbound type,
+    // and the two retired kinds), so the two can never drift apart. `direct`
     // and custom outbounds are served without a mihomo arm, exactly as
     // `validate_activation` exempts them.
     if !crate::engine::mihomo_serves_protocol(&row.protocol)
@@ -3175,18 +3222,17 @@ pub fn chain_hop_rule(row: &ProxyConfig) -> Result<ChainHopRule, String> {
     Ok(ChainHopRule::AnyPosition)
 }
 
-/// The refusal for a hop that runs outside the main engine (an extra-core or
-/// full-config row, or an inline extra-core hop). Spelled once because the
-/// UI maps this exact text to its Fluent key.
+/// The refusal for a hop that ran outside the main engine: the two retired
+/// kinds, as a row or inline. Spelled once because the UI maps this exact
+/// text to its Fluent key.
 const OUTSIDE_MAIN_ENGINE_HOP: &str =
     "that row runs outside the main engine and is never a chain hop";
 
 /// Classifies a hand-written (inline) hop already sitting in a chain. An
-/// inline extra-core hop is the one case with no row behind it, and it is
-/// refused like the extra-core row it stands for; anything the engine files
-/// as Custom is last-only like the rows it bridges to. The engine refuses an
-/// inline autoselector only after filing it as plain, so that one flat-rule
-/// check is made here.
+/// inline hop of a retired kind is refused like the row it stands for;
+/// anything the engine files as Custom is last-only like the rows it bridges
+/// to. The engine refuses an inline autoselector only after filing it as
+/// plain, so that one flat-rule check is made here.
 pub fn chain_inline_hop_rule(
     node: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<ChainHopRule, String> {
@@ -3204,10 +3250,14 @@ pub fn chain_inline_hop_rule(
     }
     match inline_hop_kind("chain", "inline hop", node) {
         Ok(ChainHopKind::Standard) => Ok(ChainHopRule::AnyPosition),
-        // The engine refuses an inline extra-core hop at every position
-        // (`validate_chain_nodes`); the editor must never offer it, and the
-        // refusal is the one the UI already translates.
-        Ok(ChainHopKind::Extra) => Err(OUTSIDE_MAIN_ENGINE_HOP.to_string()),
+        // The engine refuses an inline hop of a retired kind at every
+        // position (`validate_chain_nodes`); the editor must never offer it,
+        // and the refusal is the one the UI already translates.
+        Err(EngineError::BadCustom { detail, .. })
+            if detail.contains("runs outside the main engine") =>
+        {
+            Err(OUTSIDE_MAIN_ENGINE_HOP.to_string())
+        }
         Ok(ChainHopKind::Custom) => Ok(ChainHopRule::MustBeLast),
         Err(error) => match error {
             EngineError::BadCustom { detail, .. } => Err(detail),
@@ -3241,11 +3291,16 @@ pub fn chain_hop_rejection(
                 return Some("that hop is egress-only and must be the last hop".to_string());
             }
             if candidate == ChainHopRule::LastAndOnlyOne {
+                // One egress-only hop per chain: a second one would force the
+                // first mid-chain, which the engine refuses at Start.
                 let surviving = existing.iter().enumerate().any(|(slot, rule)| {
                     *rule == ChainHopRule::LastAndOnlyOne && (!replacing || slot != index)
                 });
                 if surviving {
-                    return Some("at most one extra-core hop per chain".to_string());
+                    return Some(
+                        "only one egress-only hop fits a chain: a second would leave the first mid-chain"
+                            .to_string(),
+                    );
                 }
             }
             None
@@ -3373,12 +3428,22 @@ pub fn guided_identity_fields(protocol: &str) -> Option<GuidedIdentity> {
             read_keys: &["psk"],
             needs: "psk",
         },
+        "tailscale" => GuidedIdentity {
+            key: Some("auth_key"),
+            read_keys: &["auth_key", "auth-key", "authkey"],
+            needs: "auth_key",
+        },
+        "masque" => GuidedIdentity {
+            key: Some("private_key"),
+            read_keys: &["private_key", "privatekey"],
+            needs: "private_key, public_key and address",
+        },
         "socks" | "http" | "https" | "shadowtls" | "direct" => GuidedIdentity {
             key: None,
             read_keys: &[],
             needs: "no secret",
         },
-        "custom-outbound" | "custom-config" | "extra-core" | "chain" => GuidedIdentity {
+        "custom-outbound" | "chain" => GuidedIdentity {
             key: None,
             read_keys: &[],
             needs: "custom JSON",
@@ -3496,9 +3561,13 @@ pub fn guided_blank_field(params_raw: &str, protocol: &str) -> Option<(&'static 
     let value: serde_json::Value = serde_json::from_str(params_raw).ok()?;
     let obj = value.as_object()?;
 
+    // A tailscale row dials no server, exactly as `validate_protocol_params`
+    // exempts it: the form hides the Server and Server port rows for it, so
+    // a gap there could never be filled from the guided surface.
+    let needs_endpoint = canonical != "tailscale";
     let server_ok = lookup_case_insensitive(obj, &["server", "address"])
         .is_some_and(|server| !server.chars().any(|c| c.is_whitespace() || c.is_control()));
-    if !server_ok {
+    if needs_endpoint && !server_ok {
         return Some(("guided_server", "Server is required".to_string()));
     }
     let port_ok = ["server_port", "port", "serverPort"].iter().any(|key| {
@@ -3509,13 +3578,20 @@ pub fn guided_blank_field(params_raw: &str, protocol: &str) -> Option<(&'static 
             _ => false,
         }
     });
-    if !port_ok {
+    if needs_endpoint && !port_ok {
         return Some(("guided_port", "Server port is required".to_string()));
     }
     if matches!(canonical.as_str(), "vless" | "vmess" | "tuic" | "xray")
         && lookup_case_insensitive(obj, &["uuid", "id"]).is_none()
     {
         return Some(("uuid", "UUID is required".to_string()));
+    }
+    // The one credential the guided surface owns for tailscale is the
+    // identity row, which the form marks as `uuid`.
+    if canonical == "tailscale"
+        && lookup_case_insensitive(obj, &["auth_key", "auth-key", "authkey"]).is_none()
+    {
+        return Some(("uuid", "auth_key is required".to_string()));
     }
     None
 }
@@ -3573,13 +3649,17 @@ fn validate_protocol_params(
         match canonical_protocol(protocol_trimmed) {
             Some(protocol) => protocol,
             None => {
-                errors.push(FieldError::new(
-                    "protocol",
-                    format!(
-                        "unknown protocol '{protocol_trimmed}' (valid: {})",
-                        VALID_PROTOCOLS.join(", ")
-                    ),
-                ));
+                if let Some(refusal) = retired_engine_kind_refusal(protocol_trimmed) {
+                    errors.push(FieldError::new("protocol", refusal));
+                } else {
+                    errors.push(FieldError::new(
+                        "protocol",
+                        format!(
+                            "unknown protocol '{protocol_trimmed}' (valid: {})",
+                            VALID_PROTOCOLS.join(", ")
+                        ),
+                    ));
+                }
                 return None;
             }
         }
@@ -3610,32 +3690,39 @@ fn validate_protocol_params(
             return None;
         }
     };
-    if value_is_import_shaped(obj) {
-        let server = lookup_case_insensitive(obj, &["server", "address"]).unwrap_or_default();
-        if server.trim().is_empty() || server.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            errors.push(FieldError::new("params", "params need a valid server"));
-            return None;
-        }
-        let port_ok = match obj
-            .get("server_port")
-            .or_else(|| obj.get("port"))
-            .or_else(|| obj.get("serverPort"))
-        {
-            Some(serde_json::Value::Number(number)) => number
-                .as_u64()
-                .is_some_and(|port| (1..=65_535).contains(&port)),
-            Some(serde_json::Value::String(text)) => text
-                .trim()
-                .parse::<u32>()
-                .is_ok_and(|port| (1..=65_535).contains(&port)),
-            _ => false,
-        };
-        if !port_ok {
-            errors.push(FieldError::new(
-                "params",
-                "params need a valid server_port (1-65535)",
-            ));
-            return None;
+    // A tailscale row dials no server: it joins a mesh through the control
+    // server its `auth-key` names, so only the credential gate applies to it.
+    let needs_endpoint = canonical != "tailscale";
+    if value_is_import_shaped(obj) || !needs_endpoint {
+        if needs_endpoint {
+            let server = lookup_case_insensitive(obj, &["server", "address"]).unwrap_or_default();
+            if server.trim().is_empty()
+                || server.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                errors.push(FieldError::new("params", "params need a valid server"));
+                return None;
+            }
+            let port_ok = match obj
+                .get("server_port")
+                .or_else(|| obj.get("port"))
+                .or_else(|| obj.get("serverPort"))
+            {
+                Some(serde_json::Value::Number(number)) => number
+                    .as_u64()
+                    .is_some_and(|port| (1..=65_535).contains(&port)),
+                Some(serde_json::Value::String(text)) => text
+                    .trim()
+                    .parse::<u32>()
+                    .is_ok_and(|port| (1..=65_535).contains(&port)),
+                _ => false,
+            };
+            if !port_ok {
+                errors.push(FieldError::new(
+                    "params",
+                    "params need a valid server_port (1-65535)",
+                ));
+                return None;
+            }
         }
         let missing =
             |what: &str| FieldError::new("params", format!("{canonical} params need {what}"));
@@ -3661,6 +3748,12 @@ fn validate_protocol_params(
             "mieru" => has(&["username", "user"]) && has(&["password"]),
             "juicity" => has(&["uuid", "id"]) && has(&["password"]),
             "trusttunnel" => has(&["username", "user"]) && has(&["password"]),
+            "tailscale" => has(&["auth_key", "auth-key", "authkey"]),
+            "masque" => {
+                has(&["private_key", "privatekey"])
+                    && has(&["public_key", "publickey"])
+                    && has(&["address", "local_address", "ip"])
+            }
             _ => true,
         };
         if !credential_ok {
@@ -3681,6 +3774,8 @@ fn validate_protocol_params(
                 "mieru" => "username and password",
                 "juicity" => "uuid and password",
                 "trusttunnel" => "username and password",
+                "tailscale" => "auth_key",
+                "masque" => "private_key, public_key and address",
                 _ => "credentials",
             };
             errors.push(missing(what));
@@ -4981,7 +5076,11 @@ impl Store {
         Ok(())
     }
 
-    const SCHEMA_VERSION: i64 = 7;
+    const SCHEMA_VERSION: i64 = 8;
+
+    /// The meta key the v8 migration writes when it removed stored rows of the
+    /// two retired kinds, so the UI can tell the user once.
+    pub const META_UPGRADE_REMOVED_ROWS_V8: &str = "upgrade_removed_rows_v8";
 
     const MIN_SQLITE: (i64, i64, i64) = (3, 37, 0);
 
@@ -5301,6 +5400,10 @@ impl Store {
             }
         }
 
+        if version < 8 {
+            self.remove_retired_engine_rows()?;
+        }
+
         for (table, column) in [
             ("proxy_configs", "subscription_id"),
             ("proxy_configs", "identity_key"),
@@ -5340,6 +5443,60 @@ impl Store {
 
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {};", Self::SCHEMA_VERSION))?;
+        Ok(())
+    }
+
+    /// The v8 migration: `custom-config` and `extra-core` rows held another
+    /// engine's config, and no second engine ships any more, so they can
+    /// never serve. They are deleted with their health rows in one
+    /// transaction. No tombstone: these rows never came from a subscription
+    /// rotation that could bring them back.
+    fn remove_retired_engine_rows(&mut self) -> Result<(), StoreError> {
+        let counts: (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*) FILTER (WHERE protocol = 'custom-config'),
+                    COUNT(*) FILTER (WHERE protocol = 'extra-core')
+             FROM proxy_configs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (custom_config, extra_core) = counts;
+        if custom_config + extra_core == 0 {
+            return Ok(());
+        }
+        let backup = match self.db_path.clone() {
+            Some(path) => Self::backup_db_file(&path, now_unix())?
+                .to_string_lossy()
+                .into_owned(),
+            None => String::new(),
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM health_snapshots
+             WHERE config_id IN (SELECT id FROM proxy_configs
+                                 WHERE protocol IN ('custom-config', 'extra-core'))",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM health_history
+             WHERE config_id IN (SELECT id FROM proxy_configs
+                                 WHERE protocol IN ('custom-config', 'extra-core'))",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM proxy_configs WHERE protocol IN ('custom-config', 'extra-core')",
+            [],
+        )?;
+        Self::meta_write(
+            &tx,
+            Self::META_UPGRADE_REMOVED_ROWS_V8,
+            &serde_json::json!({
+                "custom-config": custom_config,
+                "extra-core": extra_core,
+                "backup": backup,
+            })
+            .to_string(),
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -14126,13 +14283,7 @@ mod tests {
 
     #[test]
     fn review_virtual_templates_commit_and_brutal_gate() {
-        for virtual_proto in [
-            "chain",
-            "custom-outbound",
-            "custom-config",
-            "extra-core",
-            "direct",
-        ] {
+        for virtual_proto in ["chain", "custom-outbound", "direct"] {
             let template = protocol_params_template(virtual_proto);
             let value: serde_json::Value =
                 serde_json::from_str(&template).expect("virtual template is JSON");
@@ -14146,7 +14297,7 @@ mod tests {
             );
         }
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        for virtual_proto in ["chain", "custom-config", "direct"] {
+        for virtual_proto in ["chain", "direct"] {
             store
                 .add(NewConfig {
                     name: format!("{virtual_proto} row"),
@@ -14191,23 +14342,21 @@ mod tests {
 
     #[test]
     fn t01_picker_virtual_and_pristine_rules() {
+        // 28 before: minus the two retired kinds, plus tailscale and masque.
         assert_eq!(
             VALID_PROTOCOLS.len(),
             28,
-            "picker lists exactly the canonical types"
+            "picker lists exactly the storable kinds"
         );
-        for virtual_proto in [
-            "chain",
-            "custom-outbound",
-            "custom-config",
-            "extra-core",
-            "direct",
-        ] {
+        for virtual_proto in ["chain", "custom-outbound", "direct"] {
             assert!(
                 is_virtual_protocol(virtual_proto),
                 "{virtual_proto} hides Server/Port"
             );
         }
+        // A retired kind is no longer a virtual protocol: it is not storable.
+        assert!(!is_virtual_protocol("custom-config"));
+        assert!(!is_virtual_protocol("extra-core"));
         for endpoint_proto in [
             "vless",
             "vmess",
@@ -14241,8 +14390,23 @@ mod tests {
             Some("openvpn".to_string()),
             "openvpn became storable with its .ovpn import"
         );
-        assert_eq!(canonical_protocol("tailscale"), None);
-        assert_eq!(canonical_protocol("masque"), None);
+        assert_eq!(
+            canonical_protocol("tailscale"),
+            Some("tailscale".to_string()),
+            "tailscale became storable: mihomo serves it"
+        );
+        assert_eq!(
+            canonical_protocol("masque"),
+            Some("masque".to_string()),
+            "masque became storable: mihomo serves it"
+        );
+        assert_eq!(
+            canonical_protocol("custom-config"),
+            None,
+            "the retired kinds are unknown to the store again"
+        );
+        assert_eq!(canonical_protocol("extra-core"), None);
+        assert_eq!(canonical_protocol("extracore"), None, "aliases too");
 
         assert_eq!(
             pristine_template_rewrite(&vless_starter, "vless", "chain"),
@@ -15501,6 +15665,174 @@ mod tests {
         assert_eq!(fold_ssh_into_params("{{{", &full), "{{{");
     }
 
+    /// A tailscale row's section fold: the three fields it owns write under
+    /// their canonical keys, the credential an empty fold passes never
+    /// clears, and the echo is byte-identical. `ephemeral` is two-way like
+    /// WireGuard's `system`: the switch is the whole truth of the flag.
+    #[test]
+    fn t07_tailscale_fold_owns_its_fields_and_spares_the_credential() {
+        let full = TailscaleFold {
+            auth_key: String::new(),
+            hostname: "laptop".to_string(),
+            control_url: "https://control.example.com".to_string(),
+            ephemeral: true,
+        };
+        let bare = "{\"type\":\"tailscale\",\"auth_key\":\"tskey-auth-x\"}";
+        let folded = fold_tailscale_into_params(bare, &full);
+        let value: serde_json::Value = serde_json::from_str(&folded).expect("tailscale folds");
+        assert_eq!(
+            value["auth_key"], "tskey-auth-x",
+            "an empty auth_key never clears"
+        );
+        assert_eq!(value["hostname"], "laptop");
+        assert_eq!(value["control_url"], "https://control.example.com");
+        assert_eq!(value["ephemeral"], true);
+        assert_eq!(
+            fold_tailscale_into_params(&folded, &full),
+            folded,
+            "untouched tailscale echoes byte-identical"
+        );
+
+        let off = TailscaleFold {
+            ephemeral: false,
+            ..Default::default()
+        };
+        let cleared = fold_tailscale_into_params(&folded, &off);
+        let cleared_value: serde_json::Value = serde_json::from_str(&cleared).expect("folds");
+        assert!(
+            cleared_value.get("ephemeral").is_none(),
+            "the switch off clears the flag, as WG's system flag does"
+        );
+        assert_eq!(cleared_value["hostname"], "laptop", "other fields kept");
+
+        assert_eq!(
+            fold_tailscale_into_params(bare, &TailscaleFold::default()),
+            bare,
+            "an all-empty fold over a pristine row writes nothing"
+        );
+        assert_eq!(fold_tailscale_into_params("{{{", &full), "{{{");
+        assert_eq!(fold_tailscale_into_params("[1]", &full), "[1]");
+    }
+
+    /// A masque row's section fold: four text fields, a two-way `insecure`
+    /// flag over mihomo's aliases, and an MTU that lands as a number only
+    /// when it parses as one.
+    #[test]
+    fn t07_masque_fold_numbers_the_mtu_and_spares_the_private_key() {
+        let full = MasqueFold {
+            private_key: String::new(),
+            public_key: "SPKI".to_string(),
+            address: "10.0.0.2/32".to_string(),
+            sni: "masque.example.com".to_string(),
+            insecure: true,
+            mtu: "1280".to_string(),
+        };
+        let bare = "{\"type\":\"masque\",\"server\":\"198.51.100.9\",\"server_port\":443,\
+            \"private_key\":\"SEC1\"}";
+        let folded = fold_masque_into_params(bare, &full);
+        let value: serde_json::Value = serde_json::from_str(&folded).expect("masque folds");
+        assert_eq!(
+            value["private_key"], "SEC1",
+            "an empty private_key never clears"
+        );
+        assert_eq!(value["public_key"], "SPKI");
+        assert_eq!(value["address"], "10.0.0.2/32");
+        assert_eq!(value["sni"], "masque.example.com");
+        assert_eq!(value["insecure"], true);
+        assert_eq!(value["mtu"], 1280, "a numeric MTU lands as a number");
+        assert_eq!(
+            fold_masque_into_params(&folded, &full),
+            folded,
+            "untouched masque echoes byte-identical"
+        );
+
+        let off = MasqueFold {
+            insecure: false,
+            ..Default::default()
+        };
+        let cleared = fold_masque_into_params(&folded, &off);
+        let cleared_value: serde_json::Value = serde_json::from_str(&cleared).expect("folds");
+        assert!(
+            cleared_value.get("insecure").is_none(),
+            "the switch off clears the flag"
+        );
+        assert_eq!(
+            cleared_value["mtu"], 1280,
+            "an empty MTU field is no change"
+        );
+
+        let bad_mtu = MasqueFold {
+            mtu: "big".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            fold_masque_into_params(bare, &bad_mtu),
+            bare,
+            "an MTU that is not a number writes nothing"
+        );
+        assert_eq!(
+            fold_masque_into_params(bare, &MasqueFold::default()),
+            bare,
+            "an all-empty fold over a pristine row writes nothing"
+        );
+        assert_eq!(fold_masque_into_params("{{{", &full), "{{{");
+        assert_eq!(fold_masque_into_params("[1]", &full), "[1]");
+    }
+
+    /// The form's live check for a tailscale row: no server or port is
+    /// demanded, and the credential the guided surface owns is the one a
+    /// blank row is blamed on. Masque dials a server like any other row.
+    #[test]
+    fn t05_guided_blank_field_exempts_tailscale_from_server_and_port() {
+        assert_eq!(
+            guided_blank_field(
+                r#"{"type":"tailscale","auth_key":"tskey-auth-x"}"#,
+                "tailscale"
+            ),
+            None,
+            "a tailscale row with its credential needs no server or port"
+        );
+        assert_eq!(
+            guided_blank_field(r#"{"type":"tailscale"}"#, "tailscale"),
+            Some(("uuid", "auth_key is required".to_string())),
+            "the identity row is blamed, never a Server row the form hides"
+        );
+        assert_eq!(
+            guided_blank_field(
+                r#"{"type":"tailscale","authkey":"tskey-auth-x"}"#,
+                "tailscale"
+            ),
+            None,
+            "mihomo's spelling of the credential counts"
+        );
+        assert_eq!(
+            guided_blank_field(r#"{"type":"masque"}"#, "masque"),
+            Some(("guided_server", "Server is required".to_string())),
+            "masque still demands its server"
+        );
+        assert_eq!(
+            guided_blank_field(r#"{"type":"masque","server":"198.51.100.9"}"#, "masque"),
+            Some(("guided_port", "Server port is required".to_string())),
+            "and its port"
+        );
+        assert_eq!(
+            guided_blank_field(
+                r#"{"type":"masque","server":"198.51.100.9","server_port":443}"#,
+                "masque"
+            ),
+            None,
+            "its keys are the store's gate, not the form's"
+        );
+        assert_eq!(
+            guided_blank_field(
+                r#"{"type":"vless","server":"a","server_port":443}"#,
+                "vless"
+            ),
+            Some(("uuid", "UUID is required".to_string())),
+            "the uuid protocols are unchanged"
+        );
+    }
+
     #[test]
     fn t07_snell_fold_engine_driven_fields() {
         assert_eq!(SNELL_VERSIONS, ["4", "6"]);
@@ -16002,13 +16334,13 @@ mod tests {
             chain_hop_rejection(extra_last, ok(LastAndOnlyOne), 0, true).expect("rejected");
         assert!(
             not_last.contains("last"),
-            "extra-core hop replacing a hop that a later hop follows names the last-hop rule: {not_last}"
+            "an egress-only hop replacing a hop that a later hop follows names the last-hop rule: {not_last}"
         );
         let append_after =
             chain_hop_rejection(extra_last, ok(LastAndOnlyOne), 2, false).expect("rejected");
         assert!(
-            append_after.contains("at most one"),
-            "a second extra-core hop names the one-per-chain rule: {append_after}"
+            append_after.contains("egress-only"),
+            "a second egress-only hop names the one-per-chain rule: {append_after}"
         );
 
         let two_hops: &[ChainHopRule] = &[AnyPosition, AnyPosition];
@@ -16028,16 +16360,6 @@ mod tests {
                 "{must_be_last:?} mid-chain names the rule: {mid}"
             );
         }
-        let second_extra =
-            chain_hop_rejection(extra_last, ok(LastAndOnlyOne), 2, false).expect("rejected");
-        assert!(
-            second_extra.contains("at most one"),
-            "second extra-core hop names the rule: {second_extra}"
-        );
-        assert!(
-            chain_hop_rejection(extra_last, ok(MustBeLast), 2, false).is_none(),
-            "only extra-core hops are capped at one"
-        );
         let two_must_be_last = [MustBeLast, MustBeLast];
         assert!(chain_hop_rejection(&two_must_be_last, ok(MustBeLast), 2, false).is_none());
 
@@ -16068,14 +16390,16 @@ mod tests {
         assert_eq!(rule_of("xray"), ok(MustBeLast));
         assert_eq!(rule_of("custom-outbound"), ok(MustBeLast));
         assert_eq!(rule_of("vless-encryption"), ok(AnyPosition));
-        assert_eq!(
-            rule_of("extra-core"),
-            refused("that row runs outside the main engine and is never a chain hop".to_string())
-        );
-        assert_eq!(
-            rule_of("custom-config"),
-            refused("that row runs outside the main engine and is never a chain hop".to_string())
-        );
+        // A retired-kind row is refused like every other row no engine serves;
+        // the outside-the-engine wording now belongs to the inline hop alone.
+        for id in ["extra-core", "custom-config"] {
+            assert_eq!(
+                rule_of(id),
+                refused(format!(
+                    "no engine serves \"{id}\", so the row is never a chain hop"
+                ))
+            );
+        }
         // The rows the fork sidecar used to serve are ordinary hops now: one
         // mihomo process serves every protocol. The kinds no engine serves
         // are refused outright.
@@ -16114,9 +16438,17 @@ mod tests {
                 );
             }
         }
+        // Tailscale and masque start now (given a full row), so they left the
+        // set; the two retired kinds joined it, refused by name.
         assert_eq!(
             refused_for_protocol,
-            ["shadowtls", "noise", "juicity", "tailscale", "masque"],
+            [
+                "shadowtls",
+                "noise",
+                "custom-config",
+                "extra-core",
+                "juicity"
+            ],
             "the engine's UnsupportedProtocol set, in Protocol::ALL order"
         );
         let chain_refusal = rule_of("chain").expect_err("a chain row is never a hop");
@@ -16157,75 +16489,6 @@ mod tests {
             "empty editor over a nodeless template is a no-op"
         );
         assert_eq!(fold_chain_nodes_into_params("{{{", &[]), "{{{");
-    }
-
-    #[test]
-    fn t07_extra_fold_validate_never_no_logs() {
-        let full = ExtraFold {
-            exe: "core.exe".to_string(),
-            args: "--fast".to_string(),
-            config: "{\"inbounds\":[]}".to_string(),
-        };
-        let bare = "{\"type\":\"extra-core\"}";
-        let folded = fold_extra_into_params(bare, &full);
-        let value: serde_json::Value = serde_json::from_str(&folded).expect("extra folds");
-        assert_eq!(value["exe"], "core.exe");
-        assert_eq!(value["args"], "--fast");
-        assert_eq!(value["config"], serde_json::json!({"inbounds":[]}));
-        assert!(
-            value.get("no_logs").is_none() && !folded.contains("no_logs"),
-            "the fold never writes no_logs"
-        );
-        assert_eq!(
-            fold_extra_into_params(&folded, &full),
-            folded,
-            "untouched extra echoes byte-identical"
-        );
-
-        assert_eq!(
-            extra_config_prefill(&folded),
-            "{\"inbounds\":[]}",
-            "stored objects echo as JSON text"
-        );
-        let with_string = "{\"type\":\"extra-core\",\"config\":\"{\\\"a\\\":1}\"}";
-        assert_eq!(extra_config_prefill(with_string), "{\"a\":1}");
-        assert_eq!(extra_config_prefill("{\"type\":\"extra-core\"}"), "");
-        assert_eq!(extra_config_prefill("{{{"), "");
-
-        let alias = "{\"type\":\"extra-core\",\"binary\":\"core.exe\"}";
-        let alias_echo = ExtraFold {
-            exe: "core.exe".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            fold_extra_into_params(alias, &alias_echo),
-            alias,
-            "matching alias echoes"
-        );
-
-        assert!(validate_extra_params(&folded).is_ok());
-        let no_exe = validate_extra_params("{\"config\":\"{}\"}").expect_err("exe required");
-        assert!(no_exe.contains("exe"), "missing exe names exe: {no_exe}");
-        let no_config =
-            validate_extra_params("{\"exe\":\"core.exe\"}").expect_err("config required");
-        assert!(
-            no_config.contains("config"),
-            "missing config names config: {no_config}"
-        );
-        let bad_config = validate_extra_params("{\"exe\":\"core.exe\",\"config\":\"{oops\"}")
-            .expect_err("config must be JSON");
-        assert!(
-            bad_config.contains("config"),
-            "bad config names config: {bad_config}"
-        );
-        let scalar_config =
-            validate_extra_params("{\"exe\":\"core.exe\",\"config\":7}").expect_err("shape gated");
-        assert!(
-            scalar_config.contains("config"),
-            "scalar config names config: {scalar_config}"
-        );
-        assert!(validate_extra_params("not json").is_err());
-        assert_eq!(fold_extra_into_params("{{{", &full), "{{{");
     }
 
     #[test]
@@ -20245,7 +20508,11 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version reads");
-        assert_eq!(version, 7, "schema advanced to the bind migration");
+        assert_eq!(
+            version,
+            Store::SCHEMA_VERSION,
+            "schema advanced all the way, bind migration included"
+        );
         let backup = std::fs::read_dir(&dir)
             .expect("dir reads")
             .filter_map(|entry| entry.ok())
@@ -20266,5 +20533,255 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+    /// A v7 library holding one `custom-config` row, one `extra-core` row and
+    /// one ordinary row, with a health snapshot and a history entry for each.
+    fn v7_library_with_removed_kinds(dir: &Path) -> PathBuf {
+        let path = dir.join("library.db");
+        let store = Store::open_file(&path).expect("file store opens");
+        for (protocol, name) in [
+            ("custom-config", "legacy-config"),
+            ("extra-core", "legacy-extra"),
+            ("vless", "kept"),
+        ] {
+            let inserted = store
+                .conn
+                .execute(
+                    "INSERT INTO proxy_configs
+                        (name, protocol, params, grp, enabled, bind_ip, port)
+                     VALUES (?1, ?2, '{}', 'default', 0, '127.0.0.1', 10801)",
+                    params![name, protocol],
+                )
+                .expect("row inserts");
+            assert_eq!(inserted, 1, "{name} inserts");
+            // `Store::remove` keys health rows by the row id the row reads as.
+            let id = store.conn.last_insert_rowid().to_string();
+            // Younger than the history GC `Store::open` runs (90 days).
+            for table in ["health_snapshots", "health_history"] {
+                store
+                    .conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO {table} (config_id, at, kind, latency_ms, error)
+                             VALUES (?1, ?2, 'url-test', 12, NULL)"
+                        ),
+                        params![id, now_unix()],
+                    )
+                    .expect("health row inserts");
+            }
+        }
+        store
+            .conn
+            .execute_batch("PRAGMA user_version = 7;")
+            .expect("v7 stamp");
+        path
+    }
+
+    fn siblings_starting_with(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("dir reads")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn v8_deletes_custom_and_extra_rows_after_a_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "manyproxy-v8-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock works")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir works");
+        let path = v7_library_with_removed_kinds(&dir);
+
+        let store = Store::open_file(&path).expect("v7 file migrates");
+        let rows = store.list().expect("list works");
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["kept"],
+            "only the ordinary row remains"
+        );
+        // Health rows are keyed by row id; the surviving row's must survive.
+        let kept_id = rows[0].id.clone();
+        let history: Vec<String> = store
+            .conn
+            .prepare("SELECT config_id FROM health_history ORDER BY config_id")
+            .expect("history reads")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("history maps")
+            .map(|row| row.expect("history row"))
+            .collect();
+        assert_eq!(
+            history,
+            [kept_id.as_str()],
+            "history follows its deleted rows"
+        );
+        let snapshots: Vec<String> = store
+            .conn
+            .prepare("SELECT config_id FROM health_snapshots ORDER BY config_id")
+            .expect("snapshots read")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("snapshots map")
+            .map(|row| row.expect("snapshot row"))
+            .collect();
+        assert_eq!(snapshots, [kept_id], "snapshots follow its deleted rows");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version reads");
+        assert_eq!(version, 8, "schema advanced past the removed kinds");
+        let backups = siblings_starting_with(&dir, "library.db.bak-");
+        assert_eq!(backups.len(), 1, "the delete backed the library up once");
+        let note: serde_json::Value = serde_json::from_str(
+            &store
+                .get_meta("upgrade_removed_rows_v8")
+                .expect("meta reads")
+                .expect("the migration left a note"),
+        )
+        .expect("the note is JSON");
+        assert_eq!(
+            note["custom-config"], 1,
+            "counts the custom-config rows: {note}"
+        );
+        assert_eq!(note["extra-core"], 1, "counts the extra-core rows: {note}");
+        assert_eq!(
+            note["backup"].as_str().map(PathBuf::from),
+            Some(backups[0].clone()),
+            "the note names the backup beside the library"
+        );
+        drop(store);
+        let backup = rusqlite::Connection::open_with_flags(
+            &backups[0],
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("the backup opens read-only");
+        let backup_rows: Vec<String> = backup
+            .prepare("SELECT protocol FROM proxy_configs ORDER BY protocol")
+            .expect("backup reads")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("backup maps")
+            .map(|row| row.expect("backup row"))
+            .collect();
+        assert_eq!(
+            backup_rows,
+            ["custom-config", "extra-core", "vless"],
+            "the backup holds every row as it was before the delete"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v8_with_nothing_to_remove_writes_no_backup_and_no_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "manyproxy-v8-clean-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock works")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir works");
+        let path = dir.join("library.db");
+        {
+            let store = Store::open_file(&path).expect("file store opens");
+            store
+                .conn
+                .execute(
+                    "INSERT INTO proxy_configs
+                        (name, protocol, params, grp, enabled, bind_ip, port)
+                     VALUES ('Kept','vless','{}','default',0,'127.0.0.1',10801)",
+                    [],
+                )
+                .expect("ordinary row inserts");
+            store
+                .conn
+                .execute_batch("PRAGMA user_version = 7;")
+                .expect("v7 stamp");
+        }
+        let store = Store::open_file(&path).expect("v7 file migrates");
+        assert_eq!(store.list().expect("list works").len(), 1);
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version reads");
+        assert_eq!(version, 8, "the version advances with nothing to remove");
+        assert!(
+            siblings_starting_with(&dir, "library.db.bak-").is_empty(),
+            "nothing to delete, so nothing to back up"
+        );
+        assert_eq!(
+            store
+                .get_meta("upgrade_removed_rows_v8")
+                .expect("meta reads"),
+            None,
+            "no note when nothing was removed"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn store_refuses_new_custom_config_and_extra_core_rows() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        for (kind, alias) in [
+            ("custom-config", "custom-full"),
+            ("extra-core", "extracore"),
+        ] {
+            for spelling in [kind, alias] {
+                let error = store
+                    .add(NewConfig {
+                        name: "Leftover".to_string(),
+                        protocol: spelling.to_string(),
+                        params: Secret::new("{\"outbounds\":[]}".to_string()),
+                        group: String::new(),
+                        bind_ip: String::new(),
+                        port: String::new(),
+                    })
+                    .unwrap_err();
+                let text = error.to_string();
+                assert!(
+                    text.contains(kind),
+                    "{spelling}: names the removed kind: {text}"
+                );
+                assert!(
+                    text.contains("mihomo"),
+                    "{spelling}: names the one engine: {text}"
+                );
+            }
+        }
+        assert!(
+            store.list().expect("list works").is_empty(),
+            "a refused add writes nothing"
+        );
+        let generic = store
+            .add(NewConfig {
+                name: "Typo".to_string(),
+                protocol: "vles".to_string(),
+                params: Secret::default(),
+                group: String::new(),
+                bind_ip: String::new(),
+                port: String::new(),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            generic.contains("unknown protocol 'vles'"),
+            "an unknown protocol keeps the generic message: {generic}"
+        );
+        assert!(
+            !generic.contains("another engine"),
+            "the generic message does not blame an engine: {generic}"
+        );
     }
 }

@@ -2871,29 +2871,6 @@ fn xray_block() {
     );
 }
 
-/// Old `extra_block`/`extra_fold`: exe, args and config fold; core's
-/// `validate_extra_params` then accepts the folded params.
-#[test]
-fn extra_block() {
-    let mut h = guided_at("extra-core");
-    h.rt.update(|app, _| {
-        app.form
-            .section_edited_text(section_field::EXTRA_EXE, "sing-box.exe");
-        app.form
-            .section_edited_text(section_field::EXTRA_CONFIG, r#"{"log":{}}"#);
-    });
-    let params = h.rt.state.form.effective_params();
-    assert!(params.contains(r#""exe":"sing-box.exe""#), "{params}");
-    assert!(
-        params.contains(r#""config"":{""#) || params.contains(r#""config":{"log":{}}"#),
-        "{params}"
-    );
-    assert!(
-        manyproxy_core::validate_extra_params(&params).is_ok(),
-        "the folded params validate: {params}"
-    );
-}
-
 /// Old `wg_peer_block`/`wireguard_block`/`wireguard_fold`: the peer fields
 /// fold, and the Generate button fills the identity with a key the shape
 /// accepts.
@@ -2919,6 +2896,148 @@ fn wireguard_block() {
     let key = h.rt.state.form.identity.text.clone();
     assert_eq!(key.len(), 44, "a WireGuard private key: {key}");
     assert!(params.contains(&key), "the key folds in: {params}");
+}
+
+/// New: a tailscale row's own fields fold through core's
+/// `fold_tailscale_into_params`, its credential rides the identity row, and
+/// a draft that carries no server or port is never blamed for one: the
+/// only gap a blank row reports is the credential, on the row that fills it.
+#[test]
+fn tailscale_block() {
+    let mut h = guided_at("tailscale");
+    // The editor hides the Server and Server port rows: a tailscale row
+    // dials no server.
+    assert!(!built(&h.rt, "config-server"), "no Server row");
+    assert!(!built(&h.rt, "config-server-port"), "no Server port row");
+    for key in [
+        "config-ts_hostname",
+        "config-ts_control_url",
+        "config-ts_ephemeral",
+    ] {
+        assert!(built(&h.rt, key), "{key} is built");
+    }
+
+    // A blank draft has no credential yet, and that is the one failure once
+    // it is named: no server, no port and no params gap is invented.
+    h.rt.update(|app, _| app.form.name.replace_text("Laptop"));
+    let blank = h.rt.state.form.live_errors(&[]);
+    assert_eq!(
+        blank.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+        ["uuid"],
+        "only the identity row is blamed: {blank:?}"
+    );
+    assert_eq!(blank[0].1, "auth_key is required");
+
+    h.rt.update(|app, _| {
+        app.form.identity.replace_text("tskey-auth-x");
+        app.form
+            .section_edited_text(section_field::TS_HOSTNAME, "laptop");
+        app.form.section_edited_text(
+            section_field::TS_CONTROL_URL,
+            "https://headscale.example.com",
+        );
+        app.form.section_flagged_switch(section_field::TS_EPHEMERAL);
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""auth_key":"tskey-auth-x""#), "{params}");
+    assert!(params.contains(r#""hostname":"laptop""#), "{params}");
+    assert!(
+        params.contains(r#""control_url":"https://headscale.example.com""#),
+        "{params}"
+    );
+    assert!(params.contains(r#""ephemeral":true"#), "{params}");
+    assert!(!params.contains("server"), "no server is written: {params}");
+    assert!(
+        h.rt.state.form.live_errors(&[]).is_empty(),
+        "the row is whole with no server or port: {:?}",
+        h.rt.state.form.live_errors(&[])
+    );
+
+    // The switch off clears the flag, as every section switch does.
+    h.rt.update(|app, _| app.form.section_flagged_switch(section_field::TS_EPHEMERAL));
+    assert!(
+        !h.rt.state.form.effective_params().contains("ephemeral"),
+        "off is a change: {}",
+        h.rt.state.form.effective_params()
+    );
+
+    // A row read back out of the store shows its fields, mihomo's spelling
+    // of the control server included.
+    h.rt.update(|app, _| {
+        app.form
+            .params
+            .replace_text(r#"{"type":"tailscale","auth_key":"k","control-url":"https://c.example.com","ephemeral":true}"#);
+        app.form.sync_sections();
+    });
+    assert_eq!(
+        h.rt.state.form.sections.text(section_field::TS_CONTROL_URL),
+        "https://c.example.com",
+        "the stored alias prefills the field"
+    );
+    assert!(h.rt.state.form.sections.flag(section_field::TS_EPHEMERAL));
+}
+
+/// New: a masque row's own fields fold through core's
+/// `fold_masque_into_params`; its private key is the identity row's, as
+/// WireGuard's is, and the row still demands a server and a port.
+#[test]
+fn masque_block() {
+    let mut h = guided_at("masque");
+    assert!(built(&h.rt, "config-server"), "a masque row dials a server");
+    assert!(built(&h.rt, "config-server-port"));
+    for key in [
+        "config-mq_public_key",
+        "config-mq_address",
+        "config-mq_sni",
+        "config-mq_insecure",
+        "config-mq_mtu",
+    ] {
+        assert!(built(&h.rt, key), "{key} is built");
+    }
+    assert!(
+        texts_under(&h.rt, "config-masque-address-caption")
+            .join(" ")
+            .contains("10.0.0.2/32"),
+        "the address row says it is the tunnel's local address"
+    );
+
+    h.rt.update(|app, _| {
+        app.form.name.replace_text("Masque one");
+        app.form.server.replace_text("198.51.100.9");
+        app.form.server_port.replace_text("443");
+        app.form.identity.replace_text("SEC1KEY");
+        app.form
+            .section_edited_text(section_field::MQ_PUBLIC_KEY, "SPKIKEY");
+        app.form
+            .section_edited_text(section_field::MQ_ADDRESS, "10.0.0.2/32");
+        app.form
+            .section_edited_text(section_field::MQ_SNI, "masque.example.com");
+        app.form.section_flagged_switch(section_field::MQ_INSECURE);
+        app.form.section_edited_text(section_field::MQ_MTU, "1280");
+    });
+    let params = h.rt.state.form.effective_params();
+    assert!(params.contains(r#""private_key":"SEC1KEY""#), "{params}");
+    assert!(params.contains(r#""public_key":"SPKIKEY""#), "{params}");
+    assert!(params.contains(r#""address":"10.0.0.2/32""#), "{params}");
+    assert!(params.contains(r#""sni":"masque.example.com""#), "{params}");
+    assert!(params.contains(r#""insecure":true"#), "{params}");
+    assert!(
+        params.contains(r#""mtu":1280"#),
+        "the MTU is a number: {params}"
+    );
+    assert!(
+        h.rt.state.form.live_errors(&[]).is_empty(),
+        "the row is whole: {:?}",
+        h.rt.state.form.live_errors(&[])
+    );
+
+    // A blank draft is blamed on its name and its server, never on a key
+    // the form fills.
+    let blank = guided_at("masque");
+    let errors = blank.rt.state.form.live_errors(&[]);
+    assert_eq!(errors[0].0, "name", "{errors:?}");
+    assert_eq!(errors[1].0, "guided_server", "{errors:?}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
 }
 
 /// Old `amneziawg_block`/`amnezia_fold`: the WG peer fields plus the AWG
@@ -3157,22 +3276,6 @@ fn password_row() {
     assert!(
         h.rt.state.form.params.text.contains(r#""password":"pw""#),
         "the masked field folds: {}",
-        h.rt.state.form.params.text
-    );
-}
-
-/// Old `area`: the extra-core config textarea binds like a field and folds
-/// into the JSON.
-#[test]
-fn area() {
-    let mut h = guided_at("extra-core");
-    h.rt.update(|app, _| {
-        app.form
-            .section_edited_text(section_field::EXTRA_CONFIG, r#"{"a":1}"#);
-    });
-    assert!(
-        h.rt.state.form.params.text.contains(r#""config":{"a":1}"#),
-        "the textarea folds: {}",
         h.rt.state.form.params.text
     );
 }

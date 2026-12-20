@@ -482,6 +482,8 @@ fn an_ambiguous_multi_source_opens_the_preview() {
 
 /// New: a refused paste leaves the plate up and names the link kind and the
 /// reason where the user is looking, in the stop tone. Nothing is written.
+/// `openvpn://` is one link kind ManyProxy cannot import, as any other is:
+/// ManyProxy serves VPN protocols now, so the reason never calls it one.
 #[test]
 fn a_refused_paste_is_said_on_the_plate() {
     let mut h = empty();
@@ -491,16 +493,16 @@ fn a_refused_paste_is_said_on_the_plate() {
     assert!(built(&h.rt, "first-run-plate"), "the plate is still up");
     let words = report(&h.rt);
     assert!(
-        words.starts_with("Nothing was imported: `openvpn://` is a VPN protocol."),
+        words.starts_with("Nothing was imported: `openvpn://` is not a link kind"),
         "the plate says what did not happen and why: {words:?}"
     );
     assert!(
-        words.contains("ManyProxy serves proxies, not VPN tunnels"),
-        "and the reason is the product's own: {words:?}"
+        !words.contains("VPN protocol"),
+        "a served protocol is never called a VPN kind: {words:?}"
     );
     // The toast says the same words: one story, not two.
     assert!(
-        toast_words(&h.rt).contains("is a VPN protocol"),
+        toast_words(&h.rt).contains("is not a link kind"),
         "{}",
         toast_words(&h.rt)
     );

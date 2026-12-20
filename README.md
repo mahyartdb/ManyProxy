@@ -4,12 +4,11 @@ ManyProxy is a Windows desktop app for a personal library of proxy
 configurations. It stores the configs, imports share links, files and
 subscriptions, and serves each config on its own loopback endpoint -
 `socks5://127.0.0.1:<port>` and `http://127.0.0.1:<port>` - so individual apps
-can be pointed at the proxy they need. Health testing (URL test, TCP ping)
-shows which endpoints actually work.
+can be pointed at the proxy they need.
 
 It is local-only by design: **no system proxy, no TUN interface, no DNS rewrite,
 no elevation.** Nothing outside the app folder and its own data folder is
-changed.
+changed. Health testing (URL test) shows which endpoints actually work.
 
 ## Supported platform
 
@@ -33,8 +32,8 @@ There is no web, mobile, or CLI edition - only the native desktop app.
    Program Files writes - the defaults bind to loopback only.
 
 The engines ship in the ZIP, so there is nothing to download or place before
-the first run. See [docs/user/cores.md](docs/user/cores.md) for which engine
-serves which config, and for running an engine of your own.
+the first run. See [docs/user/cores.md](docs/user/cores.md) for the engine
+ManyProxy runs.
 
 The beta has no code-signing story. Each release publishes `SHA256SUMS.txt`
 plus Sigstore provenance and SBOM attestations; see
@@ -56,14 +55,13 @@ Everything the app writes lives in `data\` **beside `manyproxy.exe`**:
 | Path | Contents |
 | --- | --- |
 | `data\library.db` | SQLite library: configurations, subscriptions, presets, health snapshots, usage totals |
-| `data\manyproxy-export.json` | Default export path; written only after you confirm the plaintext-secret warning |
+| `data\manyproxy-export.json` | Default export path (`MANYPROXY_EXPORT` overrides it); exports are not written by this build's UI |
 | `data\manyproxy-logs.txt` | Visible session logs |
 | `data\library.db.bak-*`, `data\library.db.corrupt-*` | Automatic backups and quarantine copies |
 
 Secrets at rest are sealed with Windows DPAPI (user scope, `dpapi1:` prefix),
 and logs, URLs and labels are redacted. **Copy URLs** puts the bind and port on
-the clipboard, never a credential; **Share** copies a link that does carry
-credentials, behind a confirm that says so.
+the clipboard, never a credential.
 
 **Uninstall = delete the folder.** There is no installer, no uninstaller, and no
 registry state beyond the opt-in HKCU Run autostart entry. Data outside the app
@@ -73,7 +71,8 @@ folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
 ## First run
 
 1. **Add** (`Ctrl-N`) a configuration, or **Import** (`Ctrl-O`) share links, a
-   file dropped on the window, clipboard text, or a WireGuard `.conf`.
+   file dropped on the window, clipboard text, a WireGuard `.conf`, or an
+   OpenVPN `.ovpn` file.
 2. Leave **Port** blank to auto-assign from the primary range `10801-10999`
    (spillover `18081-18380`), or type a port.
 3. Select the row and press **Start** (`F5`), or **Start all** to start every
@@ -83,8 +82,8 @@ folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
    `socks5://127.0.0.1:<port>` and `http://127.0.0.1:<port>`. Point one app at
    one endpoint - apps with separate SOCKS5/HTTP fields take the matching line.
 5. **Test** (`Ctrl-T`) runs a URL test against
-   `http://www.gstatic.com/generate_204`; **Ping** does a TCP ping. Results stay
-   on the row (`87ms` / `dead`).
+   `http://www.gstatic.com/generate_204` (change it in Settings > Network).
+   Results stay on the row (`87ms` / `dead`).
 
 Closing the window hides it to the tray by default and keeps every endpoint
 serving; change that in Settings. If the tray is unavailable, closing falls
@@ -118,21 +117,22 @@ What runs at the next launch is decided by two switches: the app-wide
 | Toggle console | `` Ctrl-` `` |
 | Console: logs / connections / traffic | `Ctrl-1` / `Ctrl-2` / `Ctrl-3` |
 | Clear selection | `Esc` |
-| Copy URLs | `Ctrl-U` |
+| Copy SOCKS URL | `Ctrl-U` |
+| Copy HTTP URL / Copy both | palette (no key) |
 | Command palette | `Ctrl-K` |
-| Update the current scope | `Ctrl-R` |
+| Refresh the scope | `Ctrl-R` |
 | Show or hide the left nav | `Ctrl-Shift-B` |
 | Settings | `Ctrl-,` |
 
 The same list is in Settings > Shortcuts, drawn from the same table as the
-command palette. The palette lists 30 of the 32 commands; the other two are
+command palette. The palette lists 31 of the 33 commands; the other two are
 the palette itself and Select all, which the table takes directly.
 
 ## What ManyProxy does not do
 
 No system proxy switching, no TUN / virtual interface, no OS DNS rewrite, no
-routing-rule editor, no admin/elevation path, no auto-update that replaces
-binaries, no telemetry, and no silent binary downloads. The network traffic the
+admin/elevation path, no auto-update that replaces binaries, no telemetry, and
+no silent binary downloads. The network traffic the
 app originates is a subscription fetch (yours, or the automatic refresh of a
 subscription that has auto-refresh on), explicit `throne://remoteroute/`
 fetches, and probes through your own endpoints to the visible test URL. It
@@ -144,7 +144,7 @@ reads no release feed. These are durable constraints, covered by the
 - **Engine binary not found.** Start fails with an error naming the affected
   rows, the expected file name, and every directory searched, ending with
   `ManyProxy never downloads executables silently`. Put the named exe
-  (`mihomo.exe`, or your extra-core exe) next
+  (`mihomo.exe`) next
   to `manyproxy.exe` and start again. A file quarantined by antivirus surfaces
   the same way - never a silent fallback.
 - **Port already in use.** The second start fails naming both configs; the first
@@ -171,15 +171,22 @@ Accepted share links: `vless://`, `vmess://` (URI and legacy base64 JSON),
 `hysteria://`, `tuic://`, `wireguard://` / `wg://`, `awg://` / `amneziawg://` /
 `amnezia-wg://`, `socks://` / `socks5://`, `http://`, `https://`,
 `anytls://`, `naive://` / `naive+https://`, `ssh://`, `noise://`, `snell://`,
-`shadowtls://` / `shadow-tls://` / `shadow_tls://`, `mieru://`, `juicity://`,
-`trusttunnel://`, `direct://`, `xray://`, and `throne://`.
+`mieru://`, `trusttunnel://`, `direct://`, `xray://`, `throne://`,
+`tailscale://` (`<auth-key>@<control-url-host>[?hostname=…][&ephemeral=1]`),
+and `masque://` (`<private-key>@<server>:<port>?ip=<addr>&public-key=<key>`).
 
-Also accepted: sing-box outbound JSON (single object, array, or full config),
-Xray `protocol`-shaped objects, SIP008 `servers[]`, limited Clash `proxies[]`
-YAML, and WireGuard `.conf` (one config per `[Peer]`).
+Also accepted: JSON outbounds (single object, array, or full config),
+SIP008 `servers[]`, limited Clash `proxies[]`
+YAML, WireGuard `.conf` (one config per `[Peer]`), and OpenVPN `.ovpn` files
+(the CA must be an inline `<ca>` PEM block).
 
-Refused, with a reason: `hysteria2+realm://`, `openvpn://`, `tailscale://`,
-`masque://`, and `openconnect://`.
+Refused, with a reason: `hysteria2+realm://`, `juicity://`,
+`shadowtls://` / `shadow-tls://` / `shadow_tls://`, `openvpn://` (import the
+`.ovpn` file instead), `openconnect://`, and `autoselector://` - mihomo, the
+one engine, has no outbound for those protocols. JSON items whose type is
+`custom-config` or `extra-core` (another engine's whole config) are refused
+too; a library upgraded from an earlier version deletes stored rows of those
+two kinds after backing the library up.
 
 Malformed items are listed per item as `item N (label): reason`; valid items
 still land as unstarted rows, and import never starts anything. Identical
@@ -197,33 +204,21 @@ Auto on|off / Remove. A refresh keeps your renames, adds no duplicates, and
 keeps the last-good set on failure. A background 5-minute tick picks up due
 subscriptions (at most one coalesced toast).
 
-## Export
-
-**Export** (the action bar's overflow menu, or the command palette) opens a
-confirm that shows the plaintext warning verbatim (_"Export carries private
-keys, tokens, and passwords in plaintext. Anyone with this file can use your
-proxies - store it somewhere safe."_) plus a preview `N config(s) > <path>`.
-Confirm writes JSON (configs + subscriptions) to the default export path; cancel
-writes nothing.
-
 ## Share links
 
-A row's **Share** action copies a `manyproxy://add/...` link that carries the
-config's credentials; its confirm says so, and shows a QR code for each
-credential-free endpoint URL as an alternative. To open such links from a
-browser, chat, or Windows Run, turn on **Settings > General > Handle
-manyproxy:// links**. ManyProxy registers itself as the `manyproxy://` handler
-for your Windows account; opening a link then launches ManyProxy and shows the
-same Add preview a pasted link would. The switch's help line says whether the
-registration points at this exe, and turning it off removes it.
-`manyproxy://addsub/...` links open the subscription intake.
+A `manyproxy://add/...` link opens ManyProxy from a browser, chat or the Run
+box (a second launch hands the link to the running window and exits). The link
+shows the import preview first, and nothing is added until you choose
+`Import`. `manyproxy://addsub/...` links open the subscription intake. There
+is no Share verb: nothing copies a config's credentials out of the app.
 
 ## Health, usage, and logs
 
 Each row shows persisted health samples and data-plane usage. **Logs** opens
 the engine log for the selected config with a filter field; secrets are
-redacted at ingest. Health state survives restarts; the health and usage
-counters can be cleared from Settings > Maintenance.
+redacted at ingest. Health state survives restarts. `Clear test results` in
+the engine bar's `⋯` menu (with a confirm) wipes the health and usage
+evidence.
 
 ## Building from source
 
@@ -250,12 +245,12 @@ Every test named here exists in the tree at the time of writing.
 | The release ZIP holds exactly six files and two licences | the `bundle layout guard` in `.github/workflows/release.yml` |
 | Defaults + auto port | `DEFAULT_BIND`, `DEFAULT_PROTOCOL`, `DEFAULT_GROUP`, `AUTO_PORT_START`/`END`, `AUTO_PORT_SPILL_START`/`END` in `crates/core/src/store.rs`; `auto_ports_are_unique` |
 | Accepted and refused share links | `parse_link` and `VALID_LINK_SCHEMES` in `crates/core/src/import.rs`; `conf_file_holding_json_or_links_is_sniffed`, `bom_prefixed_json_parses`, `hysteria2_realm_variant` |
-| Copy URLs carry the bind and port, never a secret | `proxy_urls` in `crates/core/src/store.rs`; `copy_urls_carry_binds_not_secrets` in `crates/ui/tests/engine.rs` |
-| Share warns that its link carries credentials | `share_warning` in `crates/ui/src/dialog/qr.rs`; the `share-warning` id in `crates/ui/src/app/open.rs` |
+| Copy URLs carry the bind and port, never a secret | `proxy_urls` in `crates/core/src/store.rs`; `t06_endpoint_copy_copies_the_rows_urls` in `crates/ui/src/tests_inspector.rs` |
 | Close hides to the tray by default | `CloseAction::Tray` is `#[default]` in `crates/core/src/store.rs` |
-| Restore on launch needs both switches | `partition_restore` in `crates/ui/src/tray.rs`; `restore_on_launch_keeps_a_switched_off_flag_off` in `crates/ui/tests/filters.rs` |
-| Export warns before writing plaintext | `export_warning_text` and `export_warning_names_secret_classes` in `crates/core/src/store.rs` |
-| A missing engine is named, never downloaded | `EngineError::MissingBinary`; `missing_binaries_state_never_downloads` in `crates/core/src/engine.rs` |
+| Restore on launch needs both switches | `partition_restore` in `crates/ui/src/lifetime.rs`; `restore_on_launch_keeps_a_switched_off_flag_off` in `crates/ui/src/tests_lifetime.rs` |
+| A missing engine is named, never downloaded | `EngineError::MissingBinary`; `missing_binary_error_lists_searched_dirs` in `crates/core/src/engine.rs` |
 | A LAN bind confirms first | `requires_lan_confirm` and `LAN_CONFIRM_TITLE` in `crates/core/src/engine.rs` |
-| No system mutation | `assert_no_system_mutation` and `session_fingerprint_roundtrip_proves_no_residue` in `crates/core/src/engine.rs` |
-| Dialogs share one footer shape | `dialog_footers_audit_every_plain_dialog` in `crates/ui/tests/library.rs` |
+| No system mutation | `assert_no_system_mutation` and `mihomo_document_has_no_forbidden_keys` in `crates/core/src/engine.rs` |
+| Retired row kinds are removed on upgrade | `remove_retired_engine_rows` in `crates/core/src/store.rs`; `v8_deletes_custom_and_extra_rows_after_a_backup` |
+| Links mihomo cannot serve are refused at import | `unservable_protocol` and `unsupported_protocol_guidance` in `crates/core/src/import.rs`; `t08_exotic_fates_reject_direct_lands` |
+| Dialogs share one footer shape | `dialog_footers_audit_every_plain_dialog` in `crates/ui/src/tests_dialog.rs` |

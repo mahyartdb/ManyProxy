@@ -3538,22 +3538,23 @@ mod tests {
             "xray-vless",
             "custom",
             "custom-outbound",
-            "custom-config",
-            "extra-core",
-            "extracore",
             "chain",
+            // Served through a loopback listener like every other row.
+            "tailscale",
+            "masque",
         ] {
             assert!(is_probeable_protocol(protocol), "{protocol} is probeable");
         }
         let configs = vec![
             fixture("2", "XrayOne", "xray", "127.0.0.1", 10802),
             fixture("9", "CustomOne", "custom-outbound", "127.0.0.1", 10809),
-            fixture("5", "Slot", "extra-core", "127.0.0.1", 10805),
+            fixture("6", "TailOne", "tailscale", "127.0.0.1", 10806),
+            fixture("7", "MasqueOne", "masque", "127.0.0.1", 10807),
             fixture("8", "ChainAB", "chain", "127.0.0.1", 10808),
         ];
         let (prober, handle) = FakeHealthProber::shared();
         let outcomes = test_all(&configs, DEFAULT_TEST_URL, &prober);
-        assert_eq!(outcomes.len(), 4);
+        assert_eq!(outcomes.len(), 5);
         for (config, outcome) in configs.iter().zip(outcomes.iter()) {
             assert!(
                 outcome.sample.error.is_none(),
@@ -3569,6 +3570,18 @@ mod tests {
         let real = RealHealthProber::default();
         for config in &configs {
             assert!(real.supports(config), "real driver probes {}", config.name);
+        }
+        // The retired kinds never serve, so nothing answers a probe: Start
+        // refuses them before any listener exists.
+        for protocol in ["custom-config", "custom_config", "extra-core", "extracore"] {
+            assert!(
+                !is_probeable_protocol(protocol),
+                "{protocol} is not probeable"
+            );
+            assert!(
+                !real.supports(&fixture("x", "Retired", protocol, "127.0.0.1", 10810)),
+                "real driver denies {protocol}"
+            );
         }
     }
 

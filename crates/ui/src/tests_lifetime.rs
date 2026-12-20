@@ -11,6 +11,7 @@
 use manyproxy_core::{CloseAction, RowPhase, Secret, Store};
 use rune::{Env, Runtime};
 
+use super::dialog_tests::toast_words;
 use super::*;
 use shell_tests::{element, rect, runtime_at};
 
@@ -843,6 +844,100 @@ fn t84_unclean_boot_with_running_snapshot_toasts_once() {
         1,
         "and the window still shows the one toast"
     );
+}
+
+/// New: the v8 migration left its note in the meta, so the first list's
+/// reply carries the removal once: one warning toast naming the count and
+/// the backup. The worker spends the note on that read, so a second list
+/// raises nothing and the key reads empty.
+#[test]
+fn the_upgrade_notice_names_the_removal_once() {
+    let mut store = library();
+    store
+        .set_meta(
+            Store::META_UPGRADE_REMOVED_ROWS_V8,
+            r#"{"custom-config":2,"extra-core":1,"backup":"C:\\x\\library.db.bak-1"}"#,
+        )
+        .expect("the note writes");
+    let (mut worker, _) = worker_over(store);
+    let Msg::Rows(first) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    assert_eq!(
+        first.upgrade_removed_rows,
+        Some((3, "C:\\x\\library.db.bak-1".to_owned())),
+        "the first reply carries the count and the backup path"
+    );
+
+    let (mut rt, _) = bare((1100.0, 720.0));
+    rt.update_if(|app, tx| apply(app, tx, Msg::Rows(first)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.toasts.len(),
+        1,
+        "exactly one removal toast: {}",
+        rt.state.toasts.len()
+    );
+    let toast = rt.state.toasts.entries()[0].options.clone();
+    assert_eq!(toast.kind, ToastKind::Warning);
+    assert_eq!(toast.key.as_deref(), Some("upgrade-removed-rows"));
+    assert_eq!(
+        toast.message,
+        "The upgrade removed 3 configs that held another engine's config (mihomo is the one engine now). A backup of the library was taken first. Backup: C:\\x\\library.db.bak-1"
+    );
+    assert!(
+        toast_words(&rt).contains("removed 3 configs"),
+        "the window shows it: {}",
+        toast_words(&rt)
+    );
+
+    // The note is spent: a later list never raises the notice again.
+    let Msg::Rows(later) = worker.exec(Job::Load) else {
+        panic!("rows");
+    };
+    assert_eq!(
+        later.upgrade_removed_rows, None,
+        "a later list never raises the notice again"
+    );
+    let held = worker
+        .library
+        .as_ref()
+        .and_then(|library| library.as_ref().ok())
+        .expect("the library is open");
+    assert_eq!(
+        held.get_meta(Store::META_UPGRADE_REMOVED_ROWS_V8)
+            .expect("the meta reads")
+            .as_deref(),
+        Some(""),
+        "the key is emptied, so the next boot reads nothing either"
+    );
+    rt.update_if(|app, tx| apply(app, tx, Msg::Rows(later)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.toasts.len(),
+        1,
+        "and the window still shows the one toast"
+    );
+}
+
+/// New: a note a user should not hear raises nothing: one that removed
+/// nothing, one that does not parse, and one that names no counts.
+#[test]
+fn an_unreadable_removal_note_raises_no_notice() {
+    assert_eq!(
+        upgrade_removed_rows(r#"{"custom-config":2,"extra-core":1,"backup":""}"#),
+        Some((3, String::new())),
+        "no backup is an empty path, not a sentence"
+    );
+    for raw in [
+        r#"{"custom-config":0,"extra-core":0,"backup":"C:\\x\\library.db.bak-1"}"#,
+        r#"{"custom-config":2}"#,
+        r#"{"custom-config":"two","extra-core":1}"#,
+        r#"not json"#,
+        "",
+    ] {
+        assert_eq!(upgrade_removed_rows(raw), None, "{raw:?}");
+    }
 }
 
 /// Old `t84_clean_boot_never_toasts_even_with_snapshot`: the last exit was

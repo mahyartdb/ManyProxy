@@ -941,11 +941,10 @@ fn bug07_bulk_delete_keeps_rows_whose_stop_failed() {
 /// re-gen check of the MAIN shard's fake, armed by `fail_check` — and the
 /// arming is sticky (the state's `fail_check` is cloned, never taken), so
 /// while it stands every stop that still leaves main-shard rows applied
-/// refuses. Extra-core rows refuse under the fake outright (its extra
-/// probe resolves nothing), so the deterministic bulk shape here is: arm,
-/// stop three serving rows, none goes through. The flag is the worker's
-/// `set_switch(false)` on a `Job::Stop`; a batch's reply carries no switch
-/// write, so the flag only moves on a clean single stop.
+/// refuses, so the deterministic bulk shape here is: arm, stop three serving
+/// rows, none goes through. The flag is the worker's `set_switch(false)` on
+/// a `Job::Stop`; a batch's reply carries no switch write, so the flag only
+/// moves on a clean single stop.
 #[test]
 fn bug04_bulk_stop_counts_only_real_stops_and_keeps_flag() {
     let (engine, handle) = EngineController::fake();

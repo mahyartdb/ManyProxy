@@ -718,8 +718,8 @@ impl App {
             }
             None => t!("console.selected.none").to_owned(),
         };
-        // The engine names its shards `mihomo` and `xray-<n>`; one line a
-        // shard, its CPU and memory once the worker's sample carries them.
+        // The engine's one shard is named `mihomo`; one line a shard, its
+        // CPU and memory once the worker's sample carries them.
         let shards: Vec<String> = self
             .engine_processes
             .iter()

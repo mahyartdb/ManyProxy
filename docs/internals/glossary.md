@@ -87,24 +87,13 @@ _Avoid_: backend (code only), proxy process, vpn
 
 **Core**:
 A kind of **engine**, named by the program it comes from. The word names the
-program's family; **engine** names the running process.
+program's family; **engine** names the running process. ManyProxy runs one
+core, mihomo.
 _Avoid_: sidecar (code only), binary, executable (alone)
-
-**Extra core**:
-An **engine** the **user** supplies, of a kind ManyProxy does not ship. A
-config of the extra-core kind names the program and its settings itself.
-_Avoid_: custom core, external core, user core
-
-**Hand-off**:
-What an **extra core** config gets: ManyProxy starts the named program with
-the **user**'s own settings instead of writing a **config** for its own
-**core**. It checks that a program and settings are named, and no more: what
-the program is told to do stays the **user**'s.
-_Avoid_: passthrough, custom mode, external mode
 
 **Shard**:
 One **engine** process and the **configs** it is **serving**. ManyProxy runs
-one shard for its own **core** and one shard per **extra core**.
+one shard.
 _Avoid_: slot, worker, instance
 
 **Port conflict**:

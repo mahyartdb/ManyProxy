@@ -1181,61 +1181,6 @@ fn parse_snell(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     })
 }
 
-fn parse_shadowtls(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
-    reject_unexpected_path("shadowtls", parts)?;
-    let password = percent_decode(parts.userinfo.as_deref().unwrap_or(""), false);
-    let version = match parts
-        .query
-        .get("version")
-        .map(|version| version.trim().to_string())
-        .filter(|version| !version.is_empty())
-    {
-        None => {
-            if password.trim().is_empty() {
-                None
-            } else {
-                Some("3".to_string())
-            }
-        }
-        Some(version) if ["1", "2", "3"].contains(&version.as_str()) => Some(version),
-        Some(version) => {
-            return Err(invalid_json(format!(
-                "shadowtls link has a bad \"version\" ({version})"
-            )));
-        }
-    };
-    let port = require_port(parts.port_text.as_deref())?;
-    let sni = query_sni(&parts.query, &parts.host);
-    let mut params = base_params("shadowtls", &parts.host, port);
-    if let Some(version) = version {
-        insert_str(&mut params, "version", version);
-    }
-    if !password.trim().is_empty() {
-        insert_str(&mut params, "password", password);
-    }
-    insert_str(&mut params, "sni", sni);
-    insert_extras(
-        &mut params,
-        &parts.query,
-        &[],
-        &[
-            "version",
-            "password",
-            "sni",
-            "server",
-            "server_port",
-            "port",
-        ],
-    );
-    Ok(ImportedConfig {
-        name: display_name(&parts.fragment, "shadowtls", &parts.host, port),
-        protocol: "shadowtls".to_string(),
-        params: finish(params),
-        host: parts.host.clone(),
-        port,
-    })
-}
-
 fn parse_mieru(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     reject_unexpected_path("mieru", parts)?;
     let (mut username, mut password) = match parts.userinfo.as_deref() {
@@ -1283,41 +1228,6 @@ fn parse_mieru(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     Ok(ImportedConfig {
         name: display_name(&parts.fragment, "mieru", &parts.host, port),
         protocol: "mieru".to_string(),
-        params: finish(params),
-        host: parts.host.clone(),
-        port,
-    })
-}
-
-fn parse_juicity(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
-    reject_unexpected_path("juicity", parts)?;
-    let raw = parts.userinfo.as_deref().unwrap_or("");
-    let i = raw
-        .find(':')
-        .ok_or_else(|| missing_credential("juicity link is missing password"))?;
-    let (uuid, password) = (
-        percent_decode(&raw[..i], false),
-        percent_decode(&raw[i + 1..], false),
-    );
-    if uuid.trim().is_empty() {
-        return Err(missing_credential("juicity link is missing uuid"));
-    }
-    if password.trim().is_empty() {
-        return Err(missing_credential("juicity link is missing password"));
-    }
-    let port = require_port(parts.port_text.as_deref())?;
-    let mut params = base_params("juicity", &parts.host, port);
-    insert_str(&mut params, "uuid", uuid);
-    insert_str(&mut params, "password", password);
-    insert_extras(
-        &mut params,
-        &parts.query,
-        &[],
-        &["uuid", "password", "server", "server_port", "port"],
-    );
-    Ok(ImportedConfig {
-        name: display_name(&parts.fragment, "juicity", &parts.host, port),
-        protocol: "juicity".to_string(),
         params: finish(params),
         host: parts.host.clone(),
         port,
@@ -1426,16 +1336,22 @@ fn parse_json_link(rest: &str) -> Result<ImportedConfig, ImportError> {
     Ok(config)
 }
 
+/// The refusal for a protocol mihomo has no outbound for: a config made from
+/// it could never serve, so the import is rejected rather than stored as a
+/// row Start would refuse.
+fn unservable_protocol(scheme: &str) -> ImportError {
+    unknown_scheme(format!(
+        "unsupported scheme '{scheme}' (mihomo, ManyProxy's one engine, has no outbound for this protocol, \
+         so a config made from this link could never serve — import rejected)"
+    ))
+}
+
 fn unsupported_protocol_guidance(scheme: &str) -> ImportError {
-    let detail = match scheme {
-        "openvpn" => "openvpn is a sing-box endpoint (openvpn-client), not a 1.14.2 outbound — import rejected; serve it via a \"custom-config\" row instead",
-        "masque" => "masque-client is a sing-box 1.15.0+ endpoint, not a 1.14.2 outbound — import rejected; serve it via a \"custom-config\" row on a newer core instead",
-
-
-        "tailscale" => "tailscale is a sing-box endpoint, not a 1.14.2 outbound — import rejected; serve it via a \"custom-config\" row instead",
-        "openconnect" => "openconnect has no sing-box 1.14.2 outbound schema — import rejected; serve it via a \"custom-config\" row instead",
-        "autoselector" => "autoselector is a group/failover construct, not a sing-box 1.14.2 outbound — import rejected; serve the concrete rows directly or via a \"custom-config\" row instead",
-        _ => "this protocol has no sing-box 1.14.2 outbound schema — import rejected",
+    let detail = if scheme == "openvpn" {
+        "OpenVPN has no share link. Import its `.ovpn` file instead (drag the file in or paste its contents)"
+    } else {
+        // openconnect, autoselector, and anything else with no mihomo outbound.
+        "mihomo, ManyProxy's one engine, has no outbound for this protocol — import rejected"
     };
     unknown_scheme(format!("unsupported scheme '{scheme}' ({detail})"))
 }
@@ -2088,6 +2004,108 @@ fn parse_noise(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
     })
 }
 
+/// `tailscale://<auth-key>@<control-url-host>[?hostname=<name>][&ephemeral=1][#name]`.
+///
+/// ManyProxy's own grammar: none is widely deployed. The credential rides in
+/// the userinfo only, so a failure message never carries it. The row has no
+/// server or port: it joins the mesh its auth key was issued for.
+fn parse_tailscale(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
+    reject_unexpected_path("tailscale", parts)?;
+    if parts.port_text.is_some() {
+        return Err(bad_port(
+            "tailscale link takes a control server host, not a port",
+        ));
+    }
+    let auth_key = percent_decode(parts.userinfo.as_deref().unwrap_or(""), false);
+    if auth_key.trim().is_empty() {
+        return Err(missing_credential("tailscale link is missing auth key"));
+    }
+    let mut params = Params::new();
+    params.insert(
+        "type".to_string(),
+        serde_json::Value::String("tailscale".to_string()),
+    );
+    insert_str(&mut params, "auth_key", auth_key);
+    insert_str(
+        &mut params,
+        "control_url",
+        format!("https://{}", parts.host),
+    );
+    if let Some(hostname) = query_first(&parts.query, &["hostname"]) {
+        insert_str(&mut params, "hostname", hostname.to_string());
+    }
+    if query_truthy(&parts.query, &["ephemeral"]) {
+        params.insert("ephemeral".to_string(), serde_json::Value::Bool(true));
+    }
+    let remark = percent_decode(&parts.fragment, false);
+    let name = if remark.trim().is_empty() {
+        cap_name(format!("tailscale-{}", parts.host))
+    } else {
+        cap_name(remark.trim().to_string())
+    };
+    Ok(ImportedConfig {
+        name,
+        protocol: "tailscale".to_string(),
+        params: finish(params),
+        host: parts.host.clone(),
+        port: 0,
+    })
+}
+
+/// `masque://<private-key>@<server>:<port>?ip=<ip>/32&public-key=<spki>&sni=<host>[&insecure=1][#name]`.
+///
+/// ManyProxy's own grammar, shaped like the WireGuard URI. The private key is
+/// the SEC1 `EC PRIVATE KEY` DER as base64; `public-key` the SPKI DER.
+fn parse_masque(parts: &UriParts) -> Result<ImportedConfig, ImportError> {
+    reject_unexpected_path("masque", parts)?;
+    let private_key = percent_decode(parts.userinfo.as_deref().unwrap_or(""), false);
+    if private_key.trim().is_empty() {
+        return Err(missing_credential("masque link is missing private key"));
+    }
+    let public_key = query_first(&parts.query, &["public-key", "public_key", "publickey"])
+        .ok_or_else(|| missing_credential("masque link is missing public key"))?;
+    let ip = query_first(&parts.query, &["ip", "address"])
+        .ok_or_else(|| missing_credential("masque link is missing ip (the local address)"))?;
+    let bare = ip.split('/').next().unwrap_or(ip);
+    if bare.parse::<std::net::IpAddr>().is_err() {
+        return Err(bad_host(
+            "masque link has a bad \"ip\" (want an address such as 10.0.0.2/32)",
+        ));
+    }
+    let port = require_port(parts.port_text.as_deref())?;
+    let mut params = base_params("masque", &parts.host, port);
+    insert_str(&mut params, "private_key", private_key);
+    insert_str(&mut params, "public_key", public_key.to_string());
+    // The one canonical params key for the local address (every layer reads
+    // `address`); mihomo spells it `ip` and reads it as a CIDR, appending
+    // /32 or /128 to a bare address.
+    insert_str(&mut params, "address", ip.to_string());
+    if let Some(sni) = query_first(&parts.query, &["sni"]) {
+        insert_str(&mut params, "sni", sni.to_string());
+    }
+    if query_truthy(
+        &parts.query,
+        &[
+            "insecure",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "allowInsecure",
+        ],
+    ) {
+        params.insert("insecure".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(mtu) = query_first(&parts.query, &["mtu"]) {
+        insert_str(&mut params, "mtu", mtu.to_string());
+    }
+    Ok(ImportedConfig {
+        name: display_name(&parts.fragment, "masque", &parts.host, port),
+        protocol: "masque".to_string(),
+        params: finish(params),
+        host: parts.host.clone(),
+        port,
+    })
+}
+
 fn parse_throne_rest(scheme: &str, rest: &str) -> Result<ImportedConfig, ImportError> {
     if rest.trim().is_empty() {
         return Err(ImportError::new(
@@ -2132,6 +2150,39 @@ fn parse_throne_rest(scheme: &str, rest: &str) -> Result<ImportedConfig, ImportE
     json_outbound(0, &value)
 }
 
+/// The JSON/Clash item types that are another engine's whole config. No
+/// second engine ships, so an item of either type is refused at intake.
+const RETIRED_ENGINE_ITEM_TYPES: &[&str] = &[
+    "custom-config",
+    "custom_config",
+    "custom-full",
+    "custom_full",
+    "custom-full-config",
+    "extra-core",
+    "extra_core",
+    "extracore",
+];
+
+fn retired_engine_item_refusal(raw: &str) -> ImportError {
+    unknown_scheme(format!(
+        "unsupported outbound type '{}' (this item is a full config for another engine, \
+         which ManyProxy no longer runs — import rejected)",
+        raw.trim().chars().take(64).collect::<String>()
+    ))
+}
+
+/// The item types mihomo has no outbound for. A row made from one could
+/// never serve, so it is refused here rather than stored and refused at Start.
+const UNSERVABLE_ITEM_TYPES: &[&str] = &["juicity", "shadowtls", "shadow-tls", "shadow_tls"];
+
+fn unservable_item_refusal(raw: &str) -> ImportError {
+    unknown_scheme(format!(
+        "unsupported outbound type '{}' (mihomo, ManyProxy's one engine, has no outbound for this protocol, \
+         so a config made from this link could never serve — import rejected)",
+        raw.trim().chars().take(64).collect::<String>()
+    ))
+}
+
 pub const VALID_OUTBOUND_TYPES: &[&str] = &[
     "vless",
     "vmess",
@@ -2144,7 +2195,6 @@ pub const VALID_OUTBOUND_TYPES: &[&str] = &[
     "amneziawg",
     "socks",
     "snell",
-    "shadowtls",
     "anytls",
     "ssh",
     "noise",
@@ -2153,13 +2203,13 @@ pub const VALID_OUTBOUND_TYPES: &[&str] = &[
     "naive",
     "xray",
     "custom-outbound",
-    "custom-config",
-    "extra-core",
     "chain",
     "direct",
     "mieru",
-    "juicity",
     "trusttunnel",
+    "openvpn",
+    "tailscale",
+    "masque",
 ];
 
 pub const VALID_LINK_SCHEMES: &[&str] = &[
@@ -2172,7 +2222,6 @@ pub const VALID_LINK_SCHEMES: &[&str] = &[
     "xray",
     "hysteria2",
     "hy2",
-    "hysteria2+realm",
     "hysteria",
     "tuic",
     "wireguard",
@@ -2183,9 +2232,6 @@ pub const VALID_LINK_SCHEMES: &[&str] = &[
     "socks",
     "socks5",
     "snell",
-    "shadowtls",
-    "shadow-tls",
-    "shadow_tls",
     "v2rayn",
     "anytls",
     "ssh",
@@ -2196,12 +2242,20 @@ pub const VALID_LINK_SCHEMES: &[&str] = &[
     "naive+https",
     "direct",
     "mieru",
-    "juicity",
     "trusttunnel",
     "json",
+    "openvpn",
+    "tailscale",
+    "masque",
 ];
 fn normalize_outbound_type(raw: &str) -> Result<String, ImportError> {
     let lower = raw.trim().to_ascii_lowercase();
+    if RETIRED_ENGINE_ITEM_TYPES.contains(&lower.as_str()) {
+        return Err(retired_engine_item_refusal(raw));
+    }
+    if UNSERVABLE_ITEM_TYPES.contains(&lower.as_str()) {
+        return Err(unservable_item_refusal(raw));
+    }
     let canonical = Protocol::parse(&lower)
         .map(Protocol::as_str)
         .filter(|canonical| VALID_OUTBOUND_TYPES.contains(canonical));
@@ -2299,6 +2353,32 @@ fn json_outbound(_index: usize, value: &serde_json::Value) -> Result<ImportedCon
         });
     }
 
+    if protocol == "tailscale" {
+        // A tailscale row dials no server: the control server is implied by
+        // its auth key (or named by `control-url`), and there is no port.
+        require_json_credentials(&protocol, obj)?;
+        let name = json_string(obj, &["tag", "remark", "remarks", "ps", "name"])
+            .map(cap_name)
+            .unwrap_or_else(|| "tailscale".to_string());
+        let mut params = obj.clone();
+        params.insert(
+            "type".to_string(),
+            serde_json::Value::String(protocol.clone()),
+        );
+        params.insert(
+            "protocol".to_string(),
+            serde_json::Value::String(protocol.clone()),
+        );
+        fold_json_keys(&mut params, TAILSCALE_JSON_KEYS);
+        return Ok(ImportedConfig {
+            name,
+            protocol,
+            params: finish(params),
+            host: String::new(),
+            port: 0,
+        });
+    }
+
     let host_raw = json_string(obj, &["server", "address"])
         .ok_or_else(|| ImportError::new(ImportErrorKind::BadHost, "item is missing \"server\""))?;
     let host_trimmed = host_raw.trim();
@@ -2334,6 +2414,9 @@ fn json_outbound(_index: usize, value: &serde_json::Value) -> Result<ImportedCon
         "protocol".to_string(),
         serde_json::Value::String(protocol.clone()),
     );
+    if protocol == "masque" {
+        fold_json_keys(&mut params, MASQUE_JSON_KEYS);
+    }
     Ok(ImportedConfig {
         name,
         protocol,
@@ -2341,6 +2424,38 @@ fn json_outbound(_index: usize, value: &serde_json::Value) -> Result<ImportedCon
         host,
         port,
     })
+}
+
+/// mihomo's kebab-case spellings for the `tailscale` outbound, folded into the
+/// params keys every layer reads.
+const TAILSCALE_JSON_KEYS: &[(&str, &str)] = &[
+    ("auth-key", "auth_key"),
+    ("authkey", "auth_key"),
+    ("control-url", "control_url"),
+    ("state-dir", "state_directory"),
+];
+
+/// mihomo's kebab-case spellings for the `masque` outbound. The local address
+/// is `ip` in mihomo and `address` in the params.
+const MASQUE_JSON_KEYS: &[(&str, &str)] = &[
+    ("private-key", "private_key"),
+    ("public-key", "public_key"),
+    ("ip", "address"),
+    ("skip-cert-verify", "insecure"),
+];
+
+/// Moves each `(from, to)` key's value to `to` when `to` is not already set,
+/// and drops `from`. A stored row carries one spelling per field.
+fn fold_json_keys(params: &mut Params, keys: &[(&str, &str)]) {
+    for (from, to) in keys {
+        if params.contains_key(*to) {
+            continue;
+        }
+        let Some(value) = params.remove(*from) else {
+            continue;
+        };
+        params.insert((*to).to_string(), value);
+    }
 }
 
 fn require_json_credentials(protocol: &str, obj: &Params) -> Result<(), ImportError> {
@@ -2379,9 +2494,14 @@ fn require_json_credentials(protocol: &str, obj: &Params) -> Result<(), ImportEr
         "snell" => present(obj, &["psk"], false),
 
         "mieru" => present(obj, &["username", "user"], true) && present(obj, &["password"], false),
-        "juicity" => present(obj, &["uuid", "id"], true) && present(obj, &["password"], false),
         "trusttunnel" => {
             present(obj, &["username", "user"], true) && present(obj, &["password"], false)
+        }
+        "tailscale" => present(obj, &["auth_key", "auth-key", "authkey"], true),
+        "masque" => {
+            present(obj, &["private_key", "private-key"], true)
+                && present(obj, &["public_key", "public-key"], true)
+                && present(obj, &["address", "ip"], true)
         }
         _ => true,
     };
@@ -3060,7 +3180,7 @@ pub fn parse_link(line: &str) -> Result<ImportedConfig, ImportError> {
 
 
         "hysteria2+realm" => Err(unknown_scheme(
-            "hysteria2+realm rendezvous links carry no importable endpoint mapping (realm conflicts with server addressing in sing-box 1.14.2) — import rejected; serve it via a custom full-config row with a native \"realm\" block instead",
+            "hysteria2+realm links carry a realm port-forward that is not part of the endpoint, so ManyProxy cannot tell which address to dial — import rejected; import the plain hysteria2:// link for the endpoint instead",
         )),
         "hysteria" => parse_hy1(&split_uri(&scheme, rest)?),
         "tuic" => parse_tuic(&split_uri(&scheme, rest)?),
@@ -3076,26 +3196,20 @@ pub fn parse_link(line: &str) -> Result<ImportedConfig, ImportError> {
         "naive" | "naive+https" => parse_naive(&split_uri(&scheme, rest)?),
 
         "snell" => parse_snell(&split_uri(&scheme, rest)?),
-        "shadowtls" | "shadow-tls" | "shadow_tls" => {
-            parse_shadowtls(&split_uri(&scheme, rest)?)
+        "shadowtls" | "shadow-tls" | "shadow_tls" | "juicity" => {
+            Err(unservable_protocol(&scheme))
         }
-
-
 
         "direct" => parse_direct_link(rest),
 
-
-
         "mieru" => parse_mieru(&split_uri(&scheme, rest)?),
-        "juicity" => parse_juicity(&split_uri(&scheme, rest)?),
         "trusttunnel" => parse_trusttunnel(&split_uri(&scheme, rest)?),
+        "tailscale" => parse_tailscale(&split_uri(&scheme, rest)?),
+        "masque" => parse_masque(&split_uri(&scheme, rest)?),
 
         "json" => parse_json_link(rest),
 
-
-
-
-        "openvpn" | "masque" | "tailscale" | "openconnect" | "autoselector" => {
+        "openvpn" | "openconnect" | "autoselector" => {
             Err(unsupported_protocol_guidance(&scheme))
         }
 
@@ -3611,6 +3725,8 @@ pub fn normalized_identity(protocol: &str, params: &str) -> String {
                 &["uuid"] as &[&str],
                 &["password"],
                 &["auth"],
+                // A tailscale row has no server: its auth key is its identity.
+                &["auth_key", "auth-key", "authkey"],
                 &["private_key", "privatekey"],
                 &["public_key", "publickey"],
                 &["method"],
@@ -4117,38 +4233,31 @@ fn has_clash_proxies(trimmed: &str) -> bool {
 fn import_clash_proxies(content: &str) -> BatchResult {
     fn clash_type(raw: &str) -> Result<String, ImportError> {
         let lower = raw.trim().to_ascii_lowercase();
-
+        if lower.is_empty() {
+            return Err(invalid_json("clash entry is missing \"type\""));
+        }
         if ["ssr", "shadowsocksr", "ssr-shadowsocks"].contains(&lower.as_str()) {
             return Err(unknown_scheme(
-                "clash type 'ssr' has no sing-box mapping (ShadowsocksR is not served by sing-box 1.14.2)",
+                "clash type 'ssr' is not served by mihomo (ShadowsocksR has no mihomo outbound)",
             ));
         }
+        // Clash-only type names, not protocols: each is filed under the
+        // protocol that serves it.
         match lower.as_str() {
-            // Link grammars and clash-only type names, not protocols: each is
-            // filed under the protocol that serves it.
-            "hysteria2+realm" => Ok("hysteria2".to_string()),
-            "naive+https" | "naive_https" => Ok("naive".to_string()),
-            "xhttp" => Ok("xray".to_string()),
-
-            "openvpn" | "masque" | "tailscale" | "openconnect" | "autoselector" => {
-                Err(unknown_scheme(format!(
-                    "unsupported clash type '{lower}' ({})",
-                    unsupported_protocol_guidance(&lower).message,
-                )))
-            }
-            "" => Err(invalid_json("clash entry is missing \"type\"")),
-
-            _ => match Protocol::parse(&lower)
-                .map(Protocol::as_str)
-                .filter(|canonical| VALID_OUTBOUND_TYPES.contains(canonical))
-            {
-                Some(protocol) => Ok(protocol.to_string()),
-                None => Err(unknown_scheme(format!(
-                    "unknown clash type '{}'",
-                    raw.trim().chars().take(64).collect::<String>()
-                ))),
-            },
+            "naive+https" | "naive_https" => return Ok("naive".to_string()),
+            "xhttp" => return Ok("xray".to_string()),
+            _ => {}
         }
+        // Everything else shares the JSON item's verdict: the retired kinds,
+        // the kinds mihomo has no outbound for, and the canonical types.
+        normalize_outbound_type(&lower).map_err(|error| {
+            ImportError::new(
+                error.kind,
+                error
+                    .message
+                    .replacen("unsupported outbound type", "unsupported clash type", 1),
+            )
+        })
     }
     fn clash_value(raw: &str) -> String {
         let trimmed = raw.trim();
@@ -4351,6 +4460,53 @@ fn import_clash_proxies(content: &str) -> BatchResult {
                     port: 0,
                 });
             }
+            let field_of = |wanted: &str| -> Option<String> {
+                fields
+                    .iter()
+                    .find(|(key, _)| key == wanted)
+                    .map(|(_, value)| value.clone())
+                    .filter(|value| !value.trim().is_empty())
+            };
+            let name_or =
+                |fallback: String| -> String { cap_name(field_of("name").unwrap_or(fallback)) };
+            // A tailscale row dials no server: mihomo's `auth-key` names the
+            // mesh, so there is no `server` or `port` to demand.
+            if protocol == "tailscale" {
+                let mut params = Params::new();
+                params.insert(
+                    "type".to_string(),
+                    serde_json::Value::String(protocol.clone()),
+                );
+                for (key, value) in fields {
+                    let key = match key.as_str() {
+                        "auth-key" => "auth_key",
+                        "control-url" => "control_url",
+                        "state-dir" => "state_directory",
+                        _ => key.as_str(),
+                    };
+                    if matches!(key, "name" | "type") || params.contains_key(key) {
+                        continue;
+                    }
+                    insert_str(&mut params, key, value.clone());
+                }
+                require_json_credentials(&protocol, &params)?;
+                return Ok(ImportedConfig {
+                    name: name_or("tailscale".to_string()),
+                    protocol,
+                    params: finish(params),
+                    host: String::new(),
+                    port: 0,
+                });
+            }
+            // mihomo's openvpn outbound needs an inline PEM `ca`. A Clash
+            // entry's multi-line block cannot be read here, so only an
+            // inline-JSON entry carrying the PEM as a string imports; the
+            // `.ovpn` import is the honest route otherwise.
+            if protocol == "openvpn" && field_of("ca").is_none() {
+                return Err(unknown_scheme(
+                    "unsupported clash type 'openvpn' (OpenVPN has no share link and needs an inline ca; import its .ovpn file instead — drag the file in or paste its contents)",
+                ));
+            }
             let host = fields
                 .iter()
                 .find(|(key, _)| key == "server")
@@ -4407,6 +4563,8 @@ fn import_clash_proxies(content: &str) -> BatchResult {
                     "udp-relay-mode" => "udp_relay_mode",
                     "disable-sni" => "disable_sni",
                     "fingerprint" => "cert_pinning",
+                    // mihomo's masque local address; the params key is `address`.
+                    "ip" if protocol == "masque" => "address",
                     _ => key,
                 };
                 if key == "tls" {
@@ -4725,6 +4883,17 @@ mod tests {
             .expect_err("realm variant rejects at import");
         assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
         assert!(error.message.contains("realm"), "names realm: {error}");
+        assert!(
+            error.message.contains("which address to dial"),
+            "says why: {error}"
+        );
+        assert!(
+            error.message.contains("hysteria2://"),
+            "points at the plain link: {error}"
+        );
+        for gone in ["sing-box", "1.14.2", "custom full-config"] {
+            assert!(!error.message.contains(gone), "{gone} in {error}");
+        }
     }
 
     #[test]
@@ -5713,10 +5882,6 @@ mod tests {
             ("xray-vless", "xray"),
             ("custom-outbound", "custom-outbound"),
             ("custom", "custom-outbound"),
-            ("custom-config", "custom-config"),
-            ("custom-full", "custom-config"),
-            ("extra-core", "extra-core"),
-            ("extracore", "extra-core"),
             ("chain", "chain"),
         ] {
             let body = serde_json::json!([{
@@ -5727,6 +5892,22 @@ mod tests {
             assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
             assert_eq!(out.configs.len(), 1);
             assert_eq!(out.configs[0].protocol, canonical, "type {raw}");
+        }
+        // The two retired kinds are refused at intake, by every spelling.
+        for raw in ["custom-config", "custom-full", "extra-core", "extracore"] {
+            let body = serde_json::json!([{
+                "type": raw, "tag": "k",
+                "server": "a.example.com", "server_port": 443, "uuid": UUID
+            }]);
+            let out = import_text(&body.to_string());
+            assert!(out.configs.is_empty(), "type {raw}: nothing lands: {out:?}");
+            assert_eq!(out.failures.len(), 1, "type {raw}");
+            assert_eq!(out.failures[0].code, ImportErrorKind::UnknownScheme);
+            assert!(
+                out.failures[0].reason.contains("another engine"),
+                "type {raw}: {:?}",
+                out.failures[0]
+            );
         }
     }
 
@@ -5748,10 +5929,17 @@ mod tests {
     fn clash_ticket08_types_fold_to_kind() {
         let body = "proxies:\n  - name: x-one\n    type: xray\n    server: x.example.com\n    port: 443\n    uuid: u\n  - name: e-one\n    type: extra-core\n    server: e.example.com\n    port: 443\n    exe: core.exe\n";
         let out = import_subscription_body(body);
-        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
-        assert_eq!(out.configs.len(), 2);
+        assert_eq!(out.configs.len(), 1, "the xray entry lands: {out:?}");
         assert_eq!(out.configs[0].protocol, "xray");
-        assert_eq!(out.configs[1].protocol, "extra-core");
+        // The retired kind is refused at intake, naming the cause.
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].label, "e-one");
+        assert_eq!(out.failures[0].code, ImportErrorKind::UnknownScheme);
+        assert!(
+            out.failures[0].reason.contains("another engine"),
+            "{:?}",
+            out.failures[0]
+        );
     }
 
     #[test]
@@ -6544,6 +6732,17 @@ mod tests {
             .expect_err("realm variant rejects at import");
         assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
         assert!(error.message.contains("realm"), "names realm: {error}");
+        assert!(
+            error.message.contains("which address to dial"),
+            "says why: {error}"
+        );
+        assert!(
+            error.message.contains("hysteria2://"),
+            "points at the plain link: {error}"
+        );
+        for gone in ["sing-box", "1.14.2", "custom full-config"] {
+            assert!(!error.message.contains(gone), "{gone} in {error}");
+        }
     }
 
     #[test]
@@ -6581,33 +6780,34 @@ mod tests {
     }
 
     #[test]
-    fn t42_shadowtls_link_parses() {
-        let config = parse_link("shadowtls://shadowpw@example.com:443?sni=example.com#st")
-            .expect("shadowtls parses");
-        assert_eq!(config.protocol, "shadowtls");
-        assert_eq!(params_of(&config)["sni"], "example.com");
-        let v1 = parse_link("shadowtls://@example.com:443?version=1#v1")
-            .expect("v1 without password parses");
-        assert_eq!(params_of(&v1)["version"], "1");
-        let error = parse_link("shadowtls://pw@example.com:443?version=9#x")
-            .expect_err("bad shadowtls version rejects");
-        assert_eq!(error.kind, ImportErrorKind::InvalidJson);
+    fn t42_shadowtls_link_is_refused() {
+        // mihomo has no shadowtls outbound: a row made from the link could
+        // never serve, so the import is refused rather than stored.
+        for link in [
+            "shadowtls://shadowpw@example.com:443?sni=example.com#st",
+            "shadowtls://@example.com:443?version=1#v1",
+        ] {
+            let error = parse_link(link).expect_err(&format!("{link} rejects"));
+            assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
+            assert!(error.message.contains("has no outbound"), "{error}");
+        }
     }
 
     #[test]
-    fn t07_mieru_juicity_parse_to_disabled_rows() {
+    fn t07_mieru_parses_and_juicity_is_refused() {
         for link in [
             "mieru://user:pass@example.com:1080#m",
-            "juicity://uuid:pass@example.com:23142#j",
             "MIERU://user:pass@example.com:1080#m",
         ] {
             let config = parse_link(link).unwrap_or_else(|_| panic!("{link} parses"));
-            assert!(
-                ["mieru", "juicity"].contains(&config.protocol.as_str()),
-                "kind kept: {link}"
-            );
+            assert_eq!(config.protocol, "mieru", "kind kept: {link}");
             assert_eq!(config.host, "example.com");
         }
+        // mihomo has no juicity outbound: the link is refused, never stored.
+        let error =
+            parse_link("juicity://uuid:pass@example.com:23142#j").expect_err("juicity rejects");
+        assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
+        assert!(error.message.contains("has no outbound"), "{error}");
     }
 
     #[test]
@@ -6643,8 +6843,11 @@ mod tests {
             ("mieru://:pass@example.com:1080#m", "username"),
             ("mieru://user:@example.com:1080#m", "password"),
             ("mieru://example.com:1080#m", "username"),
-            ("juicity://:pass@example.com:23142#j", "uuid"),
-            ("juicity://uuid@example.com:23142#j", "password"),
+            ("tailscale://@controlplane.example.com#t", "auth key"),
+            (
+                "masque://@198.51.100.9:443?public-key=k&ip=10.0.0.2/32#m",
+                "private key",
+            ),
             ("trusttunnel://:pw@example.com:443#t", "username"),
             ("trusttunnel://user@example.com:443#t", "password"),
         ] {
@@ -6701,16 +6904,21 @@ mod tests {
     }
 
     #[test]
-    fn t07_shadowtls_json_type_parses() {
+    fn t07_shadowtls_json_type_is_refused() {
         let body = serde_json::json!([{
             "type": "shadowtls", "tag": "st",
             "server": "a.example.com", "server_port": 443,
             "password": "pw", "version": "3", "sni": "a.example.com",
         }]);
         let out = import_text(&body.to_string());
-        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
-        assert_eq!(out.configs.len(), 1);
-        assert_eq!(out.configs[0].protocol, "shadowtls");
+        assert!(out.configs.is_empty(), "{:?}", out.configs);
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].code, ImportErrorKind::UnknownScheme);
+        assert!(
+            out.failures[0].reason.contains("has no outbound"),
+            "{:?}",
+            out.failures[0]
+        );
     }
 
     #[test]
@@ -6726,23 +6934,43 @@ mod tests {
              "server_port": 1080, "username": "u"},
         ]);
         let out = import_text(&body.to_string());
-        assert_eq!(out.configs.len(), 3, "three rows land: {out:?}");
-        assert_eq!(out.failures.len(), 1, "thin mieru fails: {out:?}");
-        assert_eq!(out.failures[0].code, ImportErrorKind::MissingCredential);
+        assert_eq!(out.configs.len(), 2, "mieru and trusttunnel land: {out:?}");
+        assert_eq!(
+            out.failures.len(),
+            2,
+            "thin mieru and juicity fail: {out:?}"
+        );
         assert_eq!(out.configs[0].protocol, "mieru");
-        assert_eq!(out.configs[1].protocol, "juicity");
-        assert_eq!(out.configs[2].protocol, "trusttunnel");
+        assert_eq!(out.configs[1].protocol, "trusttunnel");
+        let thin = out
+            .failures
+            .iter()
+            .find(|failure| failure.label == "thin")
+            .expect("thin mieru is named");
+        assert_eq!(thin.code, ImportErrorKind::MissingCredential);
+        let juicity = out
+            .failures
+            .iter()
+            .find(|failure| failure.label == "j")
+            .expect("juicity is named");
+        assert_eq!(juicity.code, ImportErrorKind::UnknownScheme);
+        assert!(juicity.reason.contains("has no outbound"), "{juicity:?}");
 
         let clash = "proxies:\n\
              \x20 - name: m1\n    type: mieru\n    server: a.example.com\n    port: 1080\n    username: u\n    password: p\n\
              \x20 - name: j1\n    type: juicity\n    server: b.example.com\n    port: 23142\n    uuid: 11111111-2222-4333-8444-555555555555\n    password: q\n\
              \x20 - name: x1\n    type: xhttp\n    server: c.example.com\n    port: 443\n    uuid: 11111111-2222-4333-8444-555555555555\n";
         let out = import_text(clash);
-        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
-        assert_eq!(out.configs.len(), 3);
+        assert_eq!(out.configs.len(), 2, "{out:?}");
+        assert_eq!(out.failures.len(), 1, "{out:?}");
+        assert_eq!(out.failures[0].label, "j1");
+        assert!(
+            out.failures[0].reason.contains("has no outbound"),
+            "{:?}",
+            out.failures[0]
+        );
         assert_eq!(out.configs[0].protocol, "mieru");
-        assert_eq!(out.configs[1].protocol, "juicity");
-        assert_eq!(out.configs[2].protocol, "xray", "xhttp folds to xray");
+        assert_eq!(out.configs[1].protocol, "xray", "xhttp folds to xray");
     }
 
     #[test]
@@ -6919,14 +7147,18 @@ mod tests {
              trusttunnel://alice:wonderland@c.example.com:443#t-one"
         );
         let batch = import_text(&body);
-        assert!(batch.failures.is_empty(), "failures: {:?}", batch.failures);
-        assert_eq!(batch.configs.len(), 3);
+        // juicity never lands: mihomo has no outbound for it.
+        assert_eq!(batch.failures.len(), 1, "{:?}", batch.failures);
+        assert_eq!(batch.failures[0].code, ImportErrorKind::UnknownScheme);
+        assert_eq!(batch.configs.len(), 2);
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let outcome = commit_batch(&mut store, batch, "").expect("batch commits");
-        assert_eq!(outcome.imported, 3);
-        assert!(outcome.failures.is_empty());
+        assert_eq!(outcome.imported, 2);
+        // The refused line rides along in the outcome for the UI to report.
+        assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.failures[0].code, ImportErrorKind::UnknownScheme);
         let rows = store.list().expect("list works");
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 2);
         for row in &rows {
             assert!(!row.enabled, "import lands disabled: {}", row.name);
         }
@@ -6939,10 +7171,10 @@ mod tests {
         assert_eq!(mieru.protocol, "mieru");
         assert_eq!(row_params("m-one")["server"], "a.example.com");
         assert_eq!(row_params("m-one")["server_port"], 1080);
-        let juicity = by_name("j-one");
-        assert_eq!(juicity.protocol, "juicity");
-        assert_eq!(row_params("j-one")["server"], "b.example.com");
-        assert_eq!(row_params("j-one")["server_port"], 23142);
+        assert!(
+            rows.iter().all(|row| row.protocol != "juicity"),
+            "no juicity row is stored"
+        );
         let trust = by_name("t-one");
         assert_eq!(trust.protocol, "trusttunnel");
         assert_eq!(row_params("t-one")["server"], "c.example.com");
@@ -6951,46 +7183,79 @@ mod tests {
 
     #[test]
     fn t42_endpoint_protocols_reject_with_guidance() {
-        for link in [
-            "openvpn://user:pass@example.com:1194#o",
-            "masque://user@example.com:443#m",
-        ] {
-            let error = parse_link(link).expect_err(&format!("{link} rejects"));
-            assert_eq!(error.kind, ImportErrorKind::UnknownScheme, "link {link}");
-            assert!(
-                error.message.contains("endpoint") || error.message.contains("1.14.2"),
-                "names the gap: {error}"
-            );
+        // OpenVPN has no share-link grammar: the `.ovpn` import is the route.
+        let error =
+            parse_link("openvpn://user:pass@example.com:1194#o").expect_err("openvpn links reject");
+        assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
+        assert!(
+            error.message.contains(".ovpn"),
+            "names the file import: {error}"
+        );
+        for gone in ["sing-box", "1.14.2", "custom-config"] {
+            assert!(!error.message.contains(gone), "{gone} in {error}");
         }
+        // MASQUE is served by mihomo now: its link imports.
+        let masque = parse_link(&format!(
+            "masque://{MASQUE_SEC1}@198.51.100.9:443?ip=10.0.0.2%2F32&public-key={MASQUE_SPKI}#m"
+        ))
+        .expect("masque link parses");
+        assert_eq!(masque.protocol, "masque");
     }
 
     #[test]
     fn t08_exotic_fates_reject_direct_lands() {
+        // No mihomo outbound: refused with the cause. OpenVPN: no share-link
+        // grammar, pointed at the `.ovpn` import.
         for link in [
-            "tailscale://x@example.com:443#t",
-            "openvpn://user:pass@example.com:1194#o",
             "openconnect://user:pass@example.com:443#o",
             "autoselector://x#auto",
-            "MASQUE://user@example.com:443#m",
         ] {
             let error = parse_link(link).expect_err(&format!("{link} rejects"));
             assert_eq!(error.kind, ImportErrorKind::UnknownScheme, "link {link}");
             assert!(
-                error.message.contains("custom-config"),
-                "guidance names the supported row: {error:?}"
+                error.message.contains("has no outbound"),
+                "names the cause: {error:?}"
             );
+            assert!(!error.message.contains("custom-config"), "{error}");
         }
+        let error =
+            parse_link("openvpn://user:pass@example.com:1194#o").expect_err("openvpn links reject");
+        assert!(
+            error.message.contains(".ovpn"),
+            "names the file import: {error}"
+        );
+        // Tailscale and MASQUE are served now: scheme case does not matter.
+        for link in [
+            "tailscale://tskey-auth-x@controlplane.example.com#t",
+            "TAILSCALE://tskey-auth-x@controlplane.example.com#t",
+        ] {
+            let config = parse_link(link).unwrap_or_else(|_| panic!("{link} parses"));
+            assert_eq!(config.protocol, "tailscale");
+        }
+        let masque = parse_link(&format!(
+            "MASQUE://{MASQUE_SEC1}@198.51.100.9:443?ip=10.0.0.2%2F32&public-key={MASQUE_SPKI}#m"
+        ))
+        .expect("MASQUE parses");
+        assert_eq!(masque.protocol, "masque");
 
         let clash = import_text(
-            "proxies:\n  - name: t\n    type: tailscale\n    server: a.example.com\n    port: 443\n",
+            "proxies:\n  - name: t\n    type: tailscale\n    auth-key: tskey-auth-clash\n",
         );
+        assert!(
+            clash.failures.is_empty() && clash.configs.len() == 1,
+            "tailscale clash entry imports: {clash:?}"
+        );
+        assert_eq!(clash.configs[0].protocol, "tailscale");
+        // A clash tailscale entry without its key is refused, naming it.
+        let clash = import_text("proxies:\n  - name: t\n    type: tailscale\n    server: a.example.com\n    port: 443\n");
         assert!(
             clash.configs.is_empty() && clash.failures.len() == 1,
-            "tailscale clash entry fails: {clash:?}"
+            "keyless tailscale clash entry fails: {clash:?}"
         );
-        assert!(
-            clash.failures[0].reason.contains("custom-config"),
-            "clash guidance names the row: {:?}",
+        assert_eq!(
+            clash.failures[0].code,
+            ImportErrorKind::MissingCredential,
+            "{:?}",
             clash.failures[0]
         );
 
@@ -7152,28 +7417,31 @@ mod tests {
             "socks://user:pass@192.0.2.20:1080#socks-one",
             "http://user:pass@192.0.2.21:8080#http-one",
             "snell://psk-secret@192.0.2.23:8388?version=4#snell-one",
-            // shadowtls imports but no core serves it (mihomo has no such
-            // outbound type), so it commits and is refused at Start.
+            // mihomo has no shadowtls outbound type, so the link is refused
+            // at import: a row made from it could never serve.
             "shadowtls://shadowpw@192.0.2.24:443?sni=example.com&version=3#st-one",
             "naive+https://user:pass@192.0.2.25:8443#naive-one",
             "hysteria2://letmein@192.0.2.26:8443?sni=example.com#hy2-one",
         ]
         .join("\n");
         let batch = import_text(&body);
-        assert!(batch.failures.is_empty(), "failures: {:?}", batch.failures);
-        assert_eq!(batch.configs.len(), 6);
+        assert_eq!(batch.configs.len(), 5, "{batch:?}");
+        assert_eq!(batch.failures.len(), 1, "{batch:?}");
+        assert_eq!(batch.failures[0].code, ImportErrorKind::UnknownScheme);
+        assert!(
+            batch.failures[0].reason.contains("has no outbound"),
+            "{:?}",
+            batch.failures[0]
+        );
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let outcome = commit_batch(&mut store, batch, "t42").expect("batch commits");
-        assert_eq!(outcome.imported, 6, "all six commit");
+        assert_eq!(outcome.imported, 5, "the five servable rows commit");
         let rows = store.list().expect("list works");
-        assert_eq!(rows.len(), 6);
-        // shadowtls commits like the rest, and Start refuses it: mihomo has
-        // no such outbound type. Pinned, not filtered away.
-        let shadowtls = rows
-            .iter()
-            .find(|row| row.protocol == "shadowtls")
-            .expect("shadowtls committed");
-        let refused = crate::engine::validate_activation(std::slice::from_ref(shadowtls))
+        assert_eq!(rows.len(), 5);
+        // A shadowtls row stored by an older import is still refused at Start.
+        let mut legacy = rows[0].clone();
+        legacy.protocol = "shadowtls".to_string();
+        let refused = crate::engine::validate_activation(std::slice::from_ref(&legacy))
             .expect_err("Start refuses shadowtls");
         assert!(
             matches!(
@@ -7182,13 +7450,7 @@ mod tests {
             ),
             "typed refusal naming the protocol: {refused}"
         );
-        let served: Vec<crate::store::ProxyConfig> = rows
-            .iter()
-            .filter(|row| row.protocol != "shadowtls")
-            .cloned()
-            .collect();
-        assert_eq!(served.len(), 5, "the other five are served");
-        let generated = crate::engine::generate_mihomo_config(&served).expect("five generate");
+        let generated = crate::engine::generate_mihomo_config(&rows).expect("five generate");
         let proxies = generated.value()["proxies"]
             .as_array()
             .expect("proxies")
@@ -7264,15 +7526,25 @@ mod tests {
     }
 
     #[test]
-    fn audit_naive_and_shadow_tls_schemes_accepted() {
+    fn audit_naive_accepted_and_shadow_tls_refused() {
         let naive = parse_link("naive://user:pass@example.com:8443#n").expect("naive parses");
         assert_eq!(naive.protocol, "naive");
         assert_eq!(naive.port, 8443);
-        let shadow = parse_link("shadow_tls://shadowpw@example.com:443?sni=example.com#st")
-            .expect("shadow_tls parses");
-        assert_eq!(shadow.protocol, "shadowtls");
         assert!(VALID_LINK_SCHEMES.contains(&"naive"));
-        assert!(VALID_LINK_SCHEMES.contains(&"shadow_tls"));
+        // Every spelling of the shadowtls scheme is refused with the cause:
+        // mihomo has no outbound for it.
+        for scheme in ["shadowtls", "shadow-tls", "shadow_tls"] {
+            let error = parse_link(&format!(
+                "{scheme}://shadowpw@example.com:443?sni=example.com#st"
+            ))
+            .expect_err(&format!("{scheme} rejects"));
+            assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
+            assert!(error.message.contains("has no outbound"), "{error}");
+            assert!(
+                !VALID_LINK_SCHEMES.contains(&scheme),
+                "{scheme} is not listed among the valid schemes"
+            );
+        }
     }
 
     #[test]
@@ -8146,5 +8418,367 @@ mod tests {
             node["http-opts"],
             serde_json::json!({"path": ["/api"], "headers": {"Host": ["cdn.example.com"]}})
         );
+    }
+
+    // A P-256 keypair's SEC1 private key and SPKI public key, as the base64
+    // DER strings a masque row stores. Throwaway test material: mihomo's
+    // `-t` acceptance of real keys is the live test's job.
+    const MASQUE_SEC1: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg";
+    const MASQUE_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
+
+    fn masque_link(query: &str) -> String {
+        format!("masque://{MASQUE_SEC1}@198.51.100.9:443?{query}")
+    }
+
+    #[test]
+    fn tailscale_link_imports_with_its_auth_key_and_no_server() {
+        // ManyProxy's own grammar, since none is widely deployed:
+        //   tailscale://<auth-key>@<control-url-host>[?hostname=<name>][&ephemeral=1][#name]
+        // The credential rides in the userinfo only.
+        let config = parse_link(
+            "tailscale://tskey-auth-abc123@controlplane.tailscale.com?hostname=manyproxy&ephemeral=1#tail",
+        )
+        .expect("tailscale link parses");
+        assert_eq!(config.protocol, "tailscale");
+        assert_eq!(config.name, "tail");
+        assert_eq!(config.host, "controlplane.tailscale.com");
+        let params = params_of(&config);
+        assert_eq!(params["type"], "tailscale");
+        assert_eq!(params["auth_key"], "tskey-auth-abc123");
+        assert_eq!(params["hostname"], "manyproxy");
+        assert_eq!(params["ephemeral"], true);
+        assert!(
+            params.get("server").is_none() && params.get("server_port").is_none(),
+            "a tailscale row dials no server: {params}"
+        );
+
+        // Bare: no hostname, no query; the auth key alone is the credential.
+        let bare = parse_link("tailscale://tskey-auth-xyz@login.tailscale.com")
+            .expect("bare tailscale link parses");
+        let params = params_of(&bare);
+        assert_eq!(params["auth_key"], "tskey-auth-xyz");
+        assert!(params.get("ephemeral").is_none(), "{params}");
+        assert_eq!(bare.name, "tailscale-login.tailscale.com");
+
+        // No key: a typed refusal that never echoes the link.
+        let error = parse_link("tailscale://@controlplane.tailscale.com#x")
+            .expect_err("a keyless tailscale link fails");
+        assert_eq!(error.kind, ImportErrorKind::MissingCredential);
+        assert!(
+            error.message.contains("auth") && !error.message.contains("tskey"),
+            "names the credential, echoes nothing: {error}"
+        );
+        // A percent-encoded `@` stays inside the key: the last literal `@`
+        // separates the userinfo from the host.
+        let encoded = parse_link("tailscale://k%40y@controlplane.tailscale.com#x")
+            .expect("an encoded key parses");
+        assert_eq!(params_of(&encoded)["auth_key"], "k@y");
+        assert_eq!(encoded.host, "controlplane.tailscale.com");
+        // A port is not part of the grammar: a control server is a host.
+        let error = parse_link("tailscale://tskey-auth-x@controlplane.example.com:443#x")
+            .expect_err("a port has no meaning here");
+        assert_eq!(error.kind, ImportErrorKind::BadPort);
+    }
+
+    #[test]
+    fn masque_link_imports_with_keys_and_ip() {
+        // ManyProxy's own grammar, mirroring the WireGuard URI:
+        //   masque://<private-key>@<server>:<port>?ip=<ip>/32&public-key=<spki>&sni=<host>[&insecure=1][#name]
+        let config = parse_link(&format!(
+            "masque://{MASQUE_SEC1}@198.51.100.9:443?ip=10.0.0.2%2F32&public-key={MASQUE_SPKI}&sni=masque.example.com&insecure=1#mq"
+        ))
+        .expect("masque link parses");
+        assert_eq!(config.protocol, "masque");
+        assert_eq!(config.name, "mq");
+        assert_eq!(config.host, "198.51.100.9");
+        assert_eq!(config.port, 443);
+        let params = params_of(&config);
+        assert_eq!(params["type"], "masque");
+        assert_eq!(params["server"], "198.51.100.9");
+        assert_eq!(params["server_port"], 443);
+        assert_eq!(params["private_key"], MASQUE_SEC1);
+        assert_eq!(params["public_key"], MASQUE_SPKI);
+        // `address` is the one canonical params key for the local address.
+        assert_eq!(params["address"], "10.0.0.2/32");
+        assert!(
+            params.get("ip").is_none(),
+            "the link's `ip` folds: {params}"
+        );
+        assert_eq!(params["sni"], "masque.example.com");
+        assert_eq!(params["insecure"], true);
+
+        for (query, wants) in [("", "public key"), ("public-key=k", "ip")] {
+            let error = parse_link(&masque_link(query)).expect_err("an incomplete link fails");
+            assert_eq!(error.kind, ImportErrorKind::MissingCredential);
+            assert!(error.message.contains(wants), "names {wants}: {error}");
+        }
+        let error = parse_link("masque://@198.51.100.9:443?public-key=k&ip=10.0.0.2/32#x")
+            .expect_err("a keyless link fails");
+        assert_eq!(error.kind, ImportErrorKind::MissingCredential);
+        // Credentials are judged before the endpoint, like the WireGuard URI;
+        // with both present, the port is required.
+        let error = parse_link(&format!(
+            "masque://{MASQUE_SEC1}@198.51.100.9?public-key=k&ip=10.0.0.2/32#x"
+        ))
+        .expect_err("masque needs a port");
+        assert_eq!(error.kind, ImportErrorKind::BadPort);
+        // The key never reaches a failure message.
+        let error =
+            parse_link(&masque_link("public-key=k&ip=not-an-ip")).expect_err("a bad address fails");
+        assert!(!error.message.contains(MASQUE_SEC1), "no key echo: {error}");
+    }
+
+    #[test]
+    fn tailscale_and_masque_json_and_clash_entries_import() {
+        let body = serde_json::json!([
+            {"type": "tailscale", "tag": "ts-json", "auth-key": "tskey-auth-json",
+             "hostname": "json-node"},
+            {"type": "masque", "tag": "mq-json", "server": "a.example.com",
+             "server_port": 443, "private-key": MASQUE_SEC1,
+             "public-key": MASQUE_SPKI, "ip": "10.0.0.2/32", "sni": "mq.example.com"},
+        ]);
+        let out = import_text(&body.to_string());
+        assert!(out.failures.is_empty(), "failures: {:?}", out.failures);
+        assert_eq!(out.configs.len(), 2);
+        assert_eq!(out.configs[0].protocol, "tailscale");
+        let params = params_of(&out.configs[0]);
+        assert_eq!(params["auth_key"], "tskey-auth-json");
+        assert_eq!(params["hostname"], "json-node");
+        assert!(
+            params.get("server").is_none(),
+            "no server invented: {params}"
+        );
+        assert_eq!(out.configs[1].protocol, "masque");
+        let params = params_of(&out.configs[1]);
+        assert_eq!(params["private_key"], MASQUE_SEC1);
+        assert_eq!(params["public_key"], MASQUE_SPKI);
+        assert_eq!(
+            params["address"], "10.0.0.2/32",
+            "mihomo's `ip` folds to address"
+        );
+
+        // Both new types need their credentials from JSON too.
+        for thin in [
+            serde_json::json!([{"type": "tailscale", "tag": "t", "hostname": "h"}]),
+            serde_json::json!([{"type": "masque", "tag": "m", "server": "a.example.com",
+                                "server_port": 443, "private-key": "k"}]),
+        ] {
+            let out = import_text(&thin.to_string());
+            assert_eq!(out.configs.len(), 0, "nothing lands: {out:?}");
+            assert_eq!(out.failures.len(), 1);
+            assert_eq!(out.failures[0].code, ImportErrorKind::MissingCredential);
+        }
+
+        let clash = "proxies:\n\
+            \x20 - name: ts-clash\n    type: tailscale\n    auth-key: tskey-auth-clash\n    hostname: clash-node\n    ephemeral: true\n\
+            \x20 - name: mq-clash\n    type: masque\n    server: b.example.com\n    port: 443\n    private-key: <SEC1>\n    public-key: <SPKI>\n    ip: 10.0.0.3/32\n    sni: mq.example.com\n    skip-cert-verify: true\n\
+            \x20 - name: mq-noaddr\n    type: masque\n    server: c.example.com\n    port: 443\n    private-key: <SEC1>\n    public-key: <SPKI>\n";
+        let clash = clash
+            .replace("<SEC1>", MASQUE_SEC1)
+            .replace("<SPKI>", MASQUE_SPKI);
+        let out = import_text(&clash);
+        assert_eq!(out.configs.len(), 2, "failures: {:?}", out.failures);
+        assert_eq!(out.failures.len(), 1, "{:?}", out.failures);
+        assert_eq!(out.failures[0].label, "mq-noaddr");
+        assert_eq!(out.failures[0].code, ImportErrorKind::MissingCredential);
+        assert_eq!(out.configs[0].protocol, "tailscale");
+        let params = params_of(&out.configs[0]);
+        assert_eq!(params["auth_key"], "tskey-auth-clash");
+        assert_eq!(params["hostname"], "clash-node");
+        assert_eq!(params["ephemeral"], "true");
+        assert_eq!(out.configs[1].protocol, "masque");
+        let params = params_of(&out.configs[1]);
+        assert_eq!(params["private_key"], MASQUE_SEC1);
+        assert_eq!(params["public_key"], MASQUE_SPKI);
+        assert_eq!(
+            params["address"], "10.0.0.3/32",
+            "the Clash `ip` folds to address"
+        );
+        assert_eq!(params["sni"], "mq.example.com");
+        // The Clash spelling of "skip the certificate check" lands in the
+        // params family every TLS arm reads, and the node carries it.
+        assert_eq!(params["allowInsecure"], "true");
+        let row = row_of(&out.configs[1], 10802);
+        let node = &crate::engine::generate_mihomo_config(std::slice::from_ref(&row))
+            .expect("the clash masque row generates")
+            .value()["proxies"][0];
+        assert_eq!(node["skip-cert-verify"], true);
+
+        // OpenVPN from a Clash entry needs an inline `ca`; the `.ovpn`
+        // import is the honest route when the entry has none.
+        let clash = "proxies:\n  - name: ovpn-thin\n    type: openvpn\n    server: d.example.com\n    port: 1194\n";
+        let out = import_text(clash);
+        assert!(out.configs.is_empty(), "{:?}", out.configs);
+        assert_eq!(out.failures.len(), 1);
+        let reason = &out.failures[0].reason;
+        assert!(
+            reason.contains(".ovpn") && reason.contains("ca"),
+            "points at the .ovpn import and names the ca: {reason}"
+        );
+    }
+
+    #[test]
+    fn unservable_links_are_refused_at_import() {
+        for link in [
+            "juicity://uuid:pass@example.com:23142#j",
+            "shadowtls://shadowpw@example.com:443?sni=example.com#st",
+            "shadow-tls://shadowpw@example.com:443#st",
+            "shadow_tls://shadowpw@example.com:443#st",
+            "openconnect://user:pass@example.com:443#o",
+            "autoselector://x#auto",
+        ] {
+            let error = parse_link(link).expect_err(&format!("{link} rejects"));
+            assert_eq!(error.kind, ImportErrorKind::UnknownScheme, "link {link}");
+            assert!(
+                error.message.contains("has no outbound"),
+                "{link}: names the cause: {error}"
+            );
+            for gone in ["sing-box", "1.14.2", "custom-config"] {
+                assert!(!error.message.contains(gone), "{link}: {gone} in {error}");
+            }
+        }
+        // The same truth holds for the Clash and JSON spellings.
+        let clash = "proxies:\n  - name: j\n    type: juicity\n    server: a.example.com\n    port: 23142\n  - name: st\n    type: shadow-tls\n    server: a.example.com\n    port: 443\n";
+        let out = import_text(clash);
+        assert!(out.configs.is_empty(), "{:?}", out.configs);
+        assert_eq!(out.failures.len(), 2);
+        for failure in &out.failures {
+            assert!(failure.reason.contains("has no outbound"), "{failure:?}");
+            assert!(!failure.reason.contains("sing-box"), "{failure:?}");
+        }
+        let body = serde_json::json!([
+            {"type": "juicity", "tag": "j", "server": "a.example.com", "server_port": 23142,
+             "uuid": UUID, "password": "p"},
+            {"type": "shadowtls", "tag": "st", "server": "a.example.com", "server_port": 443},
+        ]);
+        let out = import_text(&body.to_string());
+        assert!(out.configs.is_empty(), "{:?}", out.configs);
+        assert_eq!(out.failures.len(), 2);
+        for failure in &out.failures {
+            assert!(failure.reason.contains("has no outbound"), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn removed_kind_json_items_are_refused() {
+        for item in [
+            serde_json::json!({"type": "custom-config", "outbounds": [{"type": "direct"}]}),
+            serde_json::json!({"type": "custom-full", "config": {"outbounds": []}}),
+            serde_json::json!({"type": "extra-core", "server": "a.example.com",
+                               "server_port": 443, "exe": "core.exe"}),
+            serde_json::json!({"type": "extracore", "server": "a.example.com",
+                               "server_port": 443, "exe": "core.exe"}),
+        ] {
+            let out = import_text(&serde_json::json!([item]).to_string());
+            assert!(out.configs.is_empty(), "nothing lands: {out:?}");
+            assert_eq!(out.failures.len(), 1);
+            let reason = &out.failures[0].reason;
+            assert!(
+                reason.contains("another engine"),
+                "names the cause: {reason}"
+            );
+            assert!(
+                reason.contains("no longer runs"),
+                "says what changed: {reason}"
+            );
+        }
+        // The Clash spellings are refused the same way.
+        let clash = "proxies:\n  - name: c\n    type: custom-config\n  - name: e\n    type: extra-core\n    server: a.example.com\n    port: 443\n";
+        let out = import_text(clash);
+        assert!(out.configs.is_empty(), "{:?}", out.configs);
+        assert_eq!(out.failures.len(), 2);
+        for failure in &out.failures {
+            assert!(failure.reason.contains("another engine"), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn openvpn_link_points_at_the_ovpn_import() {
+        let error = parse_link("openvpn://user:pass@example.com:1194#o")
+            .expect_err("openvpn has no share-link grammar");
+        assert_eq!(error.kind, ImportErrorKind::UnknownScheme);
+        assert!(
+            error.message.contains(".ovpn"),
+            "points at the file import: {error}"
+        );
+        for gone in ["sing-box", "1.14.2", "custom-config"] {
+            assert!(!error.message.contains(gone), "{gone} in {error}");
+        }
+    }
+
+    #[test]
+    fn tailscale_and_masque_rows_commit_generate_and_pass_activation() {
+        let batch = import_text(&format!(
+            "tailscale://tskey-auth-abc123@controlplane.tailscale.com?hostname=manyproxy&ephemeral=1#tail\n{}",
+            masque_link(&format!("ip=10.0.0.2%2F32&public-key={MASQUE_SPKI}&sni=masque.example.com"))
+        ));
+        assert!(batch.failures.is_empty(), "{:?}", batch.failures);
+        assert_eq!(batch.configs.len(), 2);
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let outcome = commit_batch(&mut store, batch, "").expect("batch commits");
+        assert_eq!(outcome.imported, 2);
+        let rows = store.list().expect("list works");
+        for row in &rows {
+            crate::engine::validate_activation(std::slice::from_ref(row))
+                .unwrap_or_else(|error| panic!("{} starts: {error}", row.name));
+        }
+        let generated = crate::engine::generate_mihomo_config(&rows).expect("generates");
+        let proxies = generated.value()["proxies"]
+            .as_array()
+            .expect("proxies")
+            .clone();
+        assert_eq!(proxies.len(), 2);
+        let tailscale = proxies
+            .iter()
+            .find(|node| node["type"] == "tailscale")
+            .expect("tailscale proxy");
+        assert_eq!(tailscale["auth-key"], "tskey-auth-abc123");
+        assert_eq!(tailscale["hostname"], "manyproxy");
+        assert_eq!(tailscale["ephemeral"], true);
+        assert!(tailscale.get("server").is_none() && tailscale.get("port").is_none());
+        let masque = proxies
+            .iter()
+            .find(|node| node["type"] == "masque")
+            .expect("masque proxy");
+        assert_eq!(masque["private-key"], MASQUE_SEC1);
+        assert_eq!(masque["public-key"], MASQUE_SPKI);
+        assert_eq!(masque["ip"], "10.0.0.2/32");
+        // Every served row gets its loopback listener, so a probe can dial it.
+        assert_eq!(
+            generated.value()["listeners"]
+                .as_array()
+                .expect("listeners")
+                .len(),
+            2
+        );
+        for row in &rows {
+            assert!(
+                crate::protocol::is_probeable_protocol(&row.protocol),
+                "{} is probeable",
+                row.protocol
+            );
+        }
+    }
+
+    #[test]
+    fn imported_identity_separates_tailscale_rows_by_auth_key() {
+        // A tailscale row has no server: two keys on one control server are
+        // two different nodes, not a duplicate.
+        let first =
+            parse_link("tailscale://tskey-auth-one@controlplane.example.com").expect("parses");
+        let second =
+            parse_link("tailscale://tskey-auth-two@controlplane.example.com").expect("parses");
+        assert_ne!(
+            normalized_identity(&first.protocol, &first.params),
+            normalized_identity(&second.protocol, &second.params),
+            "the auth key is the identity of a tailscale row"
+        );
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let batch = import_text(
+            "tailscale://tskey-auth-one@controlplane.example.com\ntailscale://tskey-auth-two@controlplane.example.com",
+        );
+        let outcome = commit_batch(&mut store, batch, "").expect("commits");
+        assert_eq!(outcome.imported, 2, "both land: {outcome:?}");
+        assert_eq!(outcome.duplicates, 0);
     }
 }

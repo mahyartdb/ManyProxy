@@ -28,3 +28,8 @@ libc = "0.2"
 
 [features]
 test-support = []
+
+[dev-dependencies]
+# The exact version the lock already resolves through rustls: the live
+# mihomo test generates a throwaway P-256 keypair for the MASQUE outbound.
+ring = "0.17.14"

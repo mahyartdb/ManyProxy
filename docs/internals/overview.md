@@ -13,22 +13,22 @@ tests. The root package is a shell around `manyproxy_ui::run()`.
 
 | Path | Owns | Does not |
 |---|---|---|
-| `crates/core/src/store.rs` | SQLite (the only `rusqlite` user), every row/subscription/settings write, the data dir | UI state, engine processes |
+| `crates/core/src/store.rs` | SQLite (the only `rusqlite` user), every row/subscription/settings write, the data dir, the schema migrations | UI state, engine processes |
 | `crates/core/src/secret.rs` | `Secret<String>` (zeroize on drop, redacted `Debug`), the `dpapi1:` seal/unseal marker | Deciding what is secret |
 | `crates/core/src/dpapi.rs` | The raw DPAPI FFI pair | Formatting or storage policy |
-| `crates/core/src/engine.rs` | Starting and stopping engine children, port ownership, the startup reap | Store writes, dialogs |
+| `crates/core/src/engine.rs` | The mihomo document generator, starting and stopping the engine child, port ownership, the startup reap | Store writes, dialogs |
 | `crates/core/src/health.rs` | Probes, outcomes, traffic deltas, logs | Scheduling |
 | `crates/core/src/import.rs` | Share-link and subscription parsing into `NewConfig` | Opening dialogs |
 | `crates/core/src/library/` | The pure row logic: rows, match, columns, metrics | Rendering, `ListDelegate` |
-| `crates/ui/src/library/` | The list adapter: the delegate, row render, tone, shard, host picker | Store mutations |
-| `crates/ui/src/app/` | `AppView`, dialogs, ticks, the wire between the modules above | Anything another module imports |
-| `crates/ui/tests/` | The windowed test suite, one integration binary per area | Production code |
+| `crates/core/src/preset/` | Routing presets: built-in starters, rule compilation for a port | Store writes |
+| `crates/ui/src/` | `AppView`, the list, the dialogs and sheets, the tests | Store schema, engine processes |
 
-Within `manyproxy-ui`, `app` may depend on everything below it and nothing
-below `app` may import `app`. Actions (start, stop, delete, import) are
-`AppView` methods even when the button lives in `library` or a dialog.
-`manyproxy-ui` re-exports core (`pub use manyproxy_core::*`), so `crate::store`
-and `crate::ProxyConfig` keep resolving from either side of the seam.
+Within `manyproxy-ui`, nothing imports `lib.rs`'s private state; core types
+flow through the re-export. Actions (start, stop, delete, import) are `App`
+methods even when the button lives in `shell`, `batch` or a dialog.
+`manyproxy-ui` re-exports core (`pub use manyproxy_core::*`), so
+`crate::store` and `crate::ProxyConfig` keep resolving from either side of
+the seam.
 
 Anything UI tests need from core is gated `#[cfg(any(test, feature =
 "test-support"))]`, and both crates declare `serde_json` with

@@ -321,6 +321,11 @@ struct RowsReply {
     /// previous exit was not clean. `None` when there is nothing to say:
     /// a clean exit, or a later list.
     unclean_exit_snapshot: Option<usize>,
+    /// What the v8 migration removed, when its meta note is still there to
+    /// be read: the number of configs and the backup's path. `None` on every
+    /// later list, and when the note holds nothing a user should hear: the
+    /// key is cleared on the first read, so the notice is shown once.
+    upgrade_removed_rows: Option<(usize, String)>,
     /// The worker's clock when it read the library, in Unix seconds.
     now: i64,
     error: Option<String>,
@@ -2092,6 +2097,17 @@ impl Worker {
             // dirty, so a fresh store boots assuming the last exit was not
             // an orderly one.
             let clean_exit = store.last_clean_exit();
+            // The migration's note is spent on this read. There is no public
+            // meta delete, so the key is emptied: the notice is shown once
+            // per library, whatever a later boot reads.
+            let upgrade_removed_rows = store
+                .get_meta(Store::META_UPGRADE_REMOVED_ROWS_V8)
+                .ok()
+                .flatten()
+                .and_then(|raw| upgrade_removed_rows(&raw));
+            if upgrade_removed_rows.is_some() {
+                let _ = store.set_meta(Store::META_UPGRADE_REMOVED_ROWS_V8, "");
+            }
             store
                 .list()
                 .map(|rows| {
@@ -2120,6 +2136,7 @@ impl Worker {
                         settings,
                         history,
                         clean_exit,
+                        upgrade_removed_rows,
                     )
                 })
                 .map_err(|error| error.to_string())
@@ -2139,6 +2156,7 @@ impl Worker {
                 settings,
                 history,
                 clean_exit,
+                upgrade_removed_rows,
             )) => {
                 // The sweep shells out to netstat; the test suite proves nothing
                 // by reaping the runner's process table.
@@ -2215,6 +2233,7 @@ impl Worker {
                     restored,
                     unclean_exit_snapshot: (unclean_exit_snapshot > 0)
                         .then_some(unclean_exit_snapshot),
+                    upgrade_removed_rows,
                 }))
             }
             Err(error) => Msg::Rows(Box::new(RowsReply {
@@ -2236,6 +2255,7 @@ impl Worker {
                 error: Some(error),
                 restored: None,
                 unclean_exit_snapshot: None,
+                upgrade_removed_rows: None,
             })),
         }
     }
@@ -4529,6 +4549,33 @@ pub(crate) fn selection_text(app: &App) -> Option<String> {
     })
 }
 
+/// The v8 migration's note, as the one notice it raises: how many configs
+/// it removed and where the backup is. `None` for anything a user should
+/// not hear: an unreadable note, or one that removed nothing.
+fn upgrade_removed_rows(raw: &str) -> Option<(usize, String)> {
+    let note: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let count = |key: &str| note.get(key)?.as_u64();
+    let removed = count("custom-config")? + count("extra-core")?;
+    let backup = note
+        .get("backup")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    (removed > 0).then_some((removed as usize, backup))
+}
+
+/// The upgrade's one removal notice, as a warning toast: what was removed
+/// and, when the migration took one, where the backup is.
+fn upgrade_notice(removed: (usize, String)) -> ToastSpec {
+    let (count, backup) = removed;
+    let mut message = tpf!("notice.upgrade.removed-rows", count);
+    if !backup.is_empty() {
+        message.push(' ');
+        message.push_str(&tf!("notice.upgrade.removed-rows.backup", path = backup));
+    }
+    ToastSpec::warning(message).key("upgrade-removed-rows")
+}
+
 /// The one place a worker reply changes `App`; the window and the tests share it.
 fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
     match msg {
@@ -4552,6 +4599,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 error,
                 restored,
                 unclean_exit_snapshot,
+                upgrade_removed_rows,
             } = *reply;
             if let Some(error) = error {
                 app.load_failed = true;
@@ -4572,6 +4620,9 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                                 .key("unclean-exit"),
                         );
                     }
+                }
+                if let Some(removed) = upgrade_removed_rows {
+                    app.toast(upgrade_notice(removed));
                 }
                 return true;
             }
@@ -4645,6 +4696,11 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                             .key("unclean-exit"),
                     );
                 }
+            }
+            // The migration's one removal notice. The worker spent the note
+            // before the reply left, so a later list can never raise it.
+            if let Some(removed) = upgrade_removed_rows {
+                app.toast(upgrade_notice(removed));
             }
             // The kit's set is cleared whole: a removed selected row takes
             // the rest with it, as a reload cannot leave ids that are gone.

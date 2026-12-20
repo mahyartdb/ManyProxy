@@ -173,6 +173,14 @@ pub(crate) const DIALOG_WIDTH: f32 = 560.0;
 /// leaves its body flush, so the body takes the same.
 pub(crate) const DIALOG_BODY_PADDING: f32 = 16.0;
 
+/// Whether the protocol's editor shows the Server and Server port rows.
+/// Virtual kinds author their params raw; tailscale joins a mesh through
+/// the control server its auth key names and dials no server of its own,
+/// exactly as core's `guided_blank_field` exempts it.
+fn dials_a_server(protocol: &str) -> bool {
+    !manyproxy_core::is_virtual_protocol(protocol) && protocol != "tailscale"
+}
+
 impl ConfigForm {
     /// A blank draft: the default protocol's template, the default group and
     /// bind, and a port left to auto-assign. The template carries a default
@@ -430,9 +438,8 @@ impl ConfigForm {
     }
 
     /// The rows the hop picker offers: every snapshot row whose rule lets it
-    /// stand as a hop at all. A chain, a row outside the main engine, and a
-    /// protocol no engine serves are not offered, so the picker can never
-    /// offer a hop Start refuses.
+    /// stand as a hop at all. A chain row and a protocol no engine serves are
+    /// not offered, so the picker can never offer a hop Start refuses.
     pub fn hop_candidates(&self) -> Vec<ProxyConfig> {
         self.rows_snapshot
             .iter()
@@ -582,7 +589,7 @@ impl ConfigForm {
         // empty row alone, so the template's default would survive a field the
         // user cleared and be stored without them ever seeing it.
         if self.server_port.text.trim().is_empty()
-            && !manyproxy_core::is_virtual_protocol(&self.protocol)
+            && dials_a_server(&self.protocol)
             && !matches!(guided, Some(("guided_server", _)))
         {
             guided = Some((
@@ -854,7 +861,7 @@ impl ConfigForm {
                 }),
                 picker,
             ));
-        if !manyproxy_core::is_virtual_protocol(&self.protocol) {
+        if dials_a_server(&self.protocol) {
             protocol = protocol
                 .child(dialog_field(
                     kit,

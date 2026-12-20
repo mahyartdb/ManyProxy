@@ -56,38 +56,6 @@ pub struct ClashTarget {
     pub secret: Secret,
 }
 
-fn served_listen_ports(json: &str) -> Vec<(String, u16)> {
-    custom_config_listens(
-        &serde_json::from_str::<serde_json::Value>(json).unwrap_or(serde_json::Value::Null),
-    )
-}
-
-pub fn custom_config_listens(document: &serde_json::Value) -> Vec<(String, u16)> {
-    let mut out = Vec::new();
-    let Some(inbounds) = document
-        .get("inbounds")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return out;
-    };
-    for node in inbounds {
-        let port = node
-            .get("listen_port")
-            .or_else(|| node.get("port"))
-            .and_then(serde_json::Value::as_u64)
-            .filter(|port| (1..=65_535).contains(port))
-            .map(|port| port as u16);
-        let bind = match node.get("listen").and_then(serde_json::Value::as_str) {
-            Some(text) if !text.trim().is_empty() => text.to_string(),
-            _ => WILDCARD_LISTEN.to_string(),
-        };
-        if let Some(port) = port {
-            out.push((bind, port));
-        }
-    }
-    out
-}
-
 fn clash_target_from_served(core: &str, json: &str) -> Option<ClashTarget> {
     let document: serde_json::Value = serde_json::from_str(json).ok()?;
     let api = document.get("experimental")?.get("clash_api")?;
@@ -107,14 +75,12 @@ fn clash_target_from_served(core: &str, json: &str) -> Option<ClashTarget> {
     })
 }
 
-const WILDCARD_LISTEN: &str = "0.0.0.0";
-
 pub const XRAY_BRIDGE_PORT_START: u16 = 11801;
 pub const XRAY_BRIDGE_PORT_END: u16 = 11999;
 
 /// The family prefix every `ChainViolation` carries; the detail names the
-/// specific broken rule (an autoselector slot, an egress-only hop mid-chain,
-/// or two extra-core hops).
+/// specific broken rule (an autoselector slot, or an egress-only hop
+/// mid-chain).
 pub const CHAIN_EGRESS_RULE: &str = "chain is not valid";
 
 pub fn is_xray_protocol(protocol: &str) -> bool {
@@ -125,10 +91,15 @@ pub fn is_custom_outbound_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol) == Some(Protocol::CustomOutbound)
 }
 
+/// True for the `custom-config` kind, retired in schema v8: it held another
+/// engine's whole config. Recognised only so a stored row is refused by name.
 pub fn is_custom_config_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol) == Some(Protocol::CustomConfig)
 }
 
+/// True for the `extra-core` kind, retired in schema v8: it handed a config
+/// to a user-supplied executable. Recognised only so a stored row is refused
+/// by name.
 pub fn is_extra_core_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol) == Some(Protocol::ExtraCore)
 }
@@ -137,58 +108,54 @@ pub fn is_chain_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol) == Some(Protocol::Chain)
 }
 
+/// True for the kinds that can only be the LAST hop of a chain: their traffic
+/// must not itself be dialed through the chain.
 pub fn is_egress_only_protocol(protocol: &str) -> bool {
-    is_extra_core_protocol(protocol)
-        || is_custom_outbound_protocol(protocol)
-        || is_custom_config_protocol(protocol)
-        || is_xray_protocol(protocol)
+    is_custom_outbound_protocol(protocol) || is_xray_protocol(protocol)
 }
 
 pub fn is_direct_protocol(protocol: &str) -> bool {
     Protocol::parse(protocol) == Some(Protocol::Direct)
 }
 
-/// A running sidecar. `Main` is the one mihomo process every ordinary row
-/// serves through; `Extra` is the slot index among active extra-core rows,
-/// the same index `extra_backends` and `served_extra` use.
+/// The one running sidecar. Every row is served by the one mihomo process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shard {
     Main,
-    Extra(usize),
 }
 
-fn shard_label(shard: Shard, extra_ids: &[String]) -> String {
+fn shard_label(shard: Shard) -> String {
     match shard {
         Shard::Main => "mihomo".to_string(),
-        Shard::Extra(index) => extra_ids
-            .get(index)
-            .map(|id| format!("extra-{id}"))
-            .unwrap_or_else(|| format!("extra-{index}")),
     }
 }
 
-/// The custom rows' legacy `core` key. One engine serves everything now, so
-/// every value is accepted; stored rows that still carry it keep importing.
-fn owning_core_of(
-    name: &str,
-    params: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), EngineError> {
-    let raw = params
-        .get("core")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|core| !core.is_empty());
-    match raw.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("stock" | "sing-box" | "singbox" | "fork" | "awg" | "sing-box-awg"
-        | "singbox-awg" | "xray" | "xray-core" | "xray_core" | "mihomo" | "clash" | "meta") => Ok(()),
-        Some(other) => Err(EngineError::BadCustom {
-            name: name.to_string(),
-            field: "core".to_string(),
-            detail: format!(
-                "unknown owning core \"{other}\" (want \"mihomo\"; legacy \"stock\", \"fork\" and \"xray\" are accepted)"
-            ),
-        }),
-    }
+/// The loopback endpoints the served mihomo document listens on, read from
+/// its `listeners:` block. Fails open on garbage: an unreadable document
+/// holds nothing worth skipping.
+fn served_listen_ports(json: &str) -> Vec<(String, u16)> {
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    document
+        .get("listeners")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|listener| {
+            let port = listener
+                .get("port")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|port| u16::try_from(port).ok())?;
+            let bind = listener
+                .get("listen")
+                .and_then(serde_json::Value::as_str)
+                .filter(|bind| !bind.trim().is_empty())
+                .unwrap_or("")
+                .to_string();
+            Some((bind, port))
+        })
+        .collect()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -367,18 +334,6 @@ pub enum EngineError {
         detail: String,
     },
 
-    MissingExtraBinary {
-        rows: String,
-        binary: String,
-        searched: String,
-    },
-
-    BadExtra {
-        name: String,
-        field: String,
-        detail: String,
-    },
-
     BadPreset {
         name: String,
         detail: String,
@@ -490,25 +445,6 @@ impl std::fmt::Display for EngineError {
             EngineError::ChainViolation { name, detail } => {
                 write!(f, "{CHAIN_EGRESS_RULE} (chain \"{name}\": {detail})")
             }
-            EngineError::MissingExtraBinary {
-                rows,
-                binary,
-                searched,
-            } => {
-                let rows = if rows.trim().is_empty() {
-                    "extra-core rows".to_string()
-                } else {
-                    rows.clone()
-                };
-                write!(
-                    f,
-                    "extra-core executable not found for {rows} (looked for {binary} in {searched}); place the user executable in the app directory — ManyProxy never downloads executables silently and never runs it privileged"
-                )
-            }
-            EngineError::BadExtra { name, field, detail } => write!(
-                f,
-                "bad extra-core slot for \"{name}\": \"{field}\" ({detail})"
-            ),
             EngineError::BadPreset { name, detail } => write!(
                 f,
                 "bad routing preset for \"{name}\": {detail}"
@@ -555,14 +491,13 @@ fn validate_custom_outbound(
     name: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
-    owning_core_of(name, params)?;
     let mut map = params.clone();
     map.remove("core");
     if str_field(&map, "type").is_none() {
         return Err(EngineError::BadCustom {
             name: name.to_string(),
             field: "type".to_string(),
-            detail: "custom outbound needs a sing-box \"type\" (e.g. \"vless\")".to_string(),
+            detail: "custom outbound needs a mihomo outbound \"type\" (e.g. \"vless\")".to_string(),
         });
     }
     if let Some(port) = map.get("server_port") {
@@ -577,134 +512,10 @@ fn validate_custom_outbound(
     Ok(map)
 }
 
-fn custom_full_config(
-    name: &str,
-    params: &serde_json::Map<String, serde_json::Value>,
-) -> Result<serde_json::Value, EngineError> {
-    owning_core_of(name, params)?;
-    let document = match params.get("config") {
-        Some(serde_json::Value::Object(_)) => {
-            params.get("config").expect("config object present").clone()
-        }
-        Some(_) => {
-            return Err(EngineError::BadCustom {
-                name: name.to_string(),
-                field: "config".to_string(),
-                detail: "custom full config \"config\" must be a JSON object".to_string(),
-            });
-        }
-        None => serde_json::Value::Object(params.clone()),
-    };
-    let top = document.as_object().expect("config is an object");
-
-    if let Some((key, path)) = find_system_mutation_key(&document) {
-        return Err(EngineError::BadCustom {
-            name: name.to_string(),
-            field: key.clone(),
-            detail: format!(
-                "custom full config must not carry \"{key}\" at {path} (no system network mutation)"
-            ),
-        });
-    }
-    match top.get("outbounds") {
-        Some(serde_json::Value::Array(_)) => {}
-        _ => {
-            return Err(EngineError::BadCustom {
-                name: name.to_string(),
-                field: "outbounds".to_string(),
-                detail: "custom full config needs an \"outbounds\" array (or wrap it in {\"config\": {...}})".to_string(),
-            });
-        }
-    }
-    Ok(document)
-}
-
-fn is_bad_extra_exe_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return true;
-    }
-    if name.contains(['/', '\\', ':']) {
-        return true;
-    }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return true;
-    }
-
-    if name.ends_with(['.', ' ']) {
-        return true;
-    }
-    let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    if (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.len() == 4
-        && upper[3..].bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    false
-}
-
-fn validate_extra_row(config: &ProxyConfig) -> Result<(String, String), EngineError> {
-    let params = params_object(config)?;
-    let exe = params
-        .get("exe")
-        .or_else(|| params.get("binary"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|exe| !exe.is_empty())
-        .ok_or_else(|| EngineError::BadExtra {
-            name: config.name.clone(),
-            field: "exe".to_string(),
-            detail: "extra-core rows need an \"exe\" file name (resolved in the app directory)"
-                .to_string(),
-        })?;
-    if is_bad_extra_exe_name(exe) {
-        return Err(EngineError::BadExtra {
-            name: config.name.clone(),
-            field: "exe".to_string(),
-            detail: "extra-core \"exe\" must be a plain file name in the app directory (no paths, streams, device names, or trailing dots/spaces)"
-                .to_string(),
-        });
-    }
-    let raw = params.get("config").ok_or_else(|| EngineError::BadExtra {
-        name: config.name.clone(),
-        field: "config".to_string(),
-        detail: "extra-core rows need a \"config\" value passed through to the executable"
-            .to_string(),
-    })?;
-    let config_json = match raw {
-        serde_json::Value::String(text) => {
-            serde_json::from_str::<serde_json::Value>(text).map_err(|_| EngineError::BadExtra {
-                name: config.name.clone(),
-                field: "config".to_string(),
-                detail: "extra-core \"config\" string must be valid JSON".to_string(),
-            })?;
-            text.clone()
-        }
-        serde_json::Value::Object(_) | serde_json::Value::Array(_) => raw.to_string(),
-        _ => {
-            return Err(EngineError::BadExtra {
-                name: config.name.clone(),
-                field: "config".to_string(),
-                detail: "extra-core \"config\" must be a JSON object or a JSON string".to_string(),
-            });
-        }
-    };
-    Ok((exe.to_string(), config_json))
-}
-
-pub fn extra_config_json(config: &ProxyConfig) -> Result<String, EngineError> {
-    validate_extra_row(config).map(|(_, config_json)| config_json)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainHopKind {
     Standard,
     Custom,
-    Extra,
 }
 
 #[derive(Debug, Clone)]
@@ -730,6 +541,9 @@ fn truthy(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
     })
 }
 
+/// Files an inline hop the way its row kind would be filed. An inline hop of
+/// a retired kind has no mihomo mapping, so it is refused at every position
+/// here rather than filed last-only and then dropped by the generator.
 pub fn inline_hop_kind(
     name: &str,
     label: &str,
@@ -750,13 +564,20 @@ pub fn inline_hop_kind(
         });
     }
 
-    if is_extra_core_protocol(&marker) || truthy(map, "extra") || truthy(map, "extracore") {
-        return Ok(ChainHopKind::Extra);
-    }
-    if is_custom_outbound_protocol(&marker)
+    if is_extra_core_protocol(&marker)
         || is_custom_config_protocol(&marker)
-        || truthy(map, "custom")
+        || truthy(map, "extra")
+        || truthy(map, "extracore")
     {
+        return Err(EngineError::BadCustom {
+            name: name.to_string(),
+            field: "nodes".to_string(),
+            detail: format!(
+                "{label} is an extra-core hop: that runs outside the main engine and is never a chain hop"
+            ),
+        });
+    }
+    if is_custom_outbound_protocol(&marker) || truthy(map, "custom") {
         return Ok(ChainHopKind::Custom);
     }
     Ok(ChainHopKind::Standard)
@@ -804,12 +625,20 @@ pub fn validate_chain_nodes(
                         detail: format!("{label} references chain \"{id}\" (v1 chains are flat)"),
                     });
                 }
+                // A retired kind never reaches the active set
+                // (`validate_activation` refuses it), so a hop naming it
+                // dials nothing.
+                if is_extra_core_protocol(&protocol) || is_custom_config_protocol(&protocol) {
+                    return Err(EngineError::BadCustom {
+                        name: name.to_string(),
+                        field: "nodes".to_string(),
+                        detail: format!(
+                            "{label} is an extra-core hop: that runs outside the main engine and is never a chain hop"
+                        ),
+                    });
+                }
                 let kind = if is_egress_only_protocol(&protocol) {
-                    if is_extra_core_protocol(&protocol) {
-                        ChainHopKind::Extra
-                    } else {
-                        ChainHopKind::Custom
-                    }
+                    ChainHopKind::Custom
                 } else {
                     ChainHopKind::Standard
                 };
@@ -831,19 +660,6 @@ pub fn validate_chain_nodes(
                     });
                 }
                 let kind = inline_hop_kind(name, &label, map)?;
-                // An extra core runs its own process: no mihomo proxy can
-                // carry it, so an inline extra-core hop is refused at every
-                // position rather than filed last-only and then dropped by the
-                // generator.
-                if kind == ChainHopKind::Extra {
-                    return Err(EngineError::BadCustom {
-                        name: name.to_string(),
-                        field: "nodes".to_string(),
-                        detail: format!(
-                            "{label} is an extra-core hop: that runs outside the main engine and is never a chain hop"
-                        ),
-                    });
-                }
                 hops.push(ChainHop {
                     kind,
                     ref_id: None,
@@ -865,7 +681,7 @@ pub fn validate_chain_nodes(
             return Err(EngineError::ChainViolation {
                 name: name.to_string(),
                 detail: format!(
-                    "{} is an Extra/Custom hop mid-chain; egress-only nodes must be last",
+                    "{} is a Custom hop mid-chain; egress-only nodes must be last",
                     hop.label
                 ),
             });
@@ -875,27 +691,12 @@ pub fn validate_chain_nodes(
 }
 
 /// Transition-order validation for user-built chains: a non-standard hop
-/// (extra-core or custom) is egress-only and must be last, at most one
-/// extra-core hop exists per chain, and an autoselector slot never returns
-/// (store.rs `chain_hop_rejection` refuses them at slot insert; this
+/// (custom) is egress-only and must be last, and an autoselector slot never
+/// returns (store.rs `chain_hop_rejection` refuses them at slot insert; this
 /// re-checks what reaches this layer as defense-in-depth). Pure: touches no
 /// config, sidecar, or OS state.
 pub fn validate_chain_transition_order(chains: &[(&str, &[ChainHop])]) -> Result<(), EngineError> {
     for (name, hops) in chains {
-        let extra_positions: Vec<&str> = hops
-            .iter()
-            .filter(|hop| hop.kind == ChainHopKind::Extra)
-            .map(|hop| hop.label.as_str())
-            .collect();
-        if extra_positions.len() > 1 {
-            return Err(EngineError::ChainViolation {
-                name: (*name).to_string(),
-                detail: format!(
-                    "{} — at most one extracore hop per chain",
-                    extra_positions.join(" + ")
-                ),
-            });
-        }
         for hop in hops.iter() {
             if hop.kind != ChainHopKind::Standard {
                 continue;
@@ -928,16 +729,16 @@ pub struct ActivationPlan {
     /// xray-tagged rows, custom outbounds.
     pub main_rows: Vec<ProxyConfig>,
 
-    pub extras: Vec<ProxyConfig>,
-
-    /// At most one: a custom full-config row replaces the whole document.
-    pub replacements: Vec<String>,
-
-    pub replacement_listens: Vec<(String, String, u16)>,
-
     pub warnings: Vec<String>,
+}
 
-    pub extra_names: String,
+/// The refusal for a row of a retired kind: each held another engine's whole
+/// config, and no second engine ships, so the row can never serve.
+fn removed_row_kind(name: &str, protocol: &str) -> EngineError {
+    EngineError::UnsupportedProtocol {
+        name: name.to_string(),
+        protocol: protocol.to_string(),
+    }
 }
 
 pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, EngineError> {
@@ -957,8 +758,8 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
             });
         }
         seen_ids.insert(config.id.as_str(), config.name.as_str());
-        if is_custom_config_protocol(&config.protocol) {
-            continue;
+        if is_custom_config_protocol(&config.protocol) || is_extra_core_protocol(&config.protocol) {
+            return Err(removed_row_kind(&config.name, &config.protocol));
         }
 
         let key = (normalize_bind_key(&config.bind_ip), config.port);
@@ -974,33 +775,11 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
     }
 
     let mut main_rows = Vec::new();
-    let mut extras: Vec<ProxyConfig> = Vec::new();
-    let mut replacements: Vec<String> = Vec::new();
-    let mut replacement_owner: Vec<String> = Vec::new();
     for config in configs {
         let params = params_object(config)?;
 
-        if !is_custom_config_protocol(&config.protocol) {
-            validate_listen_for_start(&config.name, &config.bind_ip, config.port)?;
-        }
-        if is_extra_core_protocol(&config.protocol) {
-            validate_extra_row(config)?;
-            extras.push(config.clone());
-        } else if is_custom_config_protocol(&config.protocol) {
-            let document = custom_full_config(&config.name, &params)?;
-            if !replacements.is_empty() {
-                return Err(EngineError::BadCustom {
-                    name: config.name.clone(),
-                    field: "config".to_string(),
-                    detail: format!(
-                        "only one custom full-config per engine (\"{}\" already replaces the main config)",
-                        replacement_owner.first().cloned().unwrap_or_default()
-                    ),
-                });
-            }
-            replacements.push(document.to_string());
-            replacement_owner.push(config.name.clone());
-        } else if is_custom_outbound_protocol(&config.protocol) {
+        validate_listen_for_start(&config.name, &config.bind_ip, config.port)?;
+        if is_custom_outbound_protocol(&config.protocol) {
             validate_custom_outbound(&config.name, &params)?;
             main_rows.push(config.clone());
         } else if is_chain_protocol(&config.protocol) {
@@ -1008,10 +787,7 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
         } else {
             let canonical = mihomo_serves_protocol(&config.protocol);
             if !canonical && !is_direct_protocol(&config.protocol) {
-                return Err(EngineError::UnsupportedProtocol {
-                    name: config.name.clone(),
-                    protocol: config.protocol.clone(),
-                });
+                return Err(removed_row_kind(&config.name, &config.protocol));
             }
             if !canonical {
                 // direct still serves: build_mihomo_config emits a
@@ -1023,18 +799,6 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
             mihomo_proxy_for_params(&proxy_name, &config.protocol, &params, None, &config.name)?;
             main_rows.push(config.clone());
         }
-    }
-    // A full-config row replaces the whole document; any sibling row would be
-    // silently dropped from it, so the combination is refused.
-    if !replacements.is_empty() && !main_rows.is_empty() {
-        return Err(EngineError::BadCustom {
-            name: replacement_owner.first().cloned().unwrap_or_default(),
-            field: "config".to_string(),
-            detail: format!(
-                "custom full-config also claims {} row(s); stop or move them",
-                main_rows.len()
-            ),
-        });
     }
 
     let main_ids: HashSet<&str> = main_rows.iter().map(|row| row.id.as_str()).collect();
@@ -1057,7 +821,7 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
                         name: config.name.clone(),
                         field: "nodes".to_string(),
                         detail: format!(
-                            "{} references \"{id}\" outside the main document (Extra and full-config rows are never chain hops)",
+                            "{} references \"{id}\", which is not serving in this document (never a chain hop)",
                             hop.label
                         ),
                     });
@@ -1072,32 +836,6 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
         .collect();
     validate_chain_transition_order(&chain_views)?;
 
-    let mut replacement_listens: Vec<(String, String, u16)> = Vec::new();
-    for config in configs {
-        if !is_custom_config_protocol(&config.protocol) {
-            continue;
-        }
-        let Ok(params) = params_object(config) else {
-            continue;
-        };
-        let Ok(document) = custom_full_config(&config.name, &params) else {
-            continue;
-        };
-        for (bind, port) in custom_config_listens(&document) {
-            let key = (normalize_bind_key(&bind), port);
-            if let Some(first) = taken.get(&key) {
-                return Err(EngineError::PortConflict {
-                    bind,
-                    port,
-                    first: (*first).to_string(),
-                    second: config.name.clone(),
-                });
-            }
-            taken.insert(key, config.name.as_str());
-            replacement_listens.push((config.name.clone(), bind, port));
-        }
-    }
-
     let mut warnings: Vec<String> = Vec::new();
     for config in configs {
         if let Ok(params) = params_object(config) {
@@ -1106,20 +844,9 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
     }
     warnings.sort();
     warnings.dedup();
-    let quoted = |rows: &[ProxyConfig]| {
-        rows.iter()
-            .map(|row| format!("\"{}\"", row.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let extra_names = quoted(&extras);
     Ok(ActivationPlan {
         main_rows,
-        extras,
-        replacements,
-        replacement_listens,
         warnings,
-        extra_names,
     })
 }
 
@@ -1127,12 +854,11 @@ pub fn validate_activation(configs: &[ProxyConfig]) -> Result<ActivationPlan, En
 /// `validate_activation` reads `false` as "refuse to start", and
 /// `store::chain_hop_rule` reads the same answer as "never a chain hop", so
 /// the editor can never offer a row Start refuses. This stays narrower than
-/// `Protocol`: the kinds that run their own process or have no mihomo
-/// outbound type are refused here. Tailscale and MASQUE sit outside the
-/// picker (the importer rejects their links) and are refused too: mihomo's
-/// MASQUE type needs a local address no stored row carries, and Tailscale
-/// joins a mesh rather than proxying. OpenVPN is served: the importer builds
-/// its rows from `.ovpn` files with an inline `ca` PEM block.
+/// `Protocol`: the kinds with no mihomo outbound type are refused here.
+/// Tailscale and MASQUE are served: mihomo has both outbound types, and the
+/// importer fills the local address a MASQUE row needs. OpenVPN is served:
+/// the importer builds its rows from `.ovpn` files with an inline `ca` PEM
+/// block.
 pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
     let Some(parsed) = Protocol::parse(protocol) else {
         return false;
@@ -1160,6 +886,8 @@ pub(crate) fn mihomo_serves_protocol(protocol: &str) -> bool {
             | Protocol::Mieru
             | Protocol::TrustTunnel
             | Protocol::OpenVpn
+            | Protocol::Tailscale
+            | Protocol::Masque
     )
 }
 
@@ -1367,6 +1095,11 @@ const MIHOMO_CONSUMED_KEYS: &[&str] = &[
     "ca",
     "private_key_pass",
     "psk",
+    "hostname",
+    "ephemeral",
+    "state_directory",
+    "state-directory",
+    "ip",
     "version",
     "awg_version",
     "jc",
@@ -1880,13 +1613,26 @@ fn mihomo_proxy_for_params(
         name: display_name.to_string(),
         protocol: protocol.to_string(),
     })?;
-    let server = str_field(params, "server")
-        .ok_or_else(|| bad_param("server"))?
-        .to_string();
-    let server_port = params
-        .get("server_port")
-        .and_then(json_port_from_value)
-        .ok_or_else(|| bad_param("server_port"))?;
+    // Refused here, at the one mapping every caller goes through (Start's
+    // validation, the generator, chain hops), so no path reaches an arm.
+    if matches!(parsed, Protocol::CustomConfig | Protocol::ExtraCore) {
+        return Err(removed_row_kind(display_name, protocol));
+    }
+    // A tailscale row joins a mesh: it has no server or port to demand. Every
+    // other protocol needs both before its arm runs.
+    let (server, server_port) = if parsed == Protocol::Tailscale {
+        (String::new(), 0)
+    } else {
+        (
+            str_field(params, "server")
+                .ok_or_else(|| bad_param("server"))?
+                .to_string(),
+            params
+                .get("server_port")
+                .and_then(json_port_from_value)
+                .ok_or_else(|| bad_param("server_port"))?,
+        )
+    };
     let tls_sni_key = match parsed {
         Protocol::Trojan
         | Protocol::Hysteria2
@@ -2988,19 +2734,113 @@ fn mihomo_proxy_for_params(
                 node.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
             }
         }
-        Protocol::CustomConfig
-        | Protocol::ExtraCore
-        | Protocol::Chain
+        Protocol::Tailscale => {
+            return mihomo_tailscale_proxy(name, params, dialer, display_name);
+        }
+        Protocol::Masque => {
+            node.insert(
+                "type".to_string(),
+                serde_json::Value::String("masque".to_string()),
+            );
+            node.insert("server".to_string(), serde_json::Value::String(server));
+            node.insert(
+                "port".to_string(),
+                serde_json::Value::Number(server_port.into()),
+            );
+            // mihomo parses the private key as SEC1 `EC PRIVATE KEY` DER and
+            // refuses PKCS#8; its own error ("failed to parse private key")
+            // does not say so.
+            let private_key = str_field(params, "private_key")
+                .or_else(|| str_field(params, "privatekey"))
+                .ok_or_else(|| bad_param("private_key"))?;
+            if private_key.contains("-----BEGIN") {
+                return Err(bad_opt(
+                    "private_key",
+                    "masque \"private_key\" must be the base64 DER of a SEC1 \"EC PRIVATE KEY\" with the PEM header and footer removed (mihomo refuses PEM text and PKCS#8)",
+                ));
+            }
+            node.insert(
+                "private-key".to_string(),
+                serde_json::Value::String(private_key.to_string()),
+            );
+            node.insert(
+                "public-key".to_string(),
+                serde_json::Value::String(
+                    str_field(params, "public_key")
+                        .or_else(|| str_field(params, "publickey"))
+                        .ok_or_else(|| bad_param("public_key"))?
+                        .to_string(),
+                ),
+            );
+            // mihomo takes the local address as a CIDR (it appends /32 or
+            // /128 to a bare address), in `ip` or `ipv6` by family. `address`
+            // is the params key every layer reads for it.
+            let address = str_field(params, "address")
+                .or_else(|| str_field(params, "local_address"))
+                .ok_or_else(|| bad_param("address"))?;
+            let bare = address.split('/').next().unwrap_or(address).trim();
+            let family = bare.parse::<std::net::IpAddr>().map_err(|_| {
+                bad_opt(
+                    "address",
+                    "masque address must be an IP or CIDR (e.g. \"10.0.0.2/32\")",
+                )
+            })?;
+            let key = if family.is_ipv6() { "ipv6" } else { "ip" };
+            node.insert(
+                key.to_string(),
+                serde_json::Value::String(address.to_string()),
+            );
+            if let Some(sni) = str_field(params, "sni").or_else(|| str_field(params, "peer")) {
+                node.insert(
+                    "sni".to_string(),
+                    serde_json::Value::String(sni.to_string()),
+                );
+            }
+            if param_truthy(
+                params,
+                &[
+                    "insecure",
+                    "allowInsecure",
+                    "allow_insecure",
+                    "allowinsecure",
+                    "skip-cert-verify",
+                    "skip_cert_verify",
+                ],
+            ) {
+                node.insert(
+                    "skip-cert-verify".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            // mihomo's masque outbound has no `alpn` field; the key is
+            // otherwise a known one, so it is refused here by name rather
+            // than dropped in silence.
+            if params.contains_key("alpn") {
+                return Err(bad_opt(
+                    "alpn",
+                    "mihomo's masque outbound has no \"alpn\" setting (remove it to start this row)",
+                ));
+            }
+            if let Some(mtu) = params.get("mtu").and_then(|value| match value {
+                serde_json::Value::Number(number) => number.as_u64(),
+                serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            }) {
+                node.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
+            }
+        }
+        Protocol::CustomConfig | Protocol::ExtraCore => {
+            // Refused at the top of this function; the arm exists so the
+            // match stays exhaustive over `Protocol`.
+            return Err(removed_row_kind(display_name, protocol));
+        }
+        Protocol::Chain
         | Protocol::Juicity
         | Protocol::Noise
         | Protocol::Shadowtls
-        | Protocol::Tailscale
-        | Protocol::Masque
         | Protocol::Direct => {
-            // direct is emitted by the caller; the rest are refused with
-            // their own errors before this function runs (custom-config and
-            // extra-core run their own process; the others have no mihomo
-            // outbound type a stored row can fill).
+            // direct is emitted by the caller; the rest have no mihomo
+            // outbound type a stored row can fill.
             return Err(EngineError::UnsupportedProtocol {
                 name: display_name.to_string(),
                 protocol: protocol.to_string(),
@@ -3011,15 +2851,92 @@ fn mihomo_proxy_for_params(
     // row was imported with; name the key instead. A near-miss of a known key
     // (a typo the importer tolerates) stays a warning surfaced by
     // `validate_activation`, never a hard failure.
+    refuse_unmapped_params(node, params, protocol, display_name)
+}
+
+/// Any param the mapping never consumed would silently drop a setting the row
+/// was imported with; name the key instead. A near-miss of a known key (a
+/// typo the importer tolerates) stays a warning surfaced by
+/// `validate_activation`, never a hard failure.
+fn refuse_unmapped_params(
+    node: serde_json::Map<String, serde_json::Value>,
+    params: &serde_json::Map<String, serde_json::Value>,
+    protocol: &str,
+    display_name: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
     for key in params.keys() {
         if !MIHOMO_CONSUMED_KEYS.contains(&key.as_str()) && suggest_param_key(key).is_none() {
-            return Err(bad_opt(
+            return Err(bad_option(
+                display_name,
                 key,
                 &format!("\"{key}\" has no mihomo mapping on {protocol}"),
             ));
         }
     }
     Ok(node)
+}
+
+/// mihomo's `tailscale` outbound. It carries no server or port: the node
+/// registers with the control server its `auth-key` was issued for.
+fn mihomo_tailscale_proxy(
+    name: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    dialer: Option<&str>,
+    display_name: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
+    let mut node = serde_json::Map::new();
+    node.insert(
+        "name".to_string(),
+        serde_json::Value::String(name.to_string()),
+    );
+    if let Some(dialer) = dialer {
+        node.insert(
+            "dialer-proxy".to_string(),
+            serde_json::Value::String(dialer.to_string()),
+        );
+    }
+    node.insert(
+        "type".to_string(),
+        serde_json::Value::String("tailscale".to_string()),
+    );
+    let auth_key = str_field(params, "auth_key")
+        .or_else(|| str_field(params, "auth-key"))
+        .or_else(|| str_field(params, "authkey"))
+        .ok_or_else(|| EngineError::BadParams {
+            name: display_name.to_string(),
+            field: "auth_key",
+        })?;
+    node.insert(
+        "auth-key".to_string(),
+        serde_json::Value::String(auth_key.to_string()),
+    );
+    if let Some(hostname) = str_field(params, "hostname") {
+        node.insert(
+            "hostname".to_string(),
+            serde_json::Value::String(hostname.to_string()),
+        );
+    }
+    if let Some(control_url) = str_field(params, "control_url")
+        .or_else(|| str_field(params, "control-url"))
+        .or_else(|| str_field(params, "controlurl"))
+    {
+        node.insert(
+            "control-url".to_string(),
+            serde_json::Value::String(control_url.to_string()),
+        );
+    }
+    if param_truthy(params, &["ephemeral"]) {
+        node.insert("ephemeral".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(state_directory) =
+        str_field(params, "state_directory").or_else(|| str_field(params, "state-directory"))
+    {
+        node.insert(
+            "state-dir".to_string(),
+            serde_json::Value::String(state_directory.to_string()),
+        );
+    }
+    refuse_unmapped_params(node, params, "tailscale", display_name)
 }
 
 /// One listener per row: the row's own endpoint, hard-wired to its proxy.
@@ -3228,22 +3145,6 @@ pub fn build_mihomo_config_with_presets(
                 "duplicate mihomo proxy name \"{proxy_name}\" (two rows sanitize to one id)"
             )));
         }
-        if is_custom_config_protocol(&config.protocol) {
-            return Err(EngineError::BadCustom {
-                name: config.name.clone(),
-                field: "config".to_string(),
-                detail:
-                    "custom full-config rows replace their core's config instead of joining the main config"
-                        .to_string(),
-            });
-        }
-        if is_extra_core_protocol(&config.protocol) {
-            return Err(EngineError::BadExtra {
-                name: config.name.clone(),
-                field: "exe".to_string(),
-                detail: "extra-core rows run in their own process, not the main config".to_string(),
-            });
-        }
         if is_chain_protocol(&config.protocol) {
             let hops = validate_chain_nodes(&config.name, &params, &|id| {
                 configs
@@ -3275,19 +3176,6 @@ pub fn build_mihomo_config_with_presets(
                                 ),
                             }
                         })?;
-                        if is_extra_core_protocol(&target.protocol)
-                            || is_custom_config_protocol(&target.protocol)
-                            || is_chain_protocol(&target.protocol)
-                        {
-                            return Err(EngineError::BadCustom {
-                                name: config.name.clone(),
-                                field: "nodes".to_string(),
-                                detail: format!(
-                                    "{} references \"{id}\", which runs outside the main document (never a chain hop)",
-                                    hop.label
-                                ),
-                            });
-                        }
                         let hop_params = params_object(target)?;
                         mihomo_proxy_for_params(
                             hop_name,
@@ -3480,10 +3368,6 @@ pub trait EngineBackend {
         Vec::new()
     }
 
-    fn set_extra_exe(&mut self, _exe: PathBuf) {}
-
-    fn clear_extra_exe(&mut self) {}
-
     fn pin_binary(&mut self, _path: PathBuf) {}
 
     fn remove_config_file(&self) {}
@@ -3533,41 +3417,6 @@ pub fn resolve_engine_binary_in(
             searched,
         }
     })
-}
-
-pub fn resolve_extra_binary_in(app_dir: Option<&Path>, exe: &str) -> Result<PathBuf, EngineError> {
-    let name = exe.trim();
-    let missing = |searched: String| EngineError::MissingExtraBinary {
-        rows: String::new(),
-        binary: name.to_string(),
-        searched,
-    };
-    if is_bad_extra_exe_name(name) {
-        return Err(missing(format!(
-            "bad extra-core exe \"{name}\" (want a plain file name in the app directory)"
-        )));
-    }
-    if std::path::Path::new(name).is_absolute() {
-        return Err(missing(format!(
-            "bad extra-core exe \"{name}\" (want a plain file name in the app directory)"
-        )));
-    }
-    let Some(dir) = app_dir else {
-        return Err(missing(
-            "no app directory to resolve the extra-core executable".to_string(),
-        ));
-    };
-    let candidate = dir.join(name);
-    if is_executable(&candidate) {
-        Ok(candidate)
-    } else {
-        Err(missing(dir.display().to_string()))
-    }
-}
-
-pub fn resolve_extra_binary(exe: &str) -> Result<PathBuf, EngineError> {
-    let app_dir = current_app_dir();
-    resolve_extra_binary_in(app_dir.as_deref(), exe)
 }
 
 fn truncate_detail(detail: &str) -> String {
@@ -4079,10 +3928,7 @@ pub fn validate_egress_resolution_with(
     resolver: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<(), EngineError> {
     for config in configs {
-        if is_custom_config_protocol(&config.protocol)
-            || is_extra_core_protocol(&config.protocol)
-            || is_chain_protocol(&config.protocol)
-        {
+        if is_chain_protocol(&config.protocol) {
             continue;
         }
 
@@ -4236,11 +4082,7 @@ pub fn typo_hints_for(
     protocol: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<String> {
-    if is_custom_config_protocol(protocol)
-        || is_custom_outbound_protocol(protocol)
-        || is_extra_core_protocol(protocol)
-        || is_chain_protocol(protocol)
-    {
+    if is_custom_outbound_protocol(protocol) || is_chain_protocol(protocol) {
         return Vec::new();
     }
     let mut hints = Vec::new();
@@ -4286,7 +4128,6 @@ pub fn is_row_local_error(error: &EngineError) -> bool {
             | EngineError::BadAwg { .. }
             | EngineError::WrongLayer { .. }
             | EngineError::BadCustom { .. }
-            | EngineError::BadExtra { .. }
             | EngineError::BadPreset { .. }
             | EngineError::ChainViolation { .. }
             | EngineError::BadBind { .. }
@@ -4486,6 +4327,7 @@ fn probe_bind_available(bind: &str, port: u16) -> Result<std::net::TcpListener, 
     probe_bind_available_with(bind, port, 10)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn find_system_mutation_key(document: &serde_json::Value) -> Option<(String, String)> {
     fn walk(node: &serde_json::Value, path: &str) -> Option<(String, String)> {
         match node {
@@ -4579,25 +4421,6 @@ fn wait_child_bounded(target: &mut impl WaitTarget, timeout: Duration) -> bool {
     matches!(target.try_wait(), Ok(Some(_)))
 }
 
-pub struct RealEngineBackend {
-    child: Option<std::process::Child>,
-    config_path: PathBuf,
-
-    extra_exe: Option<PathBuf>,
-
-    pinned_binary: Option<PathBuf>,
-
-    log_buffer: Arc<Mutex<(u64, VecDeque<String>)>>,
-
-    reader_gen: u64,
-
-    /// One handle per log-reader thread this backend has spawned. A reader
-    /// blocked on a pipe a grandchild inherited never sees EOF; the handle
-    /// stays here so a later stop can join it instead of losing the thread
-    /// and the buffer it clones.
-    reader_handles: Vec<std::thread::JoinHandle<()>>,
-}
-
 pub const LOG_PIPE_BUFFER: usize = 2000;
 
 fn push_pipe_line(buffer: &Arc<Mutex<(u64, VecDeque<String>)>>, expected_gen: u64, line: String) {
@@ -4627,296 +4450,6 @@ fn push_pipe_line(buffer: &Arc<Mutex<(u64, VecDeque<String>)>>, expected_gen: u6
             }
             slot.1.push_back(line);
         }
-    }
-}
-
-impl RealEngineBackend {
-    pub fn extra_slot() -> Self {
-        Self {
-            child: None,
-            config_path: unique_config_path("extra"),
-            extra_exe: None,
-            pinned_binary: None,
-            log_buffer: Arc::new(Mutex::new((0, VecDeque::new()))),
-            reader_gen: 0,
-            reader_handles: Vec::new(),
-        }
-    }
-
-    fn resolve_binary(&self) -> Result<PathBuf, String> {
-        if let Some(exe) = &self.extra_exe {
-            if !is_executable(exe) {
-                return Err(format!(
-                    "extra-core executable is not executable: {}",
-                    exe.display()
-                ));
-            }
-            return Ok(exe.clone());
-        }
-
-        if let Some(pinned) = &self.pinned_binary {
-            if is_executable(pinned) {
-                return Ok(pinned.clone());
-            }
-        }
-        Err("extra-core executable is missing (no exe set)".to_string())
-    }
-
-    fn start_args(&self) -> Vec<String> {
-        vec!["-c".to_string()]
-    }
-
-    fn write_config(&self, config_json: &str) -> Result<PathBuf, String> {
-        write_config_restricted(&self.config_path, config_json)?;
-        Ok(self.config_path.clone())
-    }
-
-    fn stop_child(&mut self) {
-        self.reader_gen = self.reader_gen.wrapping_add(1);
-        let gen = self.reader_gen;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let reaped = wait_child_bounded(&mut child, Duration::from_secs(3));
-            if !reaped {
-                let _ = child.kill();
-            }
-        }
-
-        match self.log_buffer.lock() {
-            Ok(mut slot) => {
-                slot.1.clear();
-                slot.0 = gen;
-            }
-            Err(poison) => {
-                let mut slot = poison.into_inner();
-                slot.1.clear();
-                slot.0 = gen;
-            }
-        }
-
-        self.join_reader_handles(Duration::from_millis(500));
-    }
-
-    /// Joins every finished reader and keeps the ones that are still blocked,
-    /// retrying them on the next stop or drop. Never blocks longer than
-    /// `budget` in total: a reader stuck on an inherited pipe must not hang the
-    /// caller that is stopping the engine.
-    fn join_reader_handles(&mut self, budget: Duration) {
-        let deadline = Instant::now() + budget;
-        let mut outstanding: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        for handle in std::mem::take(&mut self.reader_handles) {
-            while !handle.is_finished() {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                outstanding.push(handle);
-            }
-        }
-        self.reader_handles = outstanding;
-    }
-}
-
-impl Default for RealEngineBackend {
-    fn default() -> Self {
-        Self::extra_slot()
-    }
-}
-
-impl EngineBackend for RealEngineBackend {
-    fn check_config(&mut self, config_json: &str) -> Result<(), String> {
-        // Extra-core rows hand off to the user's executable; there is no
-        // generic way to check its config, so writing and removing the file
-        // is the whole contract (the spawn is the real check).
-        let _ = self.resolve_binary()?;
-        self.write_config(config_json)?;
-
-        self.remove_config_file();
-        Ok(())
-    }
-
-    fn start(&mut self, config_json: &str) -> Result<(), String> {
-        let binary = self.resolve_binary()?;
-
-        self.stop_child();
-        let path = self.write_config(config_json)?;
-
-        let mut cmd = std::process::Command::new(&binary);
-        cmd.args(self.start_args())
-            .arg(&path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        crate::spawn_hidden(&mut cmd);
-        let spawn = crate::spawn_tied(&mut cmd);
-        let mut child = match spawn {
-            Ok(child) => child,
-
-            Err(error) => {
-                self.remove_config_file();
-                return Err(format!("engine failed to start ({error})"));
-            }
-        };
-        let gen = self.reader_gen;
-        match child.stderr.take() {
-            Some(pipe) => {
-                let buffer = self.log_buffer.clone();
-                let handle = std::thread::spawn(move || {
-                    use std::io::BufRead as _;
-                    let reader = std::io::BufReader::new(pipe);
-                    for line in reader.lines() {
-                        match line {
-                            Ok(text) => push_pipe_line(&buffer, gen, text),
-                            Err(error) => {
-                                push_pipe_line(
-                                    &buffer,
-                                    gen,
-                                    format!("log pipe unreadable ({error})"),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                });
-                self.reader_handles.push(handle);
-            }
-            None => {
-                push_pipe_line(
-                    &self.log_buffer,
-                    gen,
-                    "log pipe unavailable (sidecar stderr was not piped)".to_string(),
-                );
-            }
-        }
-        self.child = Some(child);
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        self.stop_child();
-        self.remove_config_file();
-    }
-
-    fn is_running(&self) -> bool {
-        self.child.is_some()
-    }
-
-    fn process_id(&self) -> Option<u32> {
-        self.child.as_ref().map(|child| child.id())
-    }
-
-    fn poll_exit(&mut self) -> Option<String> {
-        let status = match self.child.as_mut()?.try_wait() {
-            Ok(Some(status)) => status,
-            Ok(None) => return None,
-            Err(error) => {
-                self.child = None;
-                self.remove_config_file();
-                return Some(format!("engine exited (unknown: {error})"));
-            }
-        };
-        self.child = None;
-
-        self.remove_config_file();
-        Some(format!("engine exited ({status})"))
-    }
-
-    fn drain_log_lines(&mut self) -> Vec<String> {
-        match self.log_buffer.lock() {
-            Ok(mut slot) => std::mem::take(&mut slot.1).into_iter().collect(),
-            Err(poison) => {
-                let mut slot = poison.into_inner();
-                let mut lines: Vec<String> = std::mem::take(&mut slot.1).into_iter().collect();
-                lines.push(LOG_POISON_NOTICE.to_string());
-                lines
-            }
-        }
-    }
-
-    fn set_extra_exe(&mut self, exe: PathBuf) {
-        self.extra_exe = Some(exe);
-    }
-
-    fn clear_extra_exe(&mut self) {
-        self.extra_exe = None;
-    }
-
-    fn pin_binary(&mut self, path: PathBuf) {
-        self.pinned_binary = Some(path);
-    }
-
-    fn remove_config_file(&self) {
-        self.shred_and_remove_config_file();
-    }
-}
-
-impl RealEngineBackend {
-    /// The config carries the row secrets in plaintext. Overwrite it before
-    /// unlinking so a removal that fails (another handle still open) cannot
-    /// leave the credentials readable, then retry the unlink briefly. A
-    /// failure the backend cannot escalate goes to the log buffer the user is
-    /// already watching.
-    fn shred_and_remove_config_file(&self) {
-        const ATTEMPTS: u32 = 5;
-        let mut last: Option<std::io::Error> = None;
-        for attempt in 0..ATTEMPTS {
-            match self.shred_config_file() {
-                Err(error) => last = Some(error),
-                Ok(false) => return,
-                Ok(true) => match std::fs::remove_file(&self.config_path) {
-                    Ok(()) => return,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(error) => last = Some(error),
-                },
-            }
-            if attempt + 1 < ATTEMPTS {
-                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
-            }
-        }
-        if let Some(error) = last {
-            push_pipe_line(
-                &self.log_buffer,
-                self.reader_gen,
-                format!(
-                    "engine config file left on disk ({}): {error}",
-                    self.config_path.display()
-                ),
-            );
-        }
-    }
-
-    /// `Ok(false)` means the file is already gone.
-    fn shred_config_file(&self) -> Result<bool, std::io::Error> {
-        use std::io::Write as _;
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.config_path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let len = file.metadata()?.len();
-        let zeros = [0u8; 4096];
-        let mut left = len;
-        while left > 0 {
-            let take = left.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..take])?;
-            left -= take as u64;
-        }
-        file.sync_all()?;
-        Ok(true)
-    }
-}
-
-impl Drop for RealEngineBackend {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -5399,18 +4932,11 @@ pub enum EngineStatus {
 pub struct EngineController {
     backend: Box<dyn EngineBackend>,
 
-    extra_backends: Vec<Box<dyn EngineBackend>>,
-
-    #[allow(clippy::type_complexity)]
-    extra_probe: Box<dyn Fn(&str) -> Result<PathBuf, EngineError>>,
-
     engine_probe: Box<dyn Fn() -> Result<PathBuf, EngineError>>,
 
     lan_confirmed: HashSet<(String, String)>,
 
     served: Option<String>,
-
-    served_extra: Vec<Option<String>>,
 
     active: Vec<ProxyConfig>,
     status: EngineStatus,
@@ -5438,29 +4964,13 @@ pub struct EngineController {
     global_preset_id: String,
 }
 
-fn missing_extra_for(error: EngineError, rows: &str) -> EngineError {
-    match error {
-        EngineError::MissingExtraBinary {
-            binary, searched, ..
-        } => EngineError::MissingExtraBinary {
-            rows: rows.to_string(),
-            binary,
-            searched,
-        },
-        other => other,
-    }
-}
-
 impl EngineController {
     pub fn new(backend: Box<dyn EngineBackend>) -> Self {
         Self {
             backend,
-            extra_backends: vec![Box::new(RealEngineBackend::extra_slot())],
-            extra_probe: Box::new(resolve_extra_binary),
             engine_probe: Box::new(resolve_engine_binary),
             lan_confirmed: HashSet::new(),
             served: None,
-            served_extra: vec![None],
             active: Vec::new(),
             status: EngineStatus::Stopped,
             last_error: None,
@@ -5488,18 +4998,9 @@ impl EngineController {
         (
             Self {
                 backend: Box::new(backend),
-                extra_backends: vec![Box::new(FakeEngineBackend::default())],
-                extra_probe: Box::new(|exe| {
-                    Err(EngineError::MissingExtraBinary {
-                        rows: String::new(),
-                        binary: exe.to_string(),
-                        searched: "test-seam (no app dir)".to_string(),
-                    })
-                }),
                 engine_probe: Box::new(|| Ok(PathBuf::from("test-mihomo-bin"))),
                 lan_confirmed: HashSet::new(),
                 served: None,
-                served_extra: vec![None],
                 active: Vec::new(),
                 status: EngineStatus::Stopped,
                 last_error: None,
@@ -5517,22 +5018,6 @@ impl EngineController {
             },
             handle,
         )
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn push_test_extra_backend(&mut self) -> FakeHandle {
-        let (backend, handle) = FakeEngineBackend::shared();
-        self.extra_backends.push(Box::new(backend));
-        self.served_extra.push(None);
-        handle
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_extra_probe(
-        &mut self,
-        probe: impl Fn(&str) -> Result<PathBuf, EngineError> + 'static,
-    ) {
-        self.extra_probe = Box::new(probe);
     }
 
     pub fn generation(&self) -> u64 {
@@ -5564,11 +5049,10 @@ impl EngineController {
     pub fn set_rule_set_files(&mut self, _files: HashMap<String, PathBuf>) {}
 
     pub fn crashed_shards(&self) -> Vec<String> {
-        let extra_ids = self.extra_ids();
         let mut shards: Vec<String> = self
             .crashed
             .iter()
-            .map(|shard| shard_label(*shard, &extra_ids))
+            .map(|shard| shard_label(*shard))
             .collect();
         shards.sort();
         shards
@@ -5579,33 +5063,12 @@ impl EngineController {
         self.crashed.contains(&shard)
     }
 
-    fn extra_ids(&self) -> Vec<String> {
-        self.active
-            .iter()
-            .filter(|row| is_extra_core_protocol(&row.protocol))
-            .map(|row| row.id.clone())
-            .collect()
-    }
-
-    fn shard_of_row(&self, row: &ProxyConfig) -> Option<Shard> {
-        if is_extra_core_protocol(&row.protocol) {
-            return self.extra_slot_index(&row.id).map(Shard::Extra);
-        }
-        Some(Shard::Main)
-    }
-
     pub fn ids_on_crashed_shards(&self) -> Vec<String> {
         if self.crashed.is_empty() {
             return Vec::new();
         }
-        self.active
-            .iter()
-            .filter(|row| {
-                self.shard_of_row(row)
-                    .is_some_and(|shard| self.crashed.contains(&shard))
-            })
-            .map(|row| row.id.clone())
-            .collect()
+        // Every row is served by the one shard, so a crash covers them all.
+        self.active.iter().map(|row| row.id.clone()).collect()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5725,49 +5188,14 @@ impl EngineController {
         self.clash.clear();
     }
 
-    fn drop_crashed_served(&mut self, shard: Shard) {
-        match shard {
-            Shard::Main => self.served = None,
-            Shard::Extra(index) => {
-                if index < self.served_extra.len() {
-                    self.served_extra[index] = None;
-                }
-            }
-        }
-    }
-
-    fn shard_of_row_exists(&self, shard: Shard) -> bool {
-        self.active
-            .iter()
-            .any(|row| self.shard_of_row(row) == Some(shard))
-    }
-
-    fn shard_backend_running(&self, shard: Shard) -> bool {
-        match shard {
-            Shard::Main => self.backend.is_running(),
-            Shard::Extra(index) => self
-                .extra_backends
-                .get(index)
-                .is_some_and(|slot| slot.is_running()),
-        }
-    }
-
-    /// Drops crash state for shards that a successful `apply()` has resolved:
-    /// either the core is serving again, or no active row targets it anymore.
+    /// Drops crash state when a successful `apply()` has resolved it: the
+    /// core is serving again.
     fn reap_recovered_crashes(&mut self) {
         if self.crashed.is_empty() {
             return;
         }
-        let recovered: Vec<Shard> = self
-            .crashed
-            .iter()
-            .filter(|shard| {
-                !self.shard_of_row_exists(**shard) || self.shard_backend_running(**shard)
-            })
-            .copied()
-            .collect();
-        for shard in recovered {
-            self.crashed.remove(&shard);
+        if self.backend.is_running() {
+            self.crashed.clear();
         }
         if self.crashed.is_empty() {
             self.pending_crash = None;
@@ -5946,8 +5374,7 @@ impl EngineController {
             // the free rows. A row that is in `active` but whose shard is
             // dead holds nothing, so it is probed like any other row and,
             // when the probe fails, named and left out of the union.
-            if !is_custom_config_protocol(&row.protocol)
-                && !self.serves_this_endpoint(row)
+            if !self.serves_this_endpoint(row)
                 && probe_bind_available(&row.bind_ip, row.port).is_err()
             {
                 let error = match self.own_port_holder(row.port) {
@@ -6065,17 +5492,6 @@ impl EngineController {
             .map(|row| (row.id.clone(), row.bind_ip.clone()))
             .collect();
         self.lan_confirmed.retain(|entry| live.contains(entry));
-    }
-
-    fn any_backend_running(&self) -> bool {
-        self.backend.is_running() || self.extra_backends.iter().any(|slot| slot.is_running())
-    }
-
-    fn extra_slot_index(&self, id: &str) -> Option<usize> {
-        self.active
-            .iter()
-            .filter(|row| is_extra_core_protocol(&row.protocol))
-            .position(|row| row.id == id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6204,16 +5620,8 @@ impl EngineController {
     fn apply(&mut self) -> Result<(), EngineError> {
         if self.active.is_empty() {
             self.backend.stop();
-            for slot in self.extra_backends.iter_mut() {
-                slot.stop();
-
-                slot.clear_extra_exe();
-            }
 
             self.served = None;
-            for served in self.served_extra.iter_mut() {
-                *served = None;
-            }
 
             self.clear_clash_secrets();
             self.status = EngineStatus::Stopped;
@@ -6231,292 +5639,100 @@ impl EngineController {
             return Err(self.record_error(error));
         }
 
-        let needs_main = !plan.main_rows.is_empty() || !plan.replacements.is_empty();
-        if needs_main {
-            match (self.engine_probe)() {
-                Ok(path) => self.backend.pin_binary(path),
-                Err(error) => {
-                    return Err(self.record_error(error));
-                }
-            }
-        }
-
-        while self.extra_backends.len() < plan.extras.len() {
-            self.extra_backends
-                .push(Box::new(RealEngineBackend::extra_slot()));
-            self.served_extra.push(None);
-        }
-        let mut extra_paths: Vec<Option<PathBuf>> = Vec::with_capacity(plan.extras.len());
-        for row in &plan.extras {
-            let (exe, _) = validate_extra_row(row).map_err(|error| self.record_error(error))?;
-            match (self.extra_probe)(&exe) {
-                Ok(path) => extra_paths.push(Some(path)),
-                Err(error) => {
-                    let error = missing_extra_for(error, &plan.extra_names);
-                    return Err(self.record_error(error));
-                }
-            }
-        }
-
-        // At most one custom full-config row reaches here (validate_activation
-        // refuses a second); it replaces the generated document.
-        let main_gen: Option<String> = match plan.replacements.first() {
-            Some(json) => Some(json.clone()),
-            None if plan.main_rows.is_empty() => None,
-            None => Some(
-                generate_mihomo_config_with_presets(
-                    &plan.main_rows,
-                    &self.preset_rules,
-                    &self.global_preset_id,
-                )
-                .map_err(|error| self.record_error(error))?
-                .json,
-            ),
-        };
-
-        let mut extra_gens: Vec<Option<String>> = Vec::with_capacity(plan.extras.len());
-        for row in &plan.extras {
-            extra_gens.push(Some(
-                extra_config_json(row).map_err(|error| self.record_error(error))?,
-            ));
-        }
-
-        if let Some(json) = &main_gen {
-            let document: serde_json::Value =
-                serde_json::from_str(json).map_err(|_| EngineError::BadCustom {
-                    name: "custom full-config".to_string(),
-                    field: "config".to_string(),
-                    detail: "custom full config is not JSON".to_string(),
-                })?;
-            if let Some((key, path)) = find_system_mutation_key(&document) {
-                let error = EngineError::BadCustom {
-                    name: "custom full-config".to_string(),
-                    field: key.clone(),
-                    detail: format!(
-                        "custom full config must not carry \"{key}\" at {path} (no system network mutation)"
-                    ),
-                };
+        match (self.engine_probe)() {
+            Ok(path) => self.backend.pin_binary(path),
+            Err(error) => {
                 return Err(self.record_error(error));
             }
         }
 
+        let main_gen = generate_mihomo_config_with_presets(
+            &plan.main_rows,
+            &self.preset_rules,
+            &self.global_preset_id,
+        )
+        .map_err(|error| self.record_error(error))?
+        .json;
+
         let mut probe_holds: Vec<std::net::TcpListener> = Vec::new();
         {
-            let own: std::collections::HashSet<(String, u16)> = self
+            // The endpoints our own listener already holds: the document
+            // served before this apply. Probing one of those would report our
+            // own row as "another process holds it".
+            let own: HashSet<(String, u16)> = self
                 .served
                 .iter()
-                .chain(self.served_extra.iter().flatten())
                 .flat_map(|served| served_listen_ports(served))
                 .map(|(bind, port)| (normalize_bind_key(&bind), port))
                 .collect();
-            let mut endpoints: Vec<(String, String, u16)> = Vec::new();
             for row in &plan.main_rows {
-                endpoints.push((row.name.clone(), row.bind_ip.clone(), row.port));
-            }
-            for row in &plan.extras {
-                endpoints.push((row.name.clone(), row.bind_ip.clone(), row.port));
-            }
-            for (owner, bind, port) in &plan.replacement_listens {
-                endpoints.push((
-                    format!("custom full-config (\"{owner}\")"),
-                    bind.clone(),
-                    *port,
-                ));
-            }
-            for (name, bind, port) in &endpoints {
-                if own.contains(&(normalize_bind_key(bind), *port)) {
+                if own.contains(&(normalize_bind_key(&row.bind_ip), row.port)) {
                     continue;
                 }
-                match probe_bind_available(bind, *port) {
+                match probe_bind_available(&row.bind_ip, row.port) {
                     Ok(listener) => probe_holds.push(listener),
                     Err(_) => {
                         let error = EngineError::RowPortUnavailable {
-                            bind: bind.clone(),
-                            port: *port,
-                            name: name.clone(),
+                            bind: row.bind_ip.clone(),
+                            port: row.port,
+                            name: row.name.clone(),
                         };
                         return Err(self.record_error(error));
                     }
                 }
             }
         }
-        let check_failure = (|| -> Result<(), EngineError> {
-            if let Some(json) = &main_gen {
-                if let Err(detail) = self.backend.check_config(json) {
-                    return Err(EngineError::CheckFailed {
-                        detail: strip_ansi_codes(&detail),
-                    });
-                }
-            }
-            Ok(())
-        })();
-        check_failure.map_err(|error| self.record_error(error))?;
-
-        for (slot, gen) in self.extra_backends.iter_mut().zip(extra_gens.iter()) {
-            if let Some(json) = gen {
-                if let Err(detail) = slot.check_config(json) {
-                    let error = EngineError::CheckFailed {
-                        detail: strip_ansi_codes(&detail),
-                    };
-                    return Err(self.record_error(error));
-                }
-            } else {
-                continue;
-            }
-        }
-
-        for (index, slot) in self.extra_backends.iter_mut().enumerate() {
-            if let Some(path) = extra_paths.get(index).and_then(|path| path.as_ref()) {
-                slot.set_extra_exe(path.clone());
-            } else {
-                slot.clear_extra_exe();
-            }
-        }
-
         drop(probe_holds);
 
+        if let Err(detail) = self.backend.check_config(&main_gen) {
+            return Err(self.record_error(EngineError::CheckFailed {
+                detail: strip_ansi_codes(&detail),
+            }));
+        }
+
         let prev_served = self.served.clone();
-        let prev_served_extra = self.served_extra.clone();
-        let extra_ids: Vec<String> = plan.extras.iter().map(|row| row.id.clone()).collect();
-        let mut failures: Vec<(String, EngineError)> = Vec::new();
-        match &main_gen {
-            Some(json) => {
-                let backend = self.backend.as_mut();
-                backend.stop();
-                match backend.start(json) {
-                    Ok(()) => {
-                        self.served = Some(json.clone());
-                    }
-                    Err(detail) => {
-                        self.served = None;
-                        failures.push((
-                            shard_label(Shard::Main, &extra_ids),
-                            EngineError::SpawnFailed { detail },
-                        ));
-                    }
-                }
+        let backend = self.backend.as_mut();
+        backend.stop();
+        match backend.start(&main_gen) {
+            Ok(()) => {
+                self.served = Some(main_gen);
             }
-            None => {
-                let backend = self.backend.as_mut();
-                backend.stop();
+            Err(detail) => {
                 self.served = None;
-            }
-        }
-
-        for (index, gen) in extra_gens.iter().enumerate() {
-            let label = shard_label(Shard::Extra(index), &extra_ids);
-            match gen {
-                Some(json) => {
-                    let slot = &mut self.extra_backends[index];
-                    slot.stop();
-                    match slot.start(json) {
-                        Ok(()) => {
-                            if index < self.served_extra.len() {
-                                self.served_extra[index] = Some(json.clone());
-                            }
-                        }
-                        Err(detail) => {
-                            if index < self.served_extra.len() {
-                                self.served_extra[index] = None;
-                            }
-                            failures.push((label, EngineError::SpawnFailed { detail }));
+                let error = EngineError::SpawnFailed { detail };
+                // Put the previous document back so a failed start leaves the
+                // rows that were serving still serving.
+                let mut reported = format!("{}: {error}", shard_label(Shard::Main));
+                if let Some(prev) = prev_served {
+                    let backend = self.backend.as_mut();
+                    backend.stop();
+                    match backend.start(&prev) {
+                        Ok(()) => self.served = Some(prev),
+                        Err(rollback_error) => {
+                            self.served = None;
+                            reported.push_str(&format!(
+                                "; rollback {} failed: {rollback_error}",
+                                shard_label(Shard::Main)
+                            ));
                         }
                     }
                 }
-                None => {
-                    if let Some(slot) = self.extra_backends.get_mut(index) {
-                        slot.stop();
-                    }
-                    if index < self.served_extra.len() {
-                        self.served_extra[index] = None;
-                    }
-                }
+                self.record_error(reported);
+                self.status = if self.backend.is_running() {
+                    EngineStatus::Running
+                } else {
+                    EngineStatus::Stopped
+                };
+                return Err(error);
             }
         }
-        for index in extra_gens.len()..self.extra_backends.len() {
-            if let Some(slot) = self.extra_backends.get_mut(index) {
-                slot.stop();
-            }
-            if index < self.served_extra.len() {
-                self.served_extra[index] = None;
-            }
-        }
-        if !failures.is_empty() {
-            let mut rollback_errors: Vec<String> = Vec::new();
-            let prev = prev_served.clone();
-            let backend = self.backend.as_mut();
-            backend.stop();
-            match prev {
-                Some(prev) => match backend.start(&prev) {
-                    Ok(()) => self.served = Some(prev),
-                    Err(error) => {
-                        self.served = None;
-                        rollback_errors.push(format!(
-                            "rollback {} failed: {error}",
-                            shard_label(Shard::Main, &extra_ids)
-                        ));
-                    }
-                },
-                None => self.served = None,
-            }
 
-            for (index, prev) in prev_served_extra.clone().into_iter().enumerate() {
-                if let Some(slot) = self.extra_backends.get_mut(index) {
-                    slot.stop();
-                    match prev {
-                        Some(prev) => match slot.start(&prev) {
-                            Ok(()) => {
-                                if index < self.served_extra.len() {
-                                    self.served_extra[index] = Some(prev);
-                                }
-                            }
-                            Err(error) => {
-                                if index < self.served_extra.len() {
-                                    self.served_extra[index] = None;
-                                }
-                                rollback_errors.push(format!(
-                                    "rollback {} failed: {error}",
-                                    shard_label(Shard::Extra(index), &extra_ids)
-                                ));
-                            }
-                        },
-                        None => {
-                            if index < self.served_extra.len() {
-                                self.served_extra[index] = None;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut detail = failures
-                .iter()
-                .map(|(shard, error)| format!("{shard}: {error}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            if !rollback_errors.is_empty() {
-                detail = format!("{detail}; {}", rollback_errors.join("; "));
-            }
-            self.record_error(detail);
-            let (_, first) = failures.into_iter().next().expect("failures non-empty");
-
-            self.sync_clash_from_served();
-            self.status = if self.any_backend_running() {
-                EngineStatus::Running
-            } else {
-                EngineStatus::Stopped
-            };
-            return Err(first);
-        }
-
-        self.status = if self.any_backend_running() {
+        self.status = if self.backend.is_running() {
             EngineStatus::Running
         } else {
             EngineStatus::Stopped
         };
-        self.last_config_json = self
-            .served
-            .clone()
-            .or_else(|| extra_gens.iter().find_map(|gen| gen.clone()));
+        self.last_config_json = self.served.clone();
 
         self.sync_clash_from_served();
         self.last_error = None;
@@ -6529,22 +5745,17 @@ impl EngineController {
         if let Some(cause) = self.backend.poll_exit() {
             crashes.push((Shard::Main, cause));
         }
-        let extra_ids = self.extra_ids();
-        for (index, slot) in self.extra_backends.iter_mut().enumerate() {
-            if let Some(cause) = slot.poll_exit() {
-                crashes.push((Shard::Extra(index), cause));
-            }
-        }
         let labelled: Vec<(String, String)> = crashes
             .iter()
-            .map(|(shard, cause)| (shard_label(*shard, &extra_ids), cause.clone()))
+            .map(|(shard, cause)| (shard_label(*shard), cause.clone()))
             .collect();
         if labelled.is_empty() || self.active.is_empty() {
             return labelled;
         }
 
         for (shard, _) in &crashes {
-            self.drop_crashed_served(*shard);
+            // The one document served every row, so a crash leaves none of them served.
+            self.served = None;
             self.crashed.insert(*shard);
         }
         self.totals_stale = true;
@@ -6563,20 +5774,12 @@ impl EngineController {
         labelled
     }
 
-    /// T-30: `(shard label, pid)` per shard slot, named exactly like
-    /// [`Self::poll_shards`] — "mihomo", "extra-<row id>" (or
-    /// "extra-<slot>" when no row names it). `None` = that shard has no live
-    /// child. The caller only ever sees pids this controller spawned; nothing
-    /// here enumerates foreign processes.
+    /// T-30: `(shard label, pid)` for the one shard, named exactly like
+    /// [`Self::poll_shards`] — "mihomo". `None` = no live child. The caller
+    /// only ever sees pids this controller spawned; nothing here enumerates
+    /// foreign processes.
     pub fn shard_processes(&self) -> Vec<(String, Option<u32>)> {
-        let mut out = vec![(Shard::Main, self.backend.process_id())];
-        let extra_ids = self.extra_ids();
-        for (index, slot) in self.extra_backends.iter().enumerate() {
-            out.push((Shard::Extra(index), slot.process_id()));
-        }
-        out.into_iter()
-            .map(|(shard, pid)| (shard_label(shard, &extra_ids), pid))
-            .collect()
+        vec![(shard_label(Shard::Main), self.backend.process_id())]
     }
 
     pub fn crash_detail(crashes: &[(String, String)]) -> String {
@@ -6593,11 +5796,7 @@ impl EngineController {
     }
 
     pub fn drain_log_lines(&mut self) -> Vec<String> {
-        let mut lines = self.backend.drain_log_lines();
-        for slot in self.extra_backends.iter_mut() {
-            lines.extend(slot.drain_log_lines());
-        }
-        lines
+        self.backend.drain_log_lines()
     }
 
     /// The rows the engine was asked to serve. A crashed shard stays here.
@@ -6638,17 +5837,7 @@ impl EngineController {
     }
 
     pub fn is_running(&self, id: &str) -> bool {
-        let Some(row) = self.active.iter().find(|row| row.id == id) else {
-            return false;
-        };
-
-        if is_extra_core_protocol(&row.protocol) {
-            return self
-                .extra_slot_index(id)
-                .and_then(|index| self.extra_backends.get(index))
-                .is_some_and(|slot| slot.is_running());
-        }
-        self.backend.is_running()
+        self.active.iter().any(|row| row.id == id) && self.backend.is_running()
     }
 
     pub fn status(&self) -> &EngineStatus {
@@ -6861,18 +6050,20 @@ mod tests {
 
     #[test]
     fn ticket36_served_listen_ports() {
+        // The served document is mihomo's: one `listeners:` entry per row,
+        // each carrying the bind and port our own process holds.
         let doc = serde_json::json!({
-            "inbounds": [
-                {"type": "mixed", "tag": "in-1", "listen": "127.0.0.1", "listen_port": 10801},
-                {"type": "mixed", "tag": "in-2", "listen": "0.0.0.0", "listen_port": 10802},
-                {"type": "mixed", "tag": "no-port"},
+            "listeners": [
+                {"name": "in-1", "type": "mixed", "listen": "127.0.0.1", "port": 10801},
+                {"name": "in-2", "type": "mixed", "listen": "localhost", "port": 10802},
+                {"name": "no-port"},
             ],
         });
         assert_eq!(
             served_listen_ports(&doc.to_string()),
             vec![
                 ("127.0.0.1".to_string(), 10801),
-                ("0.0.0.0".to_string(), 10802),
+                ("localhost".to_string(), 10802),
             ]
         );
         assert!(
@@ -6882,67 +6073,35 @@ mod tests {
     }
 
     #[test]
-    fn ticket36_missing_or_blank_listen_defaults_to_wildcard() {
-        let doc = serde_json::json!({
-            "inbounds": [
-                {"type": "mixed", "tag": "in-1", "listen_port": 10901},
-                {"type": "mixed", "tag": "in-2", "listen": "", "listen_port": 10902},
-                {"type": "mixed", "tag": "in-3", "listen": "   ", "listen_port": 10903},
-                {"type": "mixed", "tag": "in-4", "listen": "127.0.0.1", "listen_port": 10904},
-                {"type": "mixed", "tag": "no-port"},
-            ],
-        });
-        assert_eq!(
-            custom_config_listens(&doc),
-            vec![
-                ("0.0.0.0".to_string(), 10901),
-                ("0.0.0.0".to_string(), 10902),
-                ("0.0.0.0".to_string(), 10903),
-                ("127.0.0.1".to_string(), 10904),
-            ]
-        );
-    }
-
-    #[test]
     fn ticket36_wildcard_custom_listen_still_conflicts_same_bind() {
-        // Two full-config rows cannot coexist at all now (one engine, one
-        // replacement); the refusal fires before the port check.
-        let row = fixture(
-            "7",
-            "CustomA",
-            "custom-config",
-            json!({
-                "core": "stock",
-                "config": {
-                    "outbounds": [{"type": "direct", "tag": "direct"}],
-                    "inbounds": [{"type": "mixed", "tag": "in-x", "listen_port": 10991}],
-                }
-            }),
-            "127.0.0.1",
-            10801,
-        );
-        let second = fixture(
-            "8",
-            "CustomB",
-            "custom-config",
-            json!({
-                "core": "fork",
-                "config": {
-                    "outbounds": [{"type": "direct", "tag": "direct"}],
-                    "inbounds": [{"type": "mixed", "tag": "in-y", "listen_port": 10991}],
-                }
-            }),
-            "127.0.0.1",
-            10802,
-        );
-        let rows = vec![row, second];
-        let error = validate_activation(&rows).expect_err("two full-config rows refused");
-        assert!(
-            error
-                .to_string()
-                .contains("only one custom full-config per engine"),
-            "got {error}"
-        );
+        // Two retired-kind rows never reach the port check: each is refused
+        // for what it is, whichever legacy `core` it names.
+        for (name, core) in [("CustomA", "stock"), ("CustomB", "fork")] {
+            let row = fixture(
+                "7",
+                name,
+                "custom-config",
+                json!({
+                    "core": core,
+                    "config": {
+                        "outbounds": [{"type": "direct", "tag": "direct"}],
+                        "inbounds": [{"type": "mixed", "tag": "in-x", "listen_port": 10991}],
+                    }
+                }),
+                "127.0.0.1",
+                10801,
+            );
+            let error = validate_activation(std::slice::from_ref(&row))
+                .expect_err("a full-config row is refused");
+            assert!(
+                matches!(&error, EngineError::UnsupportedProtocol { .. }),
+                "{name}: typed: {error}"
+            );
+            assert!(
+                error.to_string().contains(name),
+                "{name}: names the row: {error}"
+            );
+        }
     }
 
     #[test]
@@ -7401,9 +6560,9 @@ mod tests {
 
     #[test]
     fn bug08_custom_full_config_rejects_same_core_siblings() {
-        // One engine, one replacement: a second full-config row is refused
-        // whatever its legacy `core` names, and so is a full-config row that
-        // would shadow an ordinary row.
+        // The kinds are gone: whatever legacy `core` a full-config row names,
+        // Start refuses it with the same typed refusal, alone or beside an
+        // ordinary row. The ordinary row is never dragged down with it.
         let stock = fixture(
             "1",
             "Alpha",
@@ -7421,41 +6580,466 @@ mod tests {
             "127.0.0.1",
             10807,
         );
-        let error = validate_activation(&[stock.clone(), custom_stock.clone()])
-            .expect_err("a replacement shadowing a sibling row fails");
-        let text = error.to_string();
-        assert!(
-            matches!(error, EngineError::BadCustom { .. }),
-            "typed: {text}"
-        );
-        assert!(
-            text.contains("also claims 1 row(s)"),
-            "counts the siblings: {text}"
-        );
-        assert!(
-            text.contains("stop or move"),
-            "tells the user what to do: {text}"
-        );
+        for core in ["stock", "fork"] {
+            let mut custom = custom_stock.clone();
+            custom.params =
+                Secret::new(json!({"core": core, "config": {"outbounds": []}}).to_string());
+            let error = validate_activation(std::slice::from_ref(&custom))
+                .expect_err("a full-config row is refused on its own");
+            let text = error.to_string();
+            assert!(
+                matches!(&error, EngineError::UnsupportedProtocol { .. }),
+                "{core}: typed: {text}"
+            );
+            assert!(
+                text.contains("CustomStock") && text.contains("custom-config"),
+                "{core}: names the row and the kind: {text}"
+            );
+            let error = validate_activation(&[stock.clone(), custom])
+                .expect_err("a full-config row beside an ordinary row is refused");
+            assert!(
+                matches!(&error, EngineError::UnsupportedProtocol { .. }),
+                "{core}: typed beside a sibling: {error}"
+            );
+        }
+        validate_activation(std::slice::from_ref(&stock)).expect("the ordinary row still plans");
+    }
 
-        let plan = validate_activation(std::slice::from_ref(&custom_stock))
-            .expect("a sibling-free replacement still plans");
-        assert_eq!(plan.replacements.len(), 1);
+    /// Reads one DER tag-length-value at `input[0..]`, returning
+    /// `(tag, value_slice, rest_after_tlv)`.
+    fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = input.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        let (len, rest) = if first < 0x80 {
+            (usize::from(first), rest)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 || rest.len() < count {
+                return None;
+            }
+            let (len_bytes, rest) = rest.split_at(count);
+            let len = len_bytes
+                .iter()
+                .fold(0usize, |acc, &byte| (acc << 8) | usize::from(byte));
+            (len, rest)
+        };
+        if rest.len() < len {
+            return None;
+        }
+        let (value, tail) = rest.split_at(len);
+        Some((tag, value, tail))
+    }
 
-        let custom_fork = fixture(
-            "8",
-            "CustomFork",
-            "custom-config",
-            json!({"core": "fork",
-                   "config": {"outbounds": [{"type": "direct", "tag": "direct"}]}}),
+    /// Extracts the SEC1 `EC PRIVATE KEY` DER bytes from a PKCS#8
+    /// `PrivateKeyInfo` (`SEQUENCE { version, AlgorithmIdentifier, OCTET STRING }`).
+    ///
+    /// Go's `x509.ParseECPrivateKey` — the parser mihomo runs — takes the
+    /// curve from the SEC1 body's own `[0] namedCurve` element, and ring's
+    /// PKCS#8 omits it there (the curve lives only in the outer
+    /// AlgorithmIdentifier), so it is inserted before the `[1]` public key.
+    fn sec1_private_key(pkcs8: &[u8]) -> Vec<u8> {
+        // prime256v1 (1.2.840.10045.3.1.7) as the explicit `[0]` element.
+        const NAMED_CURVE_P256: [u8; 12] = [
+            0xA0, 0x0A, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ];
+        let (tag, body, tail) = der_tlv(pkcs8).expect("PKCS#8 outer SEQUENCE");
+        assert_eq!(tag, 0x30, "PKCS#8 outer tag is SEQUENCE");
+        assert!(tail.is_empty(), "no trailing bytes after PKCS#8 SEQUENCE");
+        let (_, _, after_version) = der_tlv(body).expect("PKCS#8 version INTEGER");
+        let (alg_tag, alg_body, after_alg) =
+            der_tlv(after_version).expect("PKCS#8 AlgorithmIdentifier");
+        assert_eq!(alg_tag, 0x30, "AlgorithmIdentifier is SEQUENCE");
+        let (oid_tag, oid, _) = der_tlv(alg_body).expect("AlgorithmIdentifier OID");
+        assert_eq!(oid_tag, 0x06, "algorithm is an OID");
+        // id-ecPublicKey: 1.2.840.10045.2.1
+        assert_eq!(
+            oid,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+            "PKCS#8 carries an EC key"
+        );
+        let (key_tag, sec1, after_key) =
+            der_tlv(after_alg).expect("PKCS#8 privateKey OCTET STRING");
+        assert_eq!(key_tag, 0x04, "privateKey is an OCTET STRING");
+        assert!(after_key.is_empty(), "no trailing bytes after privateKey");
+        // Re-emit the SEC1 body with the named curve in place.
+        let (sec1_tag, sec1_body, sec1_tail) = der_tlv(sec1).expect("SEC1 SEQUENCE");
+        assert_eq!(sec1_tag, 0x30, "SEC1 is a SEQUENCE");
+        assert!(
+            sec1_tail.is_empty(),
+            "the SEC1 SEQUENCE spans the OCTET STRING"
+        );
+        let mut head: Vec<u8> = Vec::with_capacity(sec1_body.len() + NAMED_CURVE_P256.len());
+        let mut rest = sec1_body;
+        // The version INTEGER and the privateKey OCTET STRING pass through.
+        for _ in 0..2 {
+            let (element_tag, _, element_rest) = der_tlv(rest).expect("SEC1 element");
+            assert!(
+                matches!(element_tag, 0x02 | 0x04),
+                "SEC1 leads with version and privateKey"
+            );
+            let consumed = rest.len() - element_rest.len();
+            head.extend_from_slice(&rest[..consumed]);
+            rest = element_rest;
+        }
+        // Skip an existing `[0]` (ring emits none, but never duplicate one).
+        if rest.first() == Some(&0xA0) {
+            let (_, _, element_rest) = der_tlv(rest).expect("SEC1 [0] parameters");
+            rest = element_rest;
+        }
+        head.extend_from_slice(&NAMED_CURVE_P256);
+        head.extend_from_slice(rest);
+        assert!(head.len() < 128, "the SEC1 body stays short-form DER");
+        let mut out = Vec::with_capacity(head.len() + 3);
+        out.push(0x30);
+        out.push(head.len() as u8);
+        out.extend_from_slice(&head);
+        out
+    }
+
+    /// The uncompressed EC point (`0x04 ‖ X ‖ Y`) wrapped in the SPKI DER
+    /// mihomo's `x509.ParsePKIXPublicKey` reads. Lengths are fixed for
+    /// P-256: a 65-byte point inside a 21-byte AlgorithmIdentifier.
+    fn spki_for_p256_point(point: &[u8]) -> Vec<u8> {
+        assert_eq!(
+            point.len(),
+            65,
+            "an uncompressed P-256 point is 0x04 plus 64 bytes"
+        );
+        assert_eq!(point[0], 0x04, "the point is uncompressed");
+        // AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey, OID prime256v1 }
+        let mut algorithm: Vec<u8> = Vec::with_capacity(23);
+        algorithm.push(0x30);
+        algorithm.push(0x13);
+        // id-ecPublicKey: 1.2.840.10045.2.1
+        algorithm.extend_from_slice(&[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+        // prime256v1: 1.2.840.10045.3.1.7
+        algorithm.extend_from_slice(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+        // SubjectPublicKeyInfo: SEQUENCE { algorithm, BIT STRING (point) }
+        let mut spki = Vec::with_capacity(91);
+        spki.push(0x30);
+        spki.push((algorithm.len() + 68) as u8);
+        spki.extend_from_slice(&algorithm);
+        spki.push(0x03); // BIT STRING
+        spki.push(0x42); // 66 bytes: one unused-bits octet plus the point
+        spki.push(0x00); // no unused bits
+        spki.extend_from_slice(point);
+        spki
+    }
+
+    /// A throwaway P-256 keypair in the two shapes mihomo's MASQUE outbound
+    /// reads: `(private, public)` as base64 DER. The private key is SEC1
+    /// `EC PRIVATE KEY` (mihomo refuses PKCS#8); the public key is SPKI
+    /// (ring yields the raw point, so the SPKI wrapper is built here).
+    fn p256_sec1_and_spki() -> (String, String) {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let signing = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(signing, &rng)
+            .expect("ring generates a P-256 keypair");
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(signing, pkcs8.as_ref(), &rng)
+            .expect("ring opens the keypair it generated");
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        (
+            b64(&sec1_private_key(pkcs8.as_ref())),
+            b64(&spki_for_p256_point(pair.public_key().as_ref())),
+        )
+    }
+
+    #[test]
+    fn p256_helper_yields_a_sec1_private_key() {
+        use base64::Engine as _;
+        let (sec1_b64, spki_b64) = p256_sec1_and_spki();
+        let sec1 = base64::engine::general_purpose::STANDARD
+            .decode(sec1_b64)
+            .expect("the private key is standard base64");
+        let spki = base64::engine::general_purpose::STANDARD
+            .decode(spki_b64)
+            .expect("the public key is standard base64");
+        // SEC1: SEQUENCE { INTEGER 1, OCTET STRING(32), [0] namedCurve OID,
+        //                   [1] BIT STRING { uncompressed point } }
+        let (tag, sec1_body, tail) = der_tlv(&sec1).expect("valid DER");
+        assert_eq!(tag, 0x30, "SEC1 EC PRIVATE KEY is a DER SEQUENCE");
+        assert!(tail.is_empty(), "the SEQUENCE spans the document");
+        assert_eq!(sec1[2], 0x02, "the version INTEGER comes first");
+        // The named curve rides in the SEC1 body itself: mihomo's
+        // `x509.ParseECPrivateKey` reads it from there.
+        let (version_tag, _, after_version) = der_tlv(sec1_body).expect("the version");
+        assert_eq!(version_tag, 0x02, "the version is an INTEGER");
+        let (key_tag, _, after_key) = der_tlv(after_version).expect("the privateKey");
+        assert_eq!(key_tag, 0x04, "the privateKey is an OCTET STRING");
+        let (curve_tag, curve_element, after_curve) = der_tlv(after_key).expect("[0] curve");
+        assert_eq!(
+            curve_tag, 0xA0,
+            "the named curve is the explicit [0] element"
+        );
+        let (curve_oid_tag, curve_oid, curve_tail) = der_tlv(curve_element).expect("curve OID");
+        assert_eq!(curve_oid_tag, 0x06, "the curve is an OID");
+        assert!(
+            curve_tail.is_empty(),
+            "the [0] element carries only the OID"
+        );
+        assert_eq!(
+            curve_oid,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+            "prime256v1"
+        );
+        let (pub_tag, pub_element, pub_tail) = der_tlv(after_curve).expect("[1] public key");
+        assert_eq!(pub_tag, 0xA1, "the public key is the explicit [1] element");
+        assert!(
+            pub_tail.is_empty(),
+            "no trailing bytes after the public key"
+        );
+        let (bits_tag, bits, _) = der_tlv(pub_element).expect("the BIT STRING");
+        assert_eq!(bits_tag, 0x03, "SubjectPublicKey is a BIT STRING");
+        assert_eq!(bits[0], 0x00, "no unused bits");
+        assert_eq!(bits[1], 0x04, "the point is uncompressed");
+        assert_eq!(bits.len(), 66, "65 bytes of P-256 point");
+        // SPKI: SEQUENCE { AlgorithmIdentifier { ecPublicKey, prime256v1 },
+        //                  BIT STRING { uncompressed point } }
+        let (stag, spki_body, stail) = der_tlv(&spki).expect("valid SPKI DER");
+        assert_eq!(stag, 0x30, "SPKI is a DER SEQUENCE");
+        assert!(stail.is_empty(), "the SEQUENCE spans the document");
+        let (atag, alg, after_alg) = der_tlv(spki_body).expect("AlgorithmIdentifier");
+        assert_eq!(atag, 0x30, "AlgorithmIdentifier is a SEQUENCE");
+        let (oid_tag, oid, _) = der_tlv(alg).expect("the algorithm OID");
+        assert_eq!(oid_tag, 0x06);
+        assert_eq!(
+            oid,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+            "id-ecPublicKey"
+        );
+        let (bits_tag, bits, _) = der_tlv(after_alg).expect("the BIT STRING");
+        assert_eq!(bits_tag, 0x03, "SubjectPublicKey is a BIT STRING");
+        assert_eq!(bits[0], 0x00, "no unused bits");
+        assert_eq!(bits[1], 0x04, "the point is uncompressed");
+        assert_eq!(bits.len(), 66, "65 bytes of P-256 point");
+    }
+
+    #[test]
+    fn removed_row_kinds_are_refused_at_start_naming_the_kind() {
+        // Each alone, so the refusal is the row's own and never a sibling's.
+        for (name, protocol, params) in [
+            (
+                "LegacyConfig",
+                "custom-config",
+                json!({"core": "stock",
+                       "config": {"outbounds": [{"type": "direct", "tag": "direct"}]}}),
+            ),
+            (
+                "LegacyExtra",
+                "extra-core",
+                json!({"exe": "user-core.exe", "config": {"listen": "127.0.0.1"}}),
+            ),
+        ] {
+            let row = fixture("legacy", name, protocol, params, "127.0.0.1", 10807);
+            let error = validate_activation(std::slice::from_ref(&row))
+                .expect_err("a removed row kind never starts");
+            assert!(
+                matches!(&error, EngineError::UnsupportedProtocol { .. }),
+                "{protocol}: typed refusal, got {error}"
+            );
+            let text = error.to_string();
+            assert!(text.contains(name), "{protocol}: names the row: {text}");
+            assert!(
+                text.contains(protocol),
+                "{protocol}: names the kind: {text}"
+            );
+            // The generator alone gives the same answer: no path reaches
+            // `mihomo_proxy_for_params` with a removed kind and serves it.
+            let generated =
+                generate(std::slice::from_ref(&row)).expect_err("the generator refuses it too");
+            assert!(
+                matches!(&generated, EngineError::UnsupportedProtocol { .. }),
+                "{protocol}: generator typed refusal, got {generated}"
+            );
+        }
+    }
+
+    #[test]
+    fn tailscale_row_generates_a_tailscale_proxy_with_no_server_port() {
+        let row = fixture(
+            "ts",
+            "Tail",
+            "tailscale",
+            json!({"type": "tailscale", "auth_key": "tskey-auth-abc",
+                   "hostname": "manyproxy", "control_url": "https://control.example.com",
+                   "ephemeral": true}),
             "127.0.0.1",
-            10808,
+            10801,
         );
-        let error = validate_activation(&[custom_stock.clone(), custom_fork])
-            .expect_err("a second full-config row is refused");
+        // Start's validation demands nothing but the auth key.
+        validate_activation(std::slice::from_ref(&row)).expect("a tailscale row plans");
+        let generated = generate(std::slice::from_ref(&row)).expect("generates");
+        let value = generated.value();
+        let node = &value["proxies"][0];
+        assert_eq!(node["type"], "tailscale");
+        assert_eq!(node["auth-key"], "tskey-auth-abc");
+        assert_eq!(node["hostname"], "manyproxy");
+        assert_eq!(node["control-url"], "https://control.example.com");
+        assert_eq!(node["ephemeral"], true);
         assert!(
-            error.to_string().contains("only one custom full-config"),
-            "got {error}"
+            node.get("server").is_none() && node.get("port").is_none(),
+            "a mesh node dials no server: {node}"
         );
+        assert!(
+            node.get("state-dir").is_none(),
+            "no state dir unless the row asks for one: {node}"
+        );
+        // Served like every row: its own loopback listener.
+        assert_eq!(value["listeners"][0]["proxy"], node["name"]);
+
+        // mihomo's state-dir key is `state-dir`; the stored spelling maps.
+        let stated = fixture(
+            "ts2",
+            "TailStated",
+            "tailscale",
+            json!({"type": "tailscale", "auth_key": "k", "state_directory": "ts-a"}),
+            "127.0.0.1",
+            10802,
+        );
+        let generated = generate(std::slice::from_ref(&stated)).expect("generates");
+        assert_eq!(generated.value()["proxies"][0]["state-dir"], "ts-a");
+
+        // No key: the named field, never a server it does not have.
+        let keyless = fixture(
+            "ts3",
+            "TailKeyless",
+            "tailscale",
+            json!({"type": "tailscale"}),
+            "127.0.0.1",
+            10803,
+        );
+        let error = generate(std::slice::from_ref(&keyless)).expect_err("key required");
+        assert!(
+            matches!(
+                &error,
+                EngineError::BadParams {
+                    field: "auth_key",
+                    ..
+                }
+            ),
+            "names auth_key: {error}"
+        );
+        // An extra key is never dropped in silence.
+        let extra = fixture(
+            "ts4",
+            "TailExtra",
+            "tailscale",
+            json!({"type": "tailscale", "auth_key": "k", "exit_node": "a.b.c"}),
+            "127.0.0.1",
+            10804,
+        );
+        let error = generate(std::slice::from_ref(&extra)).expect_err("unmapped key");
+        assert!(error.to_string().contains("exit_node"), "{error}");
+    }
+
+    #[test]
+    fn masque_row_generates_sec1_keys_and_refuses_pem_headers() {
+        const SEC1: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg";
+        const SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
+        let row = fixture(
+            "mq",
+            "Masque",
+            "masque",
+            json!({"type": "masque", "server": "198.51.100.9", "server_port": 443,
+                   "private_key": SEC1, "public_key": SPKI, "address": "10.0.0.2/32",
+                   "sni": "masque.example.com", "insecure": true, "mtu": "1280"}),
+            "127.0.0.1",
+            10801,
+        );
+        validate_activation(std::slice::from_ref(&row)).expect("a masque row plans");
+        let generated = generate(std::slice::from_ref(&row)).expect("generates");
+        let node = &generated.value()["proxies"][0];
+        assert_eq!(node["type"], "masque");
+        assert_eq!(node["server"], "198.51.100.9");
+        assert_eq!(node["port"], 443);
+        // The keys pass through unmangled: mihomo wants SEC1 and SPKI DER.
+        assert_eq!(node["private-key"], SEC1);
+        assert_eq!(node["public-key"], SPKI);
+        assert_eq!(node["ip"], "10.0.0.2/32");
+        assert_eq!(node["sni"], "masque.example.com");
+        assert_eq!(node["skip-cert-verify"], true);
+        assert_eq!(node["mtu"], 1280);
+
+        // An IPv6 address goes to mihomo's `ipv6` key.
+        let v6 = fixture(
+            "mq6",
+            "MasqueV6",
+            "masque",
+            json!({"type": "masque", "server": "198.51.100.9", "server_port": 443,
+                   "private_key": SEC1, "public_key": SPKI, "address": "fd00::2/128"}),
+            "127.0.0.1",
+            10802,
+        );
+        let node = &generate(std::slice::from_ref(&v6))
+            .expect("generates")
+            .value()["proxies"][0];
+        assert_eq!(node["ipv6"], "fd00::2/128");
+        assert!(node.get("ip").is_none(), "{node}");
+
+        // A PEM-wrapped key is refused by name: mihomo's own error does not
+        // say what it wants.
+        for key in [
+            "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+        ] {
+            let pem = fixture(
+                "mqp",
+                "MasquePem",
+                "masque",
+                json!({"type": "masque", "server": "198.51.100.9", "server_port": 443,
+                       "private_key": key, "public_key": SPKI, "address": "10.0.0.2/32"}),
+                "127.0.0.1",
+                10803,
+            );
+            let error = generate(std::slice::from_ref(&pem)).expect_err("PEM refused");
+            let text = error.to_string();
+            assert!(
+                text.contains("SEC1") && text.contains("private_key"),
+                "names the key format it wants: {text}"
+            );
+            assert!(
+                !text.contains("BEGIN"),
+                "the key itself never reaches the message: {text}"
+            );
+        }
+        for (params, field) in [
+            (
+                json!({"server": "198.51.100.9", "server_port": 443, "public_key": SPKI, "address": "10.0.0.2/32"}),
+                "private_key",
+            ),
+            (
+                json!({"server": "198.51.100.9", "server_port": 443, "private_key": SEC1, "address": "10.0.0.2/32"}),
+                "public_key",
+            ),
+            (
+                json!({"server": "198.51.100.9", "server_port": 443, "private_key": SEC1, "public_key": SPKI}),
+                "address",
+            ),
+        ] {
+            let mut params = params;
+            params["type"] = json!("masque");
+            let thin = fixture("mqt", "MasqueThin", "masque", params, "127.0.0.1", 10804);
+            let error = generate(std::slice::from_ref(&thin)).expect_err("field required");
+            assert!(
+                matches!(&error, EngineError::BadParams { field: got, .. } if *got == field),
+                "{field}: {error}"
+            );
+        }
+        // mihomo's masque outbound has no `alpn`: refused, not dropped.
+        let alpn = fixture(
+            "mqa",
+            "MasqueAlpn",
+            "masque",
+            json!({"type": "masque", "server": "198.51.100.9", "server_port": 443,
+                   "private_key": SEC1, "public_key": SPKI, "address": "10.0.0.2/32",
+                   "alpn": "h3"}),
+            "127.0.0.1",
+            10805,
+        );
+        let error = generate(std::slice::from_ref(&alpn)).expect_err("alpn refused");
+        assert!(error.to_string().contains("alpn"), "{error}");
     }
 
     #[test]
@@ -7489,32 +7073,42 @@ mod tests {
     }
 
     #[test]
-    fn t63_rejects_consecutive_extra_core_hops() {
-        let extra_first = t63_hop(ChainHopKind::Extra, "node 1");
-        let std_mid = t63_hop(ChainHopKind::Standard, "node 2");
-        let extra_last = t63_hop(ChainHopKind::Extra, "node 3");
-        let shapes: Vec<(&str, Vec<ChainHop>)> = vec![
-            (
-                "AdjacentExtras",
-                vec![extra_first.clone(), extra_last.clone()],
-            ),
-            ("SpreadExtras", vec![extra_first, std_mid, extra_last]),
-        ];
-        for (name, hops) in &shapes {
-            let chains = [(*name, hops.as_slice())];
-            let error = validate_chain_transition_order(&chains)
-                .expect_err("a second extra-core hop fails");
+    fn t63_rejects_a_custom_hop_mid_chain() {
+        // The one-per-chain extra-core rule is gone with the kind; the rule
+        // that remains is that a Custom hop is egress-only and must be last.
+        let lookup = |_: &str| None::<String>;
+        let standard = json!({"type": "shadowsocks", "server": "192.0.2.1", "server_port": 8388});
+        let custom = json!({"type": "custom-outbound", "server": "192.0.2.2", "server_port": 443});
+        let chain_params = |nodes: serde_json::Value| {
+            let mut params = serde_json::Map::new();
+            params.insert("nodes".to_string(), nodes);
+            params
+        };
+        for (name, nodes) in [
+            ("TwoCustoms", json!([custom, custom])),
+            ("CustomThenStd", json!([custom, standard])),
+        ] {
+            let error = validate_chain_nodes(name, &chain_params(nodes), &lookup)
+                .expect_err("a custom hop before a later hop fails");
             assert!(matches!(error, EngineError::ChainViolation { .. }));
             let text = error.to_string();
             assert!(text.contains(CHAIN_EGRESS_RULE), "family wrap: {text}");
             assert!(text.contains(name), "names chain: {text}");
             assert!(
-                text.contains("at most one extracore hop per chain"),
+                text.contains("egress-only nodes must be last"),
                 "family rule: {text}"
             );
-            assert!(text.contains("node 1"), "names first hop: {text}");
-            assert!(text.contains("node 3"), "names last hop: {text}");
+            assert!(text.contains("node 1"), "names the offending hop: {text}");
         }
+        // Custom last is legal, and two ordinary hops in a row stay legal.
+        validate_chain_nodes(
+            "CustomLast",
+            &chain_params(json!([standard, custom])),
+            &lookup,
+        )
+        .expect("a custom hop in the last slot passes");
+        validate_chain_nodes("Plain", &chain_params(json!([standard, standard])), &lookup)
+            .expect("ordinary hops pass");
     }
 
     #[test]
@@ -7719,20 +7313,11 @@ mod tests {
     }
 
     #[test]
-    fn t23_extra_exe_cleared_when_slot_empties() {
-        let mut real = RealEngineBackend::extra_slot();
-        real.set_extra_exe(PathBuf::from("user-core.exe"));
-        assert!(real.extra_exe.is_some());
-        real.clear_extra_exe();
-        assert!(real.extra_exe.is_none(), "slot forgotten");
-    }
-
-    #[test]
     fn t23_config_paths_unique_per_instance() {
         let backends = [
-            RealEngineBackend::extra_slot(),
-            RealEngineBackend::extra_slot(),
-            RealEngineBackend::extra_slot(),
+            MihomoBackend::new(),
+            MihomoBackend::new(),
+            MihomoBackend::new(),
         ];
         let mut seen = HashSet::new();
         for backend in &backends {
@@ -7749,7 +7334,7 @@ mod tests {
     #[test]
     fn t23_drop_removes_secret_file() {
         let path = {
-            let real = RealEngineBackend::extra_slot();
+            let real = MihomoBackend::new();
             let path = real.config_path.clone();
             real.write_config("{\"password\": \"hunter2\"}")
                 .expect("restricted write works");
@@ -8786,11 +8371,6 @@ Active Connections\r
                 name: "R".to_string(),
                 server: "bad.invalid".to_string(),
             },
-            EngineError::BadExtra {
-                name: "R".to_string(),
-                field: "exe".to_string(),
-                detail: "missing".to_string(),
-            },
             EngineError::RowPortUnavailable {
                 bind: "127.0.0.1".to_string(),
                 port: 10801,
@@ -8851,56 +8431,28 @@ Active Connections\r
     }
 
     #[test]
-    fn t41_custom_listens_conflict_names_both() {
-        fn replacement(name: &str, core: &str, port: u16) -> ProxyConfig {
-            fixture(
-                name,
-                name,
-                "custom-config",
-                json!({
-                    "core": core,
-                    "config": {
-                        "outbounds": [{"type": "direct", "tag": "direct"}],
-                        "inbounds": [
-                            {"type": "mixed", "tag": "in-x",
-                             "listen": "127.0.0.1", "listen_port": port}
-                        ],
-                    }
-                }),
-                "127.0.0.1",
-                10801,
-            )
-        }
-        let rows = vec![
-            replacement("CustomA", "stock", 10991),
-            replacement("CustomB", "fork", 10991),
-        ];
-        let error = validate_activation(&rows).expect_err("two full-config rows refused");
-        assert!(
-            error
-                .to_string()
-                .contains("only one custom full-config per engine"),
-            "got {error}"
-        );
-
-        // A single full-config row's own listens still validate.
-        let rows = vec![replacement("CustomA", "stock", 10991)];
-        let plan = validate_activation(&rows).expect("single replacement validates");
-        assert_eq!(plan.replacement_listens.len(), 1);
-    }
-
-    #[test]
     fn t41_xray_served_ports_parsed_for_own_skip() {
-        let doc = serde_json::json!({
-            "inbounds": [
-                {"protocol": "vless", "listen": "127.0.0.1", "port": 11801},
-                {"protocol": "vless", "listen": "127.0.0.1", "port": 0},
-                {"protocol": "vless"},
-            ],
-        });
+        // `own` is read off the document that was served, so the generator's
+        // own output must round-trip through the reader. A row that binds
+        // `localhost` reads back spelled the way it was written.
+        let rows = vec![
+            fixture(
+                "1",
+                "Alpha",
+                "shadowsocks",
+                ss_params("pass1"),
+                "127.0.0.1",
+                11801,
+            ),
+            fixture("2", "Beta", "vless", vless_params(), "localhost", 11802),
+        ];
+        let generated = generate(&rows).expect("generates");
         assert_eq!(
-            served_listen_ports(&doc.to_string()),
-            vec![("127.0.0.1".to_string(), 11801)]
+            served_listen_ports(&generated.json),
+            vec![
+                ("127.0.0.1".to_string(), 11801),
+                ("localhost".to_string(), 11802),
+            ]
         );
         assert!(served_listen_ports("not json").is_empty(), "fails open");
     }
@@ -8958,7 +8510,7 @@ Active Connections\r
             .collect();
         assert_eq!(lines, vec!["line-one", "line-two"]);
 
-        let mut backend = RealEngineBackend::extra_slot();
+        let mut backend = MihomoBackend::new();
         backend.child = Some(exiter);
         assert!(backend.is_running());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -8969,7 +8521,7 @@ Active Connections\r
             assert!(Instant::now() < deadline, "exited stub reaps");
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert!(cause.contains("engine exited"), "named cause: {cause}");
+        assert!(cause.contains("mihomo exited"), "named cause: {cause}");
         assert!(cause.contains('3'), "exit code carried: {cause}");
         assert!(backend.poll_exit().is_none(), "reap is once");
         assert!(!backend.is_running());
@@ -9245,6 +8797,31 @@ Active Connections\r
             "trusttunnel",
             vec![("username", json!("u")), ("sni", json!("example.com"))],
         ),
+        (
+            "tailscale",
+            json!({"type": "tailscale", "auth_key": "tskey-auth-fixture",
+                   "hostname": "fixture", "control_url": "https://control.example.com",
+                   "ephemeral": true}),
+            "tailscale",
+            vec![
+                ("auth-key", json!("tskey-auth-fixture")),
+                ("hostname", json!("fixture")),
+                ("control-url", json!("https://control.example.com")),
+                ("ephemeral", json!(true)),
+            ],
+        ),
+        (
+            "masque",
+            {
+                // A real throwaway P-256 pair: mihomo parses both keys.
+                let (sec1, spki) = p256_sec1_and_spki();
+                json!({"type": "masque", "server": "198.51.100.9", "server_port": 443,
+                       "private_key": sec1, "public_key": spki,
+                       "address": "10.0.0.2/32", "sni": "masque.example.com"})
+            },
+            "masque",
+            vec![("ip", json!("10.0.0.2/32")), ("sni", json!("masque.example.com"))],
+        ),
     ]
     }
 
@@ -9277,6 +8854,24 @@ Active Connections\r
             );
             for (field, want) in &fields {
                 assert_eq!(node[*field], *want, "{protocol}: field \"{field}\" maps");
+            }
+            if protocol == "tailscale" {
+                assert!(
+                    node.get("server").is_none() && node.get("port").is_none(),
+                    "{protocol}: a mesh node dials no server: {node}"
+                );
+            }
+            if protocol == "masque" {
+                // The keys pass through unmangled, and the private one is
+                // the SEC1 document (a DER SEQUENCE), not the PKCS#8 one.
+                use base64::Engine as _;
+                let private = base64::engine::general_purpose::STANDARD
+                    .decode(node["private-key"].as_str().expect("base64 key"))
+                    .expect("the private key decodes");
+                assert_eq!(private[0], 0x30, "SEC1 is a DER SEQUENCE");
+                let params = params.as_object().expect("object");
+                assert_eq!(node["private-key"], params["private_key"]);
+                assert_eq!(node["public-key"], params["public_key"]);
             }
             if protocol == "amneziawg" {
                 let option = &node["amnezia-wg-option"];
@@ -9311,7 +8906,7 @@ Active Connections\r
             );
             checked += 1;
         }
-        assert_eq!(checked, 21, "every served protocol exercised");
+        assert_eq!(checked, 23, "every served protocol exercised");
     }
 
     #[test]
@@ -9731,6 +9326,56 @@ Active Connections\r
         backend
             .check_config(&generated.json)
             .unwrap_or_else(|error| panic!("LIVE chain: mihomo -t refuses it: {error}"));
+    }
+
+    /// The refusal list is only honest while the real binary agrees: mihomo
+    /// must refuse `juicity` and `shadowtls` outbounds, or the importer's
+    /// "has no outbound" truth has drifted and the list needs revisiting.
+    #[test]
+    fn mihomo_live_check_refuses_juicity_and_shadowtls() {
+        if std::env::var("MANYPROXY_LIVE_CHECK").unwrap_or_default() != "1" {
+            return;
+        }
+        let Ok(binary) = std::env::var("MANYPROXY_MIHOMO_BIN") else {
+            return;
+        };
+        let mut backend = MihomoBackend::new();
+        backend.pin_binary(PathBuf::from(binary));
+        for (index, (protocol, params)) in [
+            (
+                "juicity",
+                json!({"name": "out-j", "type": "juicity", "server": "198.51.100.9",
+                       "port": 443, "uuid": T08_UUID, "password": "p"}),
+            ),
+            (
+                "shadowtls",
+                json!({"name": "out-st", "type": "shadowtls", "server": "198.51.100.9",
+                       "port": 443, "password": "p", "version": 3,
+                       "client-fingerprint": "chrome"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let invalid = json!({
+                "allow-lan": false,
+                "mode": "rule",
+                "log-level": "warning",
+                "listeners": [{"name": "in-1", "type": "mixed", "listen": "127.0.0.1",
+                               "port": 21560 + index as u16, "proxy": format!("out-{index}"),
+                               "users": [], "udp": true}],
+                "proxies": [params],
+                "rules": ["MATCH,REJECT"],
+            })
+            .to_string();
+            let error = backend
+                .check_config(&invalid)
+                .expect_err("mihomo -t refuses an outbound it does not have");
+            assert!(
+                error.contains("unsupport") || error.contains("unknown"),
+                "{protocol}: mihomo's log names the refusal: {error}"
+            );
+        }
     }
 
     #[test]

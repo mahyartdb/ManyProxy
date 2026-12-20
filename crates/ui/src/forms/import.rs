@@ -268,7 +268,6 @@ pub fn refusal_words(batch: &BatchResult, unreadable: &[String], lines: &[&str])
 pub fn refusal_reason(failure: &ImportFailure, lines: &[&str]) -> String {
     let reason = refusal_reason_for(failure.code);
     match link_kind(failure, lines) {
-        Some(kind) if kind.is_vpn => tf!("import.refused.vpn", scheme = kind.scheme),
         Some(kind) => tf!(
             "import.refused.reason",
             scheme = kind.scheme,
@@ -286,12 +285,7 @@ pub fn refusal_reason(failure: &ImportFailure, lines: &[&str]) -> String {
 /// kind: `openvpn://`.
 struct LinkKind {
     scheme: String,
-    is_vpn: bool,
 }
-
-/// The schemes core refuses because they are VPN protocols, which the product
-/// does not serve (`PRODUCT.md`): one reason for all of them.
-const VPN_SCHEMES: &[&str] = &["openvpn", "masque", "tailscale", "openconnect"];
 
 /// The link kind a refusal names. The source line is used only when it is
 /// the line core redacted into the failure's label, so a failure is never
@@ -311,10 +305,8 @@ fn link_kind(failure: &ImportFailure, lines: &[&str]) -> Option<LinkKind> {
     if scheme.is_empty() {
         return None;
     }
-    let is_vpn = VPN_SCHEMES.contains(&scheme.as_str());
     Some(LinkKind {
         scheme: format!("{scheme}://"),
-        is_vpn,
     })
 }
 
@@ -391,7 +383,9 @@ mod tests {
     }
 
     /// Old `tests/library.rs`: every scheme the product refuses is named with
-    /// its kind and a reason, and never with a developer's aside.
+    /// its kind and a reason, and never with a developer's aside. `masque://`
+    /// and `tailscale://` are served protocols now: a bare `x` is refused for
+    /// its missing credential, not as a VPN kind, and a whole link imports.
     #[test]
     fn a_refused_link_names_its_kind_and_reason() {
         for link in [
@@ -408,13 +402,31 @@ mod tests {
                 words.starts_with("Nothing was imported: `"),
                 "{link}: {words}"
             );
-            for aside in ["1.14.2", "sing-box", "custom-config", "outbound"] {
+            assert!(
+                !words.contains("VPN protocol"),
+                "{link}: no served protocol is called a VPN kind: {words}"
+            );
+            for aside in ["1.14.2", "sing-box", "custom-config"] {
                 assert!(
                     !words.contains(aside),
                     "{link}: no developer aside: {words}"
                 );
             }
         }
+        assert_eq!(
+            decide(&Intake::pasted(
+                "tailscale://tskey-auth-x@controlplane.example.com#t"
+            )),
+            Verdict::Direct,
+            "a tailscale link imports"
+        );
+        assert_eq!(
+            decide(&Intake::pasted(
+                "masque://k@198.51.100.9:443?ip=10.0.0.2/32&public-key=s#m"
+            )),
+            Verdict::Direct,
+            "a masque link imports"
+        );
         let Verdict::Refused { words } =
             decide(&Intake::pasted("openvpn://user:pw@vpn.example.com"))
         else {
@@ -422,7 +434,7 @@ mod tests {
         };
         assert_eq!(
             words,
-            "Nothing was imported: `openvpn://` is a VPN protocol. ManyProxy serves proxies, not VPN tunnels, so it has no config to make from it."
+            "Nothing was imported: `openvpn://` is not a link kind ManyProxy can import. Paste a vless, vmess, trojan, ss or hysteria2 link, one per line."
         );
         let Verdict::Refused { words } = decide(&Intake::pasted("trojan://pw@host:70000")) else {
             panic!("a bad port is refused");

@@ -30,7 +30,11 @@ fn library_at(base: u16) -> Store {
         ("Beta", "0.0.0.0", 1, "personal"),
     ] {
         let (protocol, params) = if name == "Delta" {
-            ("custom-config", "{}")
+            // One row of a different virtual kind, so the library under test
+            // is not four copies of one protocol, and one that Start refuses
+            // (mihomo has no juicity outbound) so the refusal paths run.
+            // `custom-config` (the old seed) is no longer storable.
+            ("juicity", "{\"type\":\"juicity\"}")
         } else {
             ("shadowsocks", SS_PARAMS)
         };
@@ -368,7 +372,12 @@ fn an_engine_refusal_names_the_row_and_leaves_it_stopped() {
 
     let status = status_text(&h.rt);
     assert!(status.contains("Delta"), "{status}");
-    assert!(status.contains("outbounds"), "{status}");
+    // The engine refuses a juicity row (no mihomo outbound): the status
+    // carries the refusal and names the protocol.
+    assert!(
+        status.contains("unsupported protocol") && status.contains("juicity"),
+        "{status}"
+    );
     assert_eq!(cell_status(&h.rt, &row.id), "Stopped");
     assert!(!h.worker.engine.is_running(&row.id));
 }
@@ -1528,6 +1537,7 @@ fn rows_reply_with(rows: Vec<ProxyConfig>, now: i64, error: Option<String>) -> R
         error,
         restored: None,
         unclean_exit_snapshot: None,
+        upgrade_removed_rows: None,
     }
 }
 
