@@ -6,16 +6,14 @@ page explains what it builds and why. Every binary name and path below is
 named after the constant or function in the code that decides it, so the
 reference survives edits.
 
-`PACKAGING-NOTES.md` holds the reasons behind these rules.
-
 ## 1. Version and binary name
 
 - Package name and version come from `Cargo.toml`: `name = "manyproxy"` and
   the `[package] version`. There is no `[[bin]]` rename, so the release exe is
   `manyproxy.exe` on Windows.
 - The in-app version is the same number: `APP_VERSION` in
-  `crates/core/src/consts.rs` is `env!("CARGO_PKG_VERSION")`, and the About
-  dialog prints it next to the build hash.
+  `crates/core/src/consts.rs` is `env!("CARGO_PKG_VERSION")`, and the
+  Settings footer prints it.
 - The release gate refuses a tag that does not match the `Cargo.toml`
   version, so the tag, the ZIP name and the About dialog always agree.
 
@@ -56,18 +54,11 @@ running exe (`current_app_dir` in `crates/core/src/engine.rs`).
 | Engine | Constant | Windows file | Needed by |
 | --- | --- | --- | --- |
 | mihomo | `ENGINE_BINARY_BASE` | `mihomo.exe` | every row |
-| extra core | none (the user's) | the name in the row | that one row |
 
 `ENGINE_BINARY_BASE` has kept its name from when it named a different engine.
 `resolve_fork_binary` and `resolve_xray_binary` beside it now always refuse:
 they exist so an upgraded install still closes the engines the previous
 version left running.
-
-An **extra core** is an executable the user supplies. Its name must be a plain
-file name in the app directory: `resolve_extra_binary_in` refuses an empty
-name, a path, or an absolute path before it looks at the filesystem. A file
-that is not there is reported as missing, naming the app directory. Several
-extra-core configs can serve at once, one process each.
 
 ## 4. Data paths
 
@@ -82,11 +73,11 @@ defaults are banned and never read.
 | `data\manyproxy-export.json` | `Store::default_export_path` | `MANYPROXY_EXPORT` |
 | `data\manyproxy-logs.txt` | `Store::default_logs_path` | `MANYPROXY_LOGS` |
 | `data\rule-sets\` | `rule_sets_dir` | `MANYPROXY_RULE_SETS_DIR` |
-| `data\library.db.bak-*` | the pre-restore backup | |
+| `data\library.db.bak-*` | pre-upgrade / pre-restore backups | |
 | `data\library.db.corrupt-*` | `quarantine_corrupt_file` | |
 
-An export is written only after an explicit confirm, and cancel writes
-nothing.
+This build's UI writes no export file; the store's export path stays as an
+internal seam.
 
 Because the data lives inside the portable folder, uninstalling is deleting
 the folder. The only state outside it is the opt-in `HKCU\...\Run` autostart

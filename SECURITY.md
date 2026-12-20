@@ -23,7 +23,7 @@ stays private between you and the maintainer.
 
 Include, as far as you can:
 
-- the ManyProxy version (About dialog) and your Windows version;
+- the ManyProxy version (the footer of Settings) and your Windows version;
 - what you did, what happened, and what you expected instead;
 - the smallest input or configuration that reproduces it — synthetic
   credentials are fine; do not send real server addresses, UUIDs, passwords,
@@ -54,6 +54,6 @@ after triage. Please leave a reasonable window before any public write-up.
 
   That proves where a file was built. It is not a signature from the
   maintainer, and it does not replace checking `SHA256SUMS.txt`.
-- **No auto-update.** The app reads the release feed at most once a week and
-  opens the release page in your browser. It never downloads or replaces an
-  executable; updating means replacing the folder by hand.
+- **No auto-update.** This build reads no release feed and has no update
+  check. It never downloads or replaces an executable; updating means
+  replacing the folder by hand.

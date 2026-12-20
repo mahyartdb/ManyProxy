@@ -2,13 +2,13 @@
 
 This file lists the third-party code that ships inside the
 `manyproxy-v<tag>-windows-amd64.zip` release: the Rust application and its
-Cargo.lock-pinned crate dependencies, plus the three bundled sidecar engines
-(`sing-box.exe`, `sing-box-awg.exe`, `xray.exe`). It names each component
-plainly, links each component's canonical upstream URL, and — for the three
-bundled engines — ships the full license text beside this file under
-`licenses/`. Crates inside `manyproxy.exe` are attributed by name and license
-string with links only; no crate license text is reproduced. Nothing in this
-file is marketing; it is an attribution and license list, nothing more.
+Cargo.lock-pinned crate dependencies, plus the one bundled engine
+(`mihomo.exe`). It names each component plainly, links each component's
+canonical upstream URL, and — for the bundled engine — ships the full license
+text beside this file under `licenses/`. Crates inside `manyproxy.exe` are
+attributed by name and license string with links only; no crate license text
+is reproduced. Nothing in this file is marketing; it is an attribution and
+license list, nothing more.
 
 Subsection 2 was generated in-repo (committed, not built at bundle time) from
 `Cargo.lock` via `cargo metadata --locked --format-version 1`.
@@ -18,8 +18,8 @@ Subsection 2 was generated in-repo (committed, not built at bundle time) from
 - `manyproxy` (built from this repository) — no separate license is claimed;
   the crate manifest declares none because the app is not published, and this
   repository carries no `LICENSE` file of its own. The license texts under
-  `licenses/` cover only the three bundled engine binaries listed in section 3;
-  they make no statement about the manyproxy application itself.
+  `licenses/` cover only the bundled engine binary listed in section 3; they
+  make no statement about the manyproxy application itself.
 - Rust toolchain (rustc/std, built the binaries) — MIT OR Apache-2.0
   (`https://github.com/rust-lang/rust/blob/master/LICENSE-MIT`,
   `https://github.com/rust-lang/rust/blob/master/LICENSE-APACHE`).
@@ -597,56 +597,45 @@ Subsection 2 was generated in-repo (committed, not built at bundle time) from
   `Apache-2.0/MIT`, `MIT / Apache-2.0`) that this file does NOT normalize,
   resolve, or interpret — see the limitations section at the bottom.
 
-## 3. Bundled sidecar engines (fetched by the release workflow, not by the app)
+## 3. Bundled engine (fetched by the release workflow, not by the app)
 
-These are prebuilt upstream release binaries placed beside `manyproxy.exe`.
-The binary never fetches them (`PACKAGING-NOTES.md`, `assert_no_system_mutation`
-family); the release workflow - running as the maintainer's CI - copies the
-pins from the official upstream URLs below:
+This is a prebuilt upstream release binary placed beside `manyproxy.exe`.
+The app never fetches it (`PACKAGING.md`, `assert_no_system_mutation`
+family); the release workflow — running as the maintainer's CI — copies it
+from the official upstream URL below:
 
 | Engine (file in the ZIP) | Upstream project | Version pinned | License | License text in this bundle |
 | ------------------------ | ---------------- | -------------- | ------- | -------------------------- |
-| `sing-box.exe` | SagerNet/sing-box | `1.14.2` (same pin as `.github/workflows/live.yml`) | GNU GPL v3 or later (GPL-3.0-or-later) | `licenses/GPL-3.0.txt` |
-| `sing-box-awg.exe` | Leadaxe/sing-box-lx (sing-box fork adding AmneziaWG 2.0/3.x + XHTTP) | `1.14.3-lx.21` | GNU GPL v3 or later (the fork keeps sing-box's LICENSE) | `licenses/GPL-3.0.txt` |
-| `xray.exe` | XTLS/Xray-core | `26.3.27` | Mozilla Public License 2.0 (MPL-2.0) | `licenses/MPL-2.0.txt` |
+| `mihomo.exe` | MetaCubeX/mihomo | `1.19.34` | GNU General Public License v3.0 (GPL-3.0) | `licenses/GPL-3.0.txt` |
 
-Per-engine detail — exact upstream source, release asset, and license URL:
+Engine detail — exact upstream source, release asset, and license URL:
 
-- `sing-box.exe`
-  - License name: GNU General Public License v3.0 or later (GPL-3.0-or-later).
-  - Exact upstream source: `https://github.com/SagerNet/sing-box/tree/v1.14.2`.
-  - Bundled binary asset: `https://github.com/SagerNet/sing-box/releases/download/v1.14.2/sing-box-1.14.2-windows-amd64.zip`.
-  - Upstream license file: `https://github.com/SagerNet/sing-box/blob/v1.14.2/LICENSE`.
+- `mihomo.exe`
+  - License name: GNU General Public License v3.0 (GPL-3.0). The upstream
+    `README.md` at the pinned tag states: "This software is released under
+    the GPL-3.0 license." The license text is the unmodified GNU GPL v3.0.
+  - Exact upstream source: `https://github.com/MetaCubeX/mihomo/tree/v1.19.34`.
+  - Bundled binary assets (one per platform row the workflow builds):
+    - windows-amd64: `https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip`
+    - windows-arm64: `https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-arm64-v1.19.34.zip`
+  - Upstream license file: `https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE`.
   - License text in this bundle: `licenses/GPL-3.0.txt` (verbatim copy of
     `https://www.gnu.org/licenses/gpl-3.0.txt`, 35,149 bytes).
-- `sing-box-awg.exe`
-  - License name: GNU General Public License v3.0 or later (GPL-3.0-or-later).
-  - Exact upstream source: `https://github.com/Leadaxe/sing-box-lx/tree/v1.14.3-lx.21`.
-  - Bundled binary asset: `https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.3-lx.21/sing-box-1.14.3-lx.21-windows-amd64.zip`.
-  - Upstream license file: `https://github.com/Leadaxe/sing-box-lx/blob/v1.14.3-lx.21/LICENSE`.
-  - License text in this bundle: `licenses/GPL-3.0.txt` (verbatim copy of
-    `https://www.gnu.org/licenses/gpl-3.0.txt`, 35,149 bytes).
-- `xray.exe`
-  - License name: Mozilla Public License 2.0 (MPL-2.0).
-  - Exact upstream source: `https://github.com/XTLS/Xray-core/tree/v26.3.27`.
-  - Bundled binary asset: `https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-windows-64.zip`.
-  - Upstream license file: `https://github.com/XTLS/Xray-core/blob/v26.3.27/LICENSE`.
-  - License text in this bundle: `licenses/MPL-2.0.txt` (verbatim copy of
-    `https://www.mozilla.org/media/MPL/2.0/index.txt`, 16,726 bytes).
 
-The license texts in `licenses/` were fetched from the canonical publishers
-above on 2026-10-21; both carry their title line and were checked as plain text
-(no HTML). Neither file is edited or condensed. The bundle contains these
-upstream binaries, not their source code — the exact tagged source trees are
-the URLs listed per engine above.
+The license text in `licenses/` was fetched from the canonical publisher
+above and carries its title line; it was checked as plain text (no HTML) and
+is not edited or condensed. The bundle contains the upstream binary, not its
+source code — the exact tagged source tree is the URL listed above, and
+`vendor.tar.gz` in the same upstream release carries the vendored
+dependencies for that tag.
 
-The pinned versions above are recorded in `.github/workflows/release.yml`,
-and the digest of each downloaded asset is pinned in `pins/sidecars.sha256`.
-The release workflow checks every asset against its committed digest before
-it extracts or runs anything, and then against the upstream's own published
-checksum where there is one (fork: `SHA256SUMS`; xray: `.dgst` `SHA2-256=`;
-stock sing-box publishes none, so for that one the committed digest is the
-only check). The `version` output of the fork and of xray is printed as
+The pinned version is recorded in `.github/workflows/release.yml` and
+`.github/workflows/live.yml`, and the digest of each downloaded asset is
+pinned in `pins/sidecars.sha256`. The release workflow checks every asset
+against its committed digest before it extracts or runs anything. The mihomo
+release publishes no checksum asset, so for every asset the committed digest
+is the only check; each was matched against the `digest` GitHub records on
+the asset before it was committed. The engine's `-v` output is printed as
 evidence; it is not what proves which binary was fetched.
 
 ## 4. How this file resolves and regenerates
@@ -673,10 +662,10 @@ evidence; it is not what proves which binary was fetched.
 - No crate license *text* is reproduced here; each block links the canonical
   URL where the applicable text lives. This list is attribution, not legal
   advice.
-- The texts under `licenses/` are the three bundled engines' licenses only.
+- The text under `licenses/` is the bundled engine's license only.
   Nothing in this file grants or implies a license for the manyproxy
   application itself: this repository has no `LICENSE` file, the crate manifest
   declares no `license` field, and that choice belongs to the project owner.
-- The bundled engines are GPL-3.0 / MPL-2.0 binaries; their corresponding
-  source is the exact tagged upstream repository listed per engine in section 3.
+- The bundled engine is a GPL-3.0 binary; its corresponding source is the
+  exact tagged upstream repository listed in section 3.
   No source code is bundled in the ZIP.
