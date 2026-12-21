@@ -1734,6 +1734,32 @@ fn the_palette_is_complete() {
     escape(&mut rt);
 }
 
+/// New: the open palette's right edge stops at its trigger's, the band's
+/// Palette button, as any menu under a toolbar button does. It used to open
+/// flush against the window's right edge, its border clipped, with no
+/// margin.
+#[test]
+fn the_palette_hangs_under_its_trigger_not_the_window_edge() {
+    let mut rt = runtime_at((1100.0, 720.0), true);
+    scenes::scene_running(&mut rt.state);
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, "band-palette");
+    let content = element(&rt, "palette-content").rect;
+    let trigger = element(&rt, "band-palette").rect;
+    let window = rt.window_viewport();
+    assert!(
+        (content[0] + content[2] - (trigger[0] + trigger[2])).abs() <= 0.5,
+        "the list's right edge is the trigger's: list right {} vs trigger right {}",
+        content[0] + content[2],
+        trigger[0] + trigger[2]
+    );
+    assert!(
+        content[0] + content[2] <= window.0 - 8.0,
+        "and so it stops short of the window's edge: right {} in {window:?}",
+        content[0] + content[2]
+    );
+}
+
 /// New: the palette is a `Combobox` and modal while open.
 #[test]
 fn the_palette_is_a_combobox_and_modal_while_open() {

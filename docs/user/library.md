@@ -10,19 +10,22 @@ The library is ManyProxy's home: every stored config, listed in one table.
   dot and a refresh arrow. `Routing presets` and `Settings` are pinned at the
   bottom. Clicking any entry narrows the library to that scope; `All configs`
   brings everything back.
-- **Action bar.** The library total, then `Import`, `Add`, `Columns` and the
-  command palette (`Ctrl+K`).
+- **Action bar.** `Import`, `Add`, `Columns` and the command palette
+  (`Ctrl+K`).
 - **Filter row.** Search (`Ctrl+F`), Status, Protocol, and a Filter popover for
-  latency, bind, port range and custom endpoints. The `N of M` readout is
-  always visible: `1000 of 1000` with no filter, `10 of 1000` after one. The
-  buttons show their active values and clear individually; `Clear` resets
-  everything. Search and filters are session-only — a restart opens unfiltered.
+  latency, bind, port range and custom endpoints. While a search or filter
+  narrows the view, the bar above shows how many configs it keeps of the
+  scope's total: `10 of 1000` after one. With nothing filtering, the count
+  stays away. The buttons show their active values and clear individually;
+  `Clear` resets everything. Search and filters are session-only - a restart
+  opens unfiltered.
 - **Table.** Seven columns: Name, Group, Protocol, Upstream, Endpoint, Health,
   Traffic. Click a header to sort, click again to reverse; every header has a
   menu with sizing, per-column visibility, and more. Drag column edges to
-  resize (double-click resets that column), drag headers to reorder. Columns
-  wider than the window scroll sideways — nothing hides on its own. Your
-  layout persists between sessions.
+  resize (double-click resets that column), drag headers to reorder. Name is
+  as wide as the longest name until you drag it, and a row's actions sit at
+  the table's right edge. Columns wider than the window scroll sideways -
+  nothing hides on its own. Your layout persists between sessions.
 - **Inspector.** `Ctrl+I` or a row click opens the right-hand panel: identity,
   endpoint, health, and actions for the selected row. Select several rows and
   it shows what they share. Its width is adjustable and remembered.

@@ -872,6 +872,46 @@ fn subscriptions_dialog_opens_with_fields() {
     );
 }
 
+/// New: the subscriptions dialog takes the height its form needs, up to the
+/// window less the kit's margin, as the config dialog does. At the kit's
+/// fixed 368 the interval picker was sliced through at the panel's bottom
+/// edge, and the footer sat flush on it.
+#[test]
+fn the_subscriptions_dialog_shows_its_interval_and_pads_its_footer() {
+    let (mut h, _, _) = with_subscriptions();
+    h.click("nav-source-0");
+    h.click("source-manage");
+    settle(&mut h.rt, 120);
+    let window = h.rt.window_viewport();
+    let panel = element(&h.rt, "subscriptions-dialog-dialog").rect;
+    assert!(
+        panel[1] >= 16.0 - 0.5 && panel[1] + panel[3] <= window.1 - 16.0 + 0.5,
+        "the panel sits inside the window's 16 point margin: {panel:?} in {window:?}"
+    );
+    // The draft's last control is whole inside the scroll on the first frame.
+    let scroll = element(&h.rt, "sub-scroll").rect;
+    let interval = element(&h.rt, "sub-interval-options").rect;
+    assert!(
+        interval[1] >= scroll[1] - 0.5 && interval[1] + interval[3] <= scroll[1] + scroll[3] + 0.5,
+        "the interval picker is on screen without scrolling: {interval:?} in {scroll:?}"
+    );
+    assert!(
+        interval[1] + interval[3] <= panel[1] + panel[3] + 0.5,
+        "and so inside the dialog: {interval:?} in {panel:?}"
+    );
+    // The sources list still scrolls under the draft, inside the panel.
+    assert!(
+        scroll[1] + scroll[3] <= panel[1] + panel[3],
+        "the scroll stays inside the panel: {scroll:?} in {panel:?}"
+    );
+    // The footer keeps the body's padding from the panel's bottom edge.
+    let commit = element(&h.rt, "sub-commit").rect;
+    assert!(
+        panel[1] + panel[3] - (commit[1] + commit[3]) >= 16.0 - 0.5,
+        "the footer stands 16 off the panel's bottom: {commit:?} in {panel:?}"
+    );
+}
+
 /// Old `tests/filters.rs`: the plaintext warning stands beside the URL field
 /// for an `http://` URL and for no other.
 #[test]

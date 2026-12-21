@@ -1273,6 +1273,106 @@ fn reorder_through_the_sheet_and_reset_order() {
     assert_eq!(h.stored_layout(), ColumnLayout::default());
 }
 
+/// New: with Name's width unset, the column is as wide as the library's
+/// widest nameplate and no wider, and the trailing reserve takes what is
+/// left, so a row's actions sit at the table's right edge. Name used to take
+/// every spare point (a 450pt column for a five-letter name), which left a
+/// void before Endpoint and the actions stranded mid-window.
+#[test]
+fn an_unset_name_column_is_content_wide_and_the_reserve_takes_the_rest() {
+    let mut h = Harness::new(library());
+    h.load();
+    settle(&mut h.rt, 120);
+    let kit = base_kit(true);
+    let nameplate = |rows: &[ProxyConfig]| {
+        rows.iter()
+            .map(|row| columns::measure(row, ColumnId::Name, kit))
+            .fold(0.0, f32::max)
+    };
+    // Short names: the column sits at its floor, not at the whole leftover.
+    let widest = nameplate(&h.rt.state.rows);
+    let name = header_width(&h.rt, "name");
+    assert_eq!(
+        name,
+        (widest + FIT_CHROME).max(ColumnId::Name.min_width()),
+        "Name is as wide as its widest nameplate, and never under its floor"
+    );
+    assert!(name < 300.0, "and takes no spare width: {name}");
+    // Endpoint follows Name at once, and the reserve ends where the table does
+    // (less the hairline a pane beside it draws).
+    let viewport = viewport_width(&h.rt);
+    let viewport_x =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("viewport") && !e.exiting)
+            .expect("the viewport")
+            .rect[0];
+    let hairline = h.rt.state.inspector.is_open() as u8 as f32;
+    let table_right = viewport_x + viewport - hairline;
+    let endpoint = header_rect(&h.rt, "endpoint");
+    assert!(
+        (endpoint[0] - (viewport_x + mark::GUTTER + name)).abs() <= 0.5,
+        "Endpoint starts where Name ends: {} vs {}",
+        endpoint[0],
+        viewport_x + mark::GUTTER + name
+    );
+    let reserve = header_rect(&h.rt, "reserve");
+    assert!(
+        (reserve[0] + reserve[2] - table_right).abs() <= 0.5,
+        "the reserve ends at the table's right edge: {} vs {}",
+        reserve[0] + reserve[2],
+        table_right
+    );
+    assert!(
+        reserve[2] > columns::RESERVE_WIDTH,
+        "and it took the leftover: {}",
+        reserve[2]
+    );
+    // The row's actions ride the reserve's end, clear of the cell's padding.
+    let rows = h.rt.state.visible.clone();
+    let row_path = format!("/row-{}/", rows[0]);
+    let more =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("more") && !e.exiting && e.path.contains(&row_path))
+            .expect("the row's More")
+            .rect;
+    assert!(
+        (more[0] + more[2] - (table_right - 8.0)).abs() <= 0.5,
+        "More sits a cell padding off the right edge: {} vs {}",
+        more[0] + more[2],
+        table_right - 8.0
+    );
+
+    // A long name widens the column to hold it, and no further.
+    let mut rows = h.rt.state.rows.clone();
+    rows[0].name = "Frankfurt relay, primary uplink, with failover to Amsterdam".to_owned();
+    let widest = nameplate(&rows);
+    assert!(widest + FIT_CHROME > ColumnId::Name.min_width());
+    h.rt.update(|app, _| seed(app, rows));
+    settle(&mut h.rt, 120);
+    let grown = header_width(&h.rt, "name");
+    assert!(
+        (grown - (widest + FIT_CHROME)).abs() <= 0.5,
+        "Name grew to the new widest nameplate: {grown} vs {}",
+        widest + FIT_CHROME
+    );
+    let reserve = header_rect(&h.rt, "reserve");
+    assert!(
+        reserve[0] > viewport_x + mark::GUTTER + widest + FIT_CHROME,
+        "with the reserve still after it"
+    );
+}
+
+/// The laid-out rect of the column header keyed `id`.
+fn header_rect(rt: &Runtime<App>, id: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.role == "columnheader" && !e.exiting && e.key.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("{id} header"))
+        .rect
+}
+
 #[test]
 fn horizontal_scroll_moves_header_and_rows_together() {
     let mut h = Harness::new(library());
@@ -1434,6 +1534,52 @@ fn the_lead_marks_running_and_stopped() {
     let mark_node = a11y_node(&h.rt, "mark");
     assert!(mark_node.contains("\"role\":\"image\""), "{mark_node}");
     assert!(!mark_node.contains("\"click\""), "{mark_node}");
+}
+
+/// New: a stopped row's mark is a hollow ring in the stopped stroke tone,
+/// not a dimmed serving dot: the dimmed green read as nothing on the dark
+/// ground. A serving row's stays the full green dot.
+#[test]
+fn a_stopped_mark_is_a_hollow_ring_and_a_serving_one_a_full_dot() {
+    let mut h = Harness::new(library());
+    h.load();
+    let alpha = h.row("Alpha");
+    let tones = palette::tones(h.rt.state.kit_now(true).dark);
+    let stopped =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("lamp-stopped")
+                    && e.path.contains(&format!("/row-{}/", alpha.id))
+            })
+            .expect("a stopped lamp");
+    assert_eq!(
+        stopped.border_color,
+        Some(tones.stopped_stroke),
+        "the ring is the stopped stroke tone"
+    );
+    assert_eq!(
+        stopped.fill.a, 0.0,
+        "the ring is hollow: {:?}",
+        stopped.fill
+    );
+
+    h.click(&format!("row-{}", alpha.id));
+    h.click("start-stop");
+    h.run_jobs();
+    let serving =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("lamp-serving")
+                    && e.path.contains(&format!("/row-{}/", alpha.id))
+            })
+            .expect("a serving lamp");
+    assert_eq!(
+        serving.fill,
+        palette::serving_fill(h.rt.state.kit_now(true))
+    );
+    assert_eq!(serving.border_color, None, "the serving dot is solid");
 }
 
 #[test]

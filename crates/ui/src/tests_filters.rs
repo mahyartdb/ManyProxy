@@ -106,7 +106,6 @@ fn filter_row_renders_search_status_protocol_filter_count_clear() {
         "filter-status",
         "filter-protocol",
         "filter-menu",
-        "filter-count",
     ] {
         assert!(built(&h.rt, key), "{key} is in the chrome");
     }
@@ -118,13 +117,66 @@ fn filter_row_renders_search_status_protocol_filter_count_clear() {
         !built(&h.rt, "status-line"),
         "no redundant empty-selection status at rest"
     );
-    assert_eq!(filter_count(&h.rt), "4 of 4");
+    // Unfiltered `4 of 4` carried no information, so the band stays quiet
+    // until a filter or search is active.
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "the band omits the count while unfiltered"
+    );
 
     h.click("filter-status");
     h.click("status-running");
     assert!(
         built(&h.rt, "filter-clear"),
         "Clear appears once a filter is active"
+    );
+    assert!(
+        built(&h.rt, "filter-count"),
+        "and the band shows the filtered count"
+    );
+}
+
+/// New: the band's count says something only while a filter or a search
+/// narrows the view. An unfiltered `N of N` carried no information, so it
+/// is not built; a filter that happens to match every row still shows it.
+#[test]
+fn the_count_shows_only_while_a_filter_narrows_the_view() {
+    let mut h = Harness::new(library());
+    h.load();
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "an unfiltered band shows no count"
+    );
+
+    h.click("filter-status");
+    h.click("status-running");
+    assert!(
+        built(&h.rt, "filter-count"),
+        "an active filter shows the count"
+    );
+    assert_eq!(
+        filter_count(&h.rt),
+        "0 of 4",
+        "and it is the true count under the filter"
+    );
+
+    // A facet every row satisfies still narrows: the count stays.
+    h.rt.update(|app, _| {
+        app.clear_filters();
+        app.query.set_search("a");
+        app.search_edit.text = "a".to_owned();
+        app.sync();
+    });
+    h.frame();
+    let shown = h.rt.state.visible.len();
+    let total = h.rt.state.scope_total();
+    assert_eq!(filter_count(&h.rt), format!("{shown} of {total}"));
+
+    h.click("filter-clear");
+    settle(&mut h.rt, 120);
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "and clearing the filter takes the count away"
     );
 }
 
@@ -172,7 +224,10 @@ fn w1_search_never_matches_credentials() {
 fn w1_library_fifty_rows_paint_and_filter() {
     let mut h = seeded(fifty());
     assert!(row_count(&h.rt) > 0, "rows paint");
-    assert_eq!(filter_count(&h.rt), "50 of 50");
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "unfiltered, the band shows no count: an N of N says nothing"
+    );
     assert_eq!(h.rt.state.visible.len(), 50);
 
     focus_search(&mut h.rt);
@@ -291,7 +346,10 @@ fn filter_row_counts_inside_the_scope() {
     let groups = h.rt.state.groups.clone();
     let work = groups.iter().position(|(name, _)| name == "work").unwrap();
     h.click(&format!("nav-group-{work}"));
-    assert_eq!(filter_count(&h.rt), "16 of 16", "M is the group's total");
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "a scope alone is not a filter: M is the group's total, unsaid"
+    );
     h.rt.update(|app, _| {
         app.query.set_search("Configuration 0");
         app.search_edit.text = "Configuration 0".to_owned();
@@ -304,7 +362,7 @@ fn filter_row_counts_inside_the_scope() {
 #[test]
 fn n_of_m_is_the_true_count() {
     let mut h = seeded(fifty());
-    assert_eq!(filter_count(&h.rt), "50 of 50");
+    assert!(!built(&h.rt, "filter-count"), "quiet while unfiltered");
     h.rt.update(|app, _| {
         app.query.set_search("Configuration 1");
         app.search_edit.text = "Configuration 1".to_owned();
@@ -432,7 +490,10 @@ fn clear_empties_every_facet_and_leaves_the_scope() {
         LibraryScope::Group("work".to_owned()),
         "Clear leaves the scope"
     );
-    assert_eq!(filter_count(&h.rt), "16 of 16");
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "and takes the count away with the filter"
+    );
 }
 
 #[test]
@@ -1107,7 +1168,7 @@ fn thousand_rows_render_filter_and_scroll() {
     let started = std::time::Instant::now();
     let mut h = seeded(rows);
     h.frame();
-    assert_eq!(filter_count(&h.rt), "1000 of 1000");
+    assert!(!built(&h.rt, "filter-count"), "quiet while unfiltered");
     assert!(row_count(&h.rt) > 0, "the virtual table mounted rows");
     assert!(
         row_count(&h.rt) < 100,
@@ -1148,7 +1209,10 @@ fn thousand_rows_render_filter_and_scroll() {
     // home_end enabled).
     h.click("filter-clear");
     settle(&mut h.rt, 120);
-    assert_eq!(filter_count(&h.rt), "1000 of 1000");
+    assert!(
+        !built(&h.rt, "filter-count"),
+        "back to all 1,000 rows, the count goes quiet"
+    );
     h.rt.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
     h.frame();
     assert!(

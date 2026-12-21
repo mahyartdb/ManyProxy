@@ -32,9 +32,10 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - A config of the custom-config kind, which held a hand-written sing-box or Xray config, and a config of the extra-core kind, which named an executable ManyProxy does not ship, are removed. On first start after this change the library is backed up beside itself, then both kinds are deleted from it, and a notice says how many configs were removed and where the backup is. Neither kind can be added again: mihomo is the one engine, and a config written for another engine could never serve.
 - `juicity://` and `shadowtls://` links are refused at import: mihomo has no outbound for either protocol, so a config made from such a link could never serve. Refusals name the real cause; the wording no longer mentions engines ManyProxy no longer runs.
 - `openvpn://` links are refused with the way to import: OpenVPN has no share link, so import the `.ovpn` file.
-- The top bar repeats nothing: the window title and the library count are gone from it, and the one count it shows is how many configs the current view holds. `Start` or `Stop` sits with the bar's actions and follows the selection; the filter row shows `Clear` only while a filter is active.
+- The top bar repeats nothing: the window title and the library count are gone from it, and its count of how many configs the view holds shows only while a filter or a search narrows the view. `Start` or `Stop` sits with the bar's actions and follows the selection, at one width for either word; the filter row shows `Clear` only while a filter is active.
+- The table's Name column is as wide as the longest name in the library and no wider, and the space the columns leave falls after the last one, where a row's actions sit at the table's edge. A Name width you dragged or fitted is kept as before.
 - The Endpoint column shows the address, host first. Endpoints sort numerically, and the Health and Traffic headers sort by their live figures.
-- Each config's state is a round dot: bright while serving, dim while stopped, a spinner while starting, red when failed.
+- Each config's state is a round dot: bright while serving, a hollow ring while stopped, a spinner while starting, red when failed.
 - The Traffic column names its figures `TX` and `RX`, and a stopped row shows its zeros.
 - The source strip shows a quota bar with its figures.
 - A confirm that acts on four or more configs states the count instead of listing every name.
@@ -43,7 +44,8 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - A data folder that refuses a write raises one standing banner naming the folder, until a write succeeds.
 - Pressing a connection's endpoint in the console copies that endpoint.
 - Deleting a config whose engine refused to stop keeps the config in the library, still serving, and says the delete failed; the row is no longer removed behind a refused stop.
-- The stopped mark's stroke in light mode is a step darker so it meets the 3:1 contrast floor against the paper.
+- The stopped mark's stroke in light mode is a step darker so it meets the 3:1 contrast floor against the paper, and against a selected row in either appearance.
+- A config's name leads its row in the strong ink over its muted second line, and the first-run card has the same quiet fill as the Settings cards instead of an accent bar.
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed engine digests.
 - The library now builds against the same version of the Windows API bindings as the engine's dependencies, so a dependency update can no longer leave the two out of step.
 
@@ -56,6 +58,12 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - The notice that ships in the release ZIP names the one engine the bundle holds and its license. It had kept naming the three engines an earlier version shipped.
 - A config switched off with `Restore on launch` is no longer brought back by the next launch: restore now needs both the app-wide `Restore on launch` setting and the config's own switch, and launching never turns a switch back on.
 - The accent presets kept every primary button at one lightness, which left the Teal and Amber labels unreadable in Light and Indigo and Violet below contrast in Dark. Each accent now sets its fill lightness per appearance so the label stays legible at rest, on hover and when pressed.
+- The Add config and Add subscription dialogs and the rule editor take as much of the window as their forms need, so the server, port and credential fields, the refresh interval and a rule's fields are in view when they open; each was a fixed height that showed only the first fields and set its buttons on the panel's bottom edge.
+- Every dialog's buttons sit 16 points inside the panel's edges. Several footers sat flush on the bottom edge, and the preset draft, the rule editor, the Columns sheet and the local-network confirm ran their last button to the right edge.
+- In the inspector, a field's label no longer runs into its value, at every text size, and the labels line up as one column.
+- `Clear test results` sits at the right edge under the test URL, where `Change` does, instead of floating mid-panel.
+- The command palette opens under its own button, ending at the button's right edge; it ran to the window's edge and lost its border there.
+- A selected row's highlight no longer paints over the divider beside the inspector or the nav.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects

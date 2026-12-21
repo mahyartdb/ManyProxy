@@ -65,6 +65,10 @@ pub fn palette(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
     .trigger(trigger)
     .width(480.0)
     .max_height(420.0)
+    // Under the band's button, its right edge on the button's, as a
+    // toolbar menu hangs; the kit's default start alignment ran the list
+    // past the window's edge and clipped its border.
+    .placement(rune_kit::Placement::BottomEnd)
     .on_choose(|app: &mut App, id: &str, tx: &mut Tx| {
         app.palette.close();
         app.run_palette_verb(id, tx);

@@ -1,7 +1,9 @@
 //! The row's mark: the one state language of a row. A dot in a 20pt gutter
 //! whose presence, fill and motion say the phase, so hue is a third channel
-//! and never the only one. Missing kit feature: a status shape with state
-//! variants (`Glyphs` has no dot or lamp).
+//! and never the only one: serving is the full dot, stopped the hollow ring,
+//! starting the spinner, failed the full dot in the failed tone. The tray
+//! icon draws the same four states as squares. Missing kit feature: a status
+//! shape with state variants (`Glyphs` has no dot or lamp).
 
 use manyproxy_core::RowPhase;
 use rune::{el, Color, El};
@@ -18,9 +20,9 @@ pub const GUTTER: f32 = 20.0;
 /// The dot's diameter: 8pt inside the 20pt gutter, clear of its edges.
 pub const DOT: f32 = 8.0;
 
-/// The dimmed fill a stopped dot wears, so it reads as "present but off"
-/// against any row ground rather than as ink of its own.
-const STOPPED_ALPHA: f32 = 0.35;
+/// The stopped ring's stroke: wide enough to read as a ring at 8pt and
+/// thin enough to leave the hole it is read by.
+const RING: f32 = 1.5;
 
 /// The phase's catalogue key: the word the mark announces, and the lamp's
 /// key suffix. The key comes from the phase, never from the word, so a
@@ -51,8 +53,9 @@ fn dot_key(phase: RowPhase) -> &'static str {
 
 /// The mark alone: the shape that says `phase`, keyed by its state so a
 /// tree dump can tell the four apart. Running and Failed are the full dot
-/// in their tone; Stopped the same dot dimmed; Starting the kit's Spinner
-/// in the serving tone.
+/// in their tone; Stopped a hollow ring in the stopped stroke tone, so it
+/// reads as present but off on either ground where a dimmed dot read as
+/// nothing; Starting the kit's Spinner in the serving tone.
 pub fn lamp(phase: RowPhase, kit: &'static Kit) -> El {
     let key = format!("lamp-{}", dot_key(phase));
     let dot = |color: Color| {
@@ -62,7 +65,11 @@ pub fn lamp(phase: RowPhase, kit: &'static Kit) -> El {
             .a11y_hidden()
     };
     match phase {
-        RowPhase::Stopped => dot(palette::serving_fill(kit).alpha(STOPPED_ALPHA)),
+        RowPhase::Stopped => el()
+            .size(DOT, DOT)
+            .radius(DOT / 2.0)
+            .border(RING, palette::tones(kit.dark).stopped_stroke)
+            .a11y_hidden(),
         RowPhase::Running => dot(palette::serving_fill(kit)),
         RowPhase::Failed => dot(palette::failed_fill(kit)),
         RowPhase::Starting => Spinner::new()

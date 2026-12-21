@@ -556,13 +556,17 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                         .key("inspector-test-url"),
                 ),
         )
+        // The clear stands under that row at its end, as Change does: the
+        // pane is too narrow for both verbs on one line with the URL.
         .child(
-            Button::new(t!("dialog.clear-health.title"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|app: &mut App| app.confirm = Some(Confirm::ClearHealth))
-                .build(kit)
-                .key("inspector-clear-health"),
+            row().key("health-clear").w_full().justify_end().child(
+                Button::new(t!("dialog.clear-health.title"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.confirm = Some(Confirm::ClearHealth))
+                    .build(kit)
+                    .key("inspector-clear-health"),
+            ),
         );
     section(
         "inspector-health",
@@ -944,8 +948,39 @@ fn section(key: &'static str, title: &'static str, app: &App, kit: &Kit, body: E
         .key(key)
 }
 
-/// A label and a value on one line.
+/// The catalogue keys a field's label comes from: the widest of their words
+/// at the kit's text size is the label column, so a label never runs into
+/// its value at any text size and the values line up. Missing kit feature: a
+/// key-value list that sizes its own label column.
+const FIELD_LABELS: [Key; 11] = [
+    tk!("inspector.field.auto-start"),
+    tk!("inspector.field.cause"),
+    tk!("inspector.field.group"),
+    tk!("inspector.field.preset"),
+    tk!("inspector.field.protocol"),
+    tk!("inspector.field.source"),
+    tk!("inspector.field.upstream"),
+    tk!("inspector.hop"),
+    tk!("inspector.last-probe"),
+    tk!("inspector.serving-since"),
+    tk!("inspector.traffic"),
+];
+
+/// The label column's width: the widest field label, in the kit's small type.
+fn label_column(kit: &Kit) -> f32 {
+    FIELD_LABELS
+        .iter()
+        .map(|key| rune::text::advance(crate::i18n::text(*key), kit.ty.small))
+        .fold(0.0, f32::max)
+        .round()
+}
+
+/// A label and a value on one line. The label column is as wide as the
+/// widest label at this text size, so no label is cut and every value starts
+/// at one edge; a label that still outgrows it is cut with its words kept
+/// as the tooltip.
 fn field(label: &str, value: String, key: &str, kit: &Kit) -> El {
+    let column = label_column(kit);
     row()
         .key(key.to_owned())
         .w_full()
@@ -954,10 +989,13 @@ fn field(label: &str, value: String, key: &str, kit: &Kit) -> El {
         .child(
             text(label.to_owned())
                 .key("label")
-                .w(76.0)
+                .w(column)
                 .shrink()
+                .min_w(0.0)
                 .font(kit.ty.small)
-                .color(kit.c.text_muted),
+                .color(kit.c.text_muted)
+                .truncate()
+                .help(label.to_owned()),
         )
         .child(
             text(value)

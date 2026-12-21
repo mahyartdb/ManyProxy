@@ -388,11 +388,15 @@ mod tests {
             let mode = if dark { "dark" } else { "light" };
             let t = tones(dark);
             let paper = kit(dark, Accent::Blue).c.page;
-            let ratio = contrast(t.stopped_stroke, paper);
-            assert!(
-                ratio >= 3.0,
-                "{mode} stopped stroke on paper is {ratio:.2}:1, under the 3:1 floor"
-            );
+            // The stopped mark is a ring in this tone, on the row's ground:
+            // the paper at rest and the selection wash under a selected row.
+            for (ground, background) in [("paper", paper), ("wash", t.wash)] {
+                let ratio = contrast(t.stopped_stroke, background);
+                assert!(
+                    ratio >= 3.0,
+                    "{mode} stopped stroke on {ground} is {ratio:.2}:1, under the 3:1 floor"
+                );
+            }
         }
     }
 

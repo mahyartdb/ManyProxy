@@ -12,7 +12,7 @@
 //! last one. The fix differs, so the lesson shows only on the first.
 
 use rune::{col, row, text, Color, El, TextEdit, Tx};
-use rune_kit::{Button, ButtonVariant, Card, ControlSize, Kit, TextArea};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::palette;
 use crate::{t, tf, App, Engine};
@@ -218,14 +218,18 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
         .px(20.0)
         .gap(12.0)
         .child(
-            Card::new()
-                .child(body)
-                .build(kit)
+            // The Settings page's card: the same fill, corner and padding,
+            // so the two surfaces rhyme. The kit's `Card` draws an accent
+            // rule and a border, which read as a hard bright bar here.
+            col()
                 .key("first-run-plate")
-                .border(1.0, kit.c.border_muted)
+                .role("group")
+                .padding(12.0)
                 .radius(kit.radius.md)
+                .fill(kit.c.layer_01)
                 .max_w(PLATE_WIDTH)
-                .w_full(),
+                .w_full()
+                .child(body),
         )
         .child(engine(app, kit, &engine_words, engine_tone))
 }

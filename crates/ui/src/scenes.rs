@@ -113,7 +113,7 @@ fn scene_settings_shortcuts(app: &mut App) {
 /// the close button opens with the tray off, and the tray's Quit with
 /// anything serving. Its focus is on Cancel. The appearance is `System`,
 /// so the render's `--theme` picks the mode as Windows would.
-fn scene_quit_confirm(app: &mut App) {
+pub(crate) fn scene_quit_confirm(app: &mut App) {
     scene_table(app);
     app.engine = crate::Engine::Ready;
     app.settings.appearance = crate::appearance::Appearance::System;
@@ -169,7 +169,7 @@ fn scene_emptied(app: &mut App) {
 
 /// The import preview over the table: two picked files and a typed link, one
 /// line that did not parse. The files are named by their basenames.
-fn scene_import_preview(app: &mut App) {
+pub(crate) fn scene_import_preview(app: &mut App) {
     use crate::forms::import::{Intake, Preview};
     scene_table(app);
     app.engine = crate::Engine::Ready;
@@ -184,7 +184,7 @@ fn scene_import_preview(app: &mut App) {
 
 /// The subscription manager over the table: a blank draft on top, three
 /// sources under it. One is fresh, one has never refreshed, one failed.
-fn scene_subscriptions(app: &mut App) {
+pub(crate) fn scene_subscriptions(app: &mut App) {
     scene_table(app);
     app.engine = crate::Engine::Ready;
     app.now = Some(now_unix());
@@ -315,7 +315,7 @@ fn preset_rows() -> Vec<manyproxy_core::RoutePreset> {
 /// their rule counts and what is attached. Two configs use the first, and the
 /// third is locked, so the rows say different things and its Edit is
 /// unavailable. No draft is composed: the list is what the manager opens on.
-fn scene_presets(app: &mut App) {
+pub(crate) fn scene_presets(app: &mut App) {
     scene_table(app);
     app.now = Some(now_unix());
     app.set_presets(preset_rows());
@@ -331,7 +331,7 @@ fn scene_presets(app: &mut App) {
 /// The draft dialog over the manager, as New preset opens it: the name, the
 /// quick-fill starters, the rules section, and the import door open on its
 /// paste field. The manager's list stays behind the draft, never inside it.
-fn scene_preset_draft(app: &mut App) {
+pub(crate) fn scene_preset_draft(app: &mut App) {
     scene_presets(app);
     app.preset_form = crate::forms::PresetForm {
         composing: true,
@@ -343,7 +343,7 @@ fn scene_preset_draft(app: &mut App) {
 /// The rule editor over the manager, on a rule that has several attribute
 /// tabs: it opens on the first tab after Action, as it does for a user. The
 /// draft is read back out of the rule the way the editor reads it.
-fn scene_preset_rules(app: &mut App) {
+pub(crate) fn scene_preset_rules(app: &mut App) {
     scene_presets(app);
     let preset = app.presets[0].clone();
     let Ok(mut rules) = preset.rules() else {
@@ -358,7 +358,7 @@ fn scene_preset_rules(app: &mut App) {
 /// The attach picker, from a config that uses a preset: the guide, built-in
 /// Proxy all (no bypass), then every custom preset with Attach, or Detach on
 /// the one the config already uses.
-fn scene_preset_attach(app: &mut App) {
+pub(crate) fn scene_preset_attach(app: &mut App) {
     scene_table(app);
     app.now = Some(now_unix());
     app.set_presets(preset_rows());
@@ -497,7 +497,7 @@ fn scene_long_text(app: &mut App) {
     app.sync();
 }
 
-fn scene_lan_confirm(app: &mut App) {
+pub(crate) fn scene_lan_confirm(app: &mut App) {
     seed(
         app,
         vec![
@@ -644,7 +644,7 @@ fn scene_columns(app: &mut App) {
 }
 
 /// The Columns sheet over the `columns` scene.
-fn scene_column_sheet(app: &mut App) {
+pub(crate) fn scene_column_sheet(app: &mut App) {
     scene_columns(app);
     app.sheet = true;
 }
@@ -948,7 +948,7 @@ fn scene_engine_missing(app: &mut App) {
 
 /// The Add dialog over the table scene: a blank draft, Advanced folded, the
 /// keyboard on Name.
-fn scene_config_add(app: &mut App) {
+pub(crate) fn scene_config_add(app: &mut App) {
     scene_table(app);
     app.form = crate::forms::ConfigForm::blank();
     app.editor = Some(crate::EditorKind::Config);

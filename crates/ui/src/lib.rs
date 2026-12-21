@@ -2335,6 +2335,9 @@ pub struct App {
     /// Each row's upstream as the Upstream column shows it, keyed by row id.
     /// Rebuilt by [`App::sync`], so a cell never parses params.
     upstreams: HashMap<String, String>,
+    /// The width an unset Name column lays out at: the library's widest
+    /// nameplate. Measured by [`App::sync`], never by the frame.
+    name_width: f32,
     /// The column whose header last sorted descending, so the next click on
     /// it can clear the sort instead of restarting the kit's flip.
     sort_descending_on: Option<ColumnId>,
@@ -2586,6 +2589,7 @@ impl App {
             filter_menu: false,
             via: HashMap::new(),
             upstreams: HashMap::new(),
+            name_width: ColumnId::Name.min_width(),
             sort_descending_on: None,
             sheet: false,
             notice: None,
@@ -2700,6 +2704,28 @@ impl App {
         self.sorted = sorted.into_iter().map(|row| row.id).collect();
         self.reindex();
         self.visible = self.visible_ids();
+        self.name_width = self.measure_name_column();
+    }
+
+    /// The width an unset Name column lays out at: the library's widest
+    /// nameplate, name and caption both, with the cell's padding and a
+    /// little air. Measured over every row, as Fit measures, so a filter
+    /// never makes the column jump; kept to the column's floor and ceiling.
+    fn measure_name_column(&self) -> f32 {
+        let kit = scaled_kit(false, self.settings.text_size);
+        let fold = columns::Fold::of(&self.layout, self.density);
+        let widest = self
+            .rows
+            .iter()
+            .map(|row| {
+                let caption = fold
+                    .caption(row, self.via(&row.id))
+                    .map(|caption| rune::text::advance(&caption, columns::caption_style(kit)))
+                    .unwrap_or(0.0);
+                rune::text::advance(&row.name, columns::name_style(kit)).max(caption)
+            })
+            .fold(0.0, f32::max);
+        (widest + FIT_CHROME).clamp(ColumnId::Name.min_width(), ColumnId::MAX_WIDTH)
     }
 
     /// Rebuilds the search haystack. A secret in params is not a field the
@@ -3543,6 +3569,9 @@ impl App {
             Setting::LogMaxLines(cap) => self.settings.log_max_lines = *cap,
             Setting::TestUrl(url) => url.clone_into(&mut self.settings.test_url),
         }
+        // The nameplate is measured in the type and the pitch the table
+        // paints with, so an unset Name column follows either of them.
+        self.name_width = self.measure_name_column();
     }
 
     /// Opens Settings: the nav's `Settings` destination is selected, the
@@ -5849,7 +5878,12 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             .max(mark::GUTTER)
             .resizable(false),
     );
-    for column in columns::table_columns(&app.layout) {
+    // An unset Name is as wide as the library's widest nameplate, or as the
+    // room the kit's last laid out viewport leaves (nothing on the first
+    // frame); the reserve takes what the named columns leave.
+    let viewport = rune::memo::layout_with("table/viewport", |r| r[2]).unwrap_or(1280.0);
+    let name_width = columns::unset_name_width(&app.layout, viewport, app.name_width);
+    for column in columns::table_columns(&app.layout, name_width) {
         table = table.column(column);
     }
     table = table.column(columns::reserve_column());

@@ -320,14 +320,16 @@ fn ctrl_backtick_toggles_the_console_and_never_the_inspector() {
 }
 
 /// What the tree shows of one mark besides its hue: its rect and turn,
-/// whether it is filled, the fill's strength, and which shape children it
-/// has (the Spinner's dots for Starting).
+/// whether it is filled, the fill's strength, the ring it wears (the
+/// stopped mark is a hollow ring), and which shape children it has (the
+/// Spinner's dots for Starting).
 #[derive(Debug, PartialEq)]
 struct MarkShape {
     lamp: [f32; 4],
     rotation: f32,
     filled: bool,
     fill_alpha: f32,
+    ring: Option<rune::Color>,
     children: Vec<String>,
 }
 
@@ -362,6 +364,7 @@ fn mark_shape(rt: &Runtime<()>, key: &str) -> MarkShape {
         rotation: rt.presented_pose(key).map_or(0.0, |pose| pose.rotation()),
         filled: lamp.fill.a > 0.0,
         fill_alpha: lamp.fill.a,
+        ring: lamp.border_color,
         children,
     }
 }
@@ -404,8 +407,8 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
 
     // Six pairs, and the fact that tells each apart. Under the dot
     // contract the owner set, five pairs are told apart by structure:
-    // fill strength (Stopped), the Spinner's children (Starting), the
-    // diamond's turn (gone — every plain dot stands upright). The one
+    // the hollow ring (Stopped), the Spinner's children (Starting), the
+    // diamond's turn (gone - every plain dot stands upright). The one
     // exception is Serving/Failed: both are the full 8pt dot, and the
     // owner-specified design makes tone their paint channel and the
     // announced phase word their reader channel. The tree-visible facts
@@ -418,7 +421,8 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
             let structural = a.filled != b.filled
                 || a.children != b.children
                 || a.rotation != b.rotation
-                || a.fill_alpha != b.fill_alpha;
+                || a.fill_alpha != b.fill_alpha
+                || a.ring != b.ring;
             let tone_only = (a_name == &"Serving" && b_name == &"Failed")
                 || (a_name == &"Failed" && b_name == &"Serving");
             assert!(
@@ -430,23 +434,39 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
     assert_eq!(pairs, 6, "four states, six pairs");
 
     // Each pair is told apart by the fact the amended contract names. The
-    // three plain dots are 8pt circles, upright, filled, and childless; the
-    // Stopped dot is the same shape dimmed to 0.35.
-    for (name, dot, alpha) in [
-        ("Stopped", stopped, 0.35),
-        ("Serving", serving, 1.0),
-        ("Failed", failed, 1.0),
-    ] {
+    // Serving and Failed dots are 8pt circles, upright, filled, childless
+    // and ringless. The Stopped mark is the same 8pt circle worn as a
+    // hollow ring in the stopped stroke tone: the dimmed green dot it
+    // replaced read as nothing on the dark ground.
+    for (name, dot) in [("Serving", serving), ("Failed", failed)] {
         assert_eq!(dot.lamp[2], mark::DOT, "{name} is the contract's 8pt dot");
         assert_eq!(dot.lamp[3], mark::DOT, "{name} is a circle");
         assert_eq!(dot.rotation, 0.0, "{name} stands upright");
         assert!(dot.filled, "{name} is a filled dot");
         assert!(
-            (dot.fill_alpha - alpha).abs() < 1e-3,
+            (dot.fill_alpha - 1.0).abs() < 1e-3,
             "{name} wears its fill strength: {dot:?}"
         );
+        assert_eq!(dot.ring, None, "{name} wears no ring: {dot:?}");
         assert!(dot.children.is_empty(), "{name} is one shape: {dot:?}");
     }
+    assert_eq!(
+        stopped.lamp[2],
+        mark::DOT,
+        "Stopped is the contract's 8pt dot"
+    );
+    assert_eq!(stopped.lamp[3], mark::DOT, "Stopped is a circle");
+    assert_eq!(stopped.rotation, 0.0, "Stopped stands upright");
+    assert!(!stopped.filled, "Stopped is hollow: {stopped:?}");
+    assert_eq!(
+        stopped.ring,
+        Some(palette::tones(true).stopped_stroke),
+        "Stopped is a ring in the stopped stroke tone: {stopped:?}"
+    );
+    assert!(
+        stopped.children.is_empty(),
+        "Stopped is one shape: {stopped:?}"
+    );
     // Starting is the kit's Spinner: the activity spinner's own dot grid.
     assert!(
         !starting.filled && !starting.children.is_empty(),
@@ -454,21 +474,53 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
     );
 }
 
+/// New: the band's primary Start/Stop button keeps one width across both
+/// labels, so toggling a config never shifts Import, Add, Columns and
+/// Palette sideways.
+#[test]
+fn the_primary_button_keeps_its_width_between_start_and_stop() {
+    let mut rt = runtime_at((1100.0, 720.0));
+    seed_running(&mut rt);
+    let id = rt.state.rows[0].id.clone();
+    rt.update(|app, _| {
+        app.running.remove(&id);
+        app.table.select(format!("row-{id}"));
+    });
+    rt.frame(1.0 / 60.0);
+    let start_btn = element(&rt, "start-stop").rect;
+    let import_before = element(&rt, "import-action").rect[0];
+    assert_eq!(element(&rt, "start-stop").label.as_deref(), Some("Start"));
+
+    rt.update(|app, _| {
+        app.running.insert(id.clone());
+    });
+    rt.frame(1.0 / 60.0);
+    let stop_btn = element(&rt, "start-stop").rect;
+    let import_after = element(&rt, "import-action").rect[0];
+    assert_eq!(element(&rt, "start-stop").label.as_deref(), Some("Stop"));
+    assert!(
+        (start_btn[2] - stop_btn[2]).abs() < 0.01,
+        "the button holds one width: Start {} vs Stop {}",
+        start_btn[2],
+        stop_btn[2]
+    );
+    assert!(
+        (import_before - import_after).abs() < 0.5,
+        "its neighbours do not shift: Import {import_before} vs {import_after}"
+    );
+}
+
+/// The band's `filter-count` appears only while a filter or a search narrows
+/// the view: an unfiltered `6 of 6` carried no information, so the band
+/// stays quiet at rest and shows `N of M` in the toolbar once a filter is on.
 #[test]
 fn the_band_shows_the_library_total() {
     let mut rt = runtime_at((1100.0, 720.0));
     seed_running(&mut rt);
     rt.frame(1.0 / 60.0);
-    let count = element(&rt, "filter-count");
-    assert_eq!(
-        count.text.as_deref(),
-        Some("6 of 6"),
-        "the band carries the one scope count"
-    );
     assert!(
-        count.path.contains("/toolbar"),
-        "the count lives in the band: {}",
-        count.path
+        !built(&rt, "filter-count"),
+        "the band stays quiet while unfiltered"
     );
     assert!(
         !built(&rt, "shown-count"),
@@ -483,6 +535,18 @@ fn the_band_shows_the_library_total() {
     assert!(
         built(&rt, "band-divider"),
         "the band groups config actions apart from workspace tools"
+    );
+    rt.update(|app, _| {
+        app.query.set_search("a");
+        app.search_edit.text = "a".to_owned();
+        app.sync();
+    });
+    rt.frame(1.0 / 60.0);
+    let count = element(&rt, "filter-count");
+    assert!(
+        count.path.contains("/toolbar"),
+        "the count lives in the band: {}",
+        count.path
     );
     rt.update(|app, _| {
         seed(app, vec![app.rows[0].clone()]);

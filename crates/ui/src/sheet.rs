@@ -81,6 +81,11 @@ fn lan_confirm(confirm: &Confirm, kit: &Kit, layer: &mut Vec<El>) {
                     .w_full()
                     .gap(8.0)
                     .justify_end()
+                    // The same inset as [`confirm_footer`], without its
+                    // divider: the buttons stay inside the panel on every side.
+                    .px(crate::forms::config::DIALOG_BODY_PADDING)
+                    .pt(12.0)
+                    .pb(crate::forms::config::DIALOG_BODY_PADDING)
                     .child(safe(
                         kit,
                         t!("dialog.cancel"),
@@ -263,7 +268,8 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                     .key("columns-body")
                     .w_full()
                     .gap(16.0)
-                    .pb(4.0)
+                    .px(crate::forms::config::DIALOG_BODY_PADDING)
+                    .pb(crate::forms::config::DIALOG_BODY_PADDING)
                     .child(rows)
                     .child(
                         row()
@@ -343,19 +349,17 @@ fn config_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         }
         _ => t!("dialog.config.description.config"),
     };
-    // The kit's own panel height and a body that fills it: the sections scroll
-    // inside and the footer and any failure stay pinned under the scroll.
-    let body = app
-        .form
-        .element(app, kit, layer)
-        .w_full()
-        .h_full()
-        .min_h(0.0);
+    // The kit's `fit` panel sizes to its form and the dialog layer caps it at
+    // the window less its 16pt margin; the scroll has no grow, so its content
+    // is the panel's natural height and the footer and any failure, which
+    // never shrink, stay pinned under it.
+    let body = app.form.element(app, kit, layer).w_full().min_h(0.0);
     dialog(
         Dialog::new("config-dialog", title)
             .open(true)
             .description(description)
             .width(crate::forms::config::DIALOG_WIDTH)
+            .fit()
             .on_close(|app: &mut App| app.close_editor())
             .child(body),
         kit,
@@ -374,6 +378,7 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
         .w_full()
         .gap(12.0)
         .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
         .child(
             text(preview.summary())
                 .key("import-preview-summary")
@@ -437,15 +442,18 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
 /// edits. The body scrolls inside; the footer stays pinned.
 fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     let editing = app.sub_form.baseline.is_some();
+    // The kit's `fit` panel sizes to its form and the dialog layer caps it at
+    // the window less its 16pt margin: the sources scroll with the draft,
+    // and the footer, which never shrinks, stays pinned under the scroll.
     let body = app
         .sub_form
         .element(app, kit)
         .w_full()
         // The form scrolls inside and the footer stays pinned under it, as
         // the config editor's does: the body takes what the footer leaves.
-        .grow(1.0)
-        .min_h(0.0)
         .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
+        .gap(12.0)
         .child(crate::dialog::dialog_footer(
             kit,
             if editing {
@@ -471,6 +479,7 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .open(true)
         .description(t!("dialog.sub.description"))
         .width(crate::forms::config::DIALOG_WIDTH)
+        .fit()
         .on_close(|app: &mut App| app.close_subscriptions())
         .child(body),
         kit,
@@ -971,13 +980,16 @@ fn preset_composer(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(crate::forms::config::DIALOG_BODY_PADDING)
         .scroll(Default::default());
     let body = col()
         .key("preset-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        // The kit pads a dialog's header and leaves its body flush: the
+        // scroll and the footer both sit inside this inset.
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
         .child(body)
         .child(footer);
     dialog(
@@ -1335,15 +1347,19 @@ fn rule_set_users(app: &App) -> std::collections::BTreeMap<String, Vec<String>> 
 fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     let body = crate::forms::rules::element(&app.rule_draft, kit, layer)
         .w_full()
-        .grow(1.0)
+        // No grow: the tab's content is the body's natural height, so the
+        // `fit` panel sizes to it and the kit caps it at the window.
+        .shrink()
         .min_h(0.0)
-        .px(crate::forms::config::DIALOG_BODY_PADDING)
         .scroll(Default::default());
     let body = col()
         .key("rule-editor-body")
         .w_full()
-        .grow(1.0)
+        .shrink()
         .min_h(0.0)
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
+        .gap(12.0)
         .child(body)
         .child(crate::forms::rules::footer(kit));
     dialog(
@@ -1357,6 +1373,7 @@ fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .open(true)
         .description(t!("dialog.rule.description"))
         .width(crate::forms::config::DIALOG_WIDTH)
+        .fit()
         .on_close(|app: &mut App| app.close_rule_editor())
         .child(body),
         kit,

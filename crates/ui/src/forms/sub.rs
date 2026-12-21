@@ -329,11 +329,14 @@ impl SubForm {
                 self.baseline.as_ref().map(|sub| sub.id.as_str()),
             )),
         };
-        col().key("sub-body").w_full().min_h(0.0).child(
+        col().key("sub-body").w_full().shrink().min_h(0.0).child(
             col()
                 .key("sub-scroll")
                 .w_full()
-                .grow(1.0)
+                // No grow: the scroll's content is the body's natural
+                // height, so the `fit` panel sizes to it and the kit caps it
+                // at the window.
+                .shrink()
                 .min_h(0.0)
                 .scroll(Default::default())
                 .child(content),

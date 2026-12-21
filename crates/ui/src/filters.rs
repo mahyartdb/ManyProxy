@@ -238,7 +238,8 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
 
 /// The shell's single primary action (`Start` or `Stop`): acts on the one
 /// selected row when one is selected, and wears the accent whenever no modal
-/// owns it.
+/// owns it. Its width is the wider label's, so the band's other controls
+/// do not shift when a config starts or stops.
 pub fn primary_button(app: &App, kit: &'static Kit) -> El {
     let selected = app.single_selected();
     let action = if selected.is_some_and(|row| app.running.contains(&row.id)) {
@@ -246,6 +247,10 @@ pub fn primary_button(app: &App, kit: &'static Kit) -> El {
     } else {
         t!("batch.verb.start")
     };
+    let wider = [t!("batch.verb.stop"), t!("batch.verb.start")]
+        .into_iter()
+        .map(|label| rune::text::advance(label, kit.ty.ui_medium))
+        .fold(0.0, f32::max);
     Button::new(action)
         // Behind a modal the shell is inert, and its Start is no
         // longer the primary on screen: the modal's commit is, and
@@ -257,10 +262,11 @@ pub fn primary_button(app: &App, kit: &'static Kit) -> El {
         })
         .on_press(|app: &mut App| app.primary())
         .build(kit)
+        .min_w(wider + 2.0 * rune_kit::ButtonMetrics::kit(kit).regular.padding_x)
         .key("start-stop")
 }
 
-fn has_active_filters(app: &App) -> bool {
+pub(crate) fn has_active_filters(app: &App) -> bool {
     app.query.is_active() || !app.group_filter.is_empty() || !app.search_edit.text.is_empty()
 }
 

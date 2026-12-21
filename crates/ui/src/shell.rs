@@ -5,7 +5,7 @@
 use manyproxy_core::Density;
 
 use rune::{col, el, row, text, Cx, El, Tx};
-use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView, Toolbar};
+use rune_kit::shell::{PaneMotion, PaneState, SidebarPeek, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
 use crate::batch;
@@ -61,14 +61,16 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
         .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
-/// The band: the current scope's count in the leading slot (no OS title
-/// duplicate), and trailing controls grouped into primary action, config
-/// actions (`Import`, `Add`), a divider, and workspace tools (`Columns`,
-/// `Palette`).
+/// The band: the filtered count in the leading slot, only while a filter or
+/// a search narrows the view (an unfiltered `N of N` says nothing), and
+/// trailing controls grouped into primary action, config actions (`Import`,
+/// `Add`), a divider, and workspace tools (`Columns`, `Palette`).
 fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
     let show_primary = !app.load_failed && !app.rows.is_empty() && app.table.selected_len() < 2;
     let mut bar = Toolbar::new();
-    if matches!(&app.nav, NavSelection::Scope(scope) if scope == &app.scope) {
+    if filters::has_active_filters(app)
+        && matches!(&app.nav, NavSelection::Scope(scope) if scope == &app.scope)
+    {
         bar = bar.leading(
             text(tf!(
                 "filter.count",
@@ -237,12 +239,19 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             app.console_laid_out(rect[3]);
             tx.live_only();
         });
+    // The kit draws a 1pt hairline inside the main pane on each edge that
+    // meets an open pane, under the content; a selected row's rim painted
+    // over it and read as the selection bleeding into the pane. The column
+    // stops at the hairline instead.
+    let hairline = |pane: &PaneState| if pane.is_open() { 1.0 } else { 0.0 };
     col()
         .key("main")
         .w_full()
         .h_full()
         .clip_soft(0.0)
         .on_key_preview(selection::on_table_key_preview)
+        .pl(hairline(&app.nav_pane))
+        .pr(hairline(&app.inspector))
         .child(banner(app, kit))
         .child(slot)
         // The split's root is `h_full`: it needs a slot with a bounded

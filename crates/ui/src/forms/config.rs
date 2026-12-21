@@ -1064,9 +1064,9 @@ impl ConfigForm {
         let body = col()
             .key(self.draft_key())
             .w_full()
-            // 12 between sections and 12 inside one: the kit's panel is a
-            // fixed 368pt, so every point above the fold is a field the user
-            // can reach without scrolling.
+            // 12 between sections and 12 inside one: the panel is as tall as
+            // the form needs, up to the window, and every point is a field
+            // the user can reach.
             .gap(12.0)
             // The sections in the contract's order, with the guided fields
             // slotted where the old per-protocol panels sat.
@@ -1080,18 +1080,19 @@ impl ConfigForm {
         col()
             .key("config-body")
             .w_full()
-            .h_full()
+            .shrink()
             .min_h(0.0)
             // The kit pads a dialog's header and leaves its body flush. The
             // body takes the same padding, so its labels start where the
             // header's title does and not on the panel's edge.
             .px(DIALOG_BODY_PADDING)
+            .pb(DIALOG_BODY_PADDING)
             .gap(12.0)
             .child(
                 col()
                     .key("config-scroll")
                     .w_full()
-                    .grow(1.0)
+                    .shrink()
                     .min_h(0.0)
                     // Scrolled sections dissolve under the header instead of
                     // drawing a half-cut line against it. The fade is 12pt

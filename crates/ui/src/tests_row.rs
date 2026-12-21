@@ -716,6 +716,11 @@ fn the_reserve_reveals_as_paint_only() {
     let alpha_rect = keyed_under(&h.rt, "", &format!("row-{alpha}"))
         .unwrap()
         .rect;
+    // The frame after a mount lands two one-time commits, hover or no
+    // hover: the table reads its viewport's first layout, and the kit takes
+    // the columns' first widths. Let them land before the count, so the
+    // hover is all that is measured.
+    h.frame();
     let commits = h.rt.stats.commits;
 
     let (x, y) = h.rt.find(&format!("row-{alpha}")).unwrap();

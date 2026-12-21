@@ -81,7 +81,7 @@ name — the key rides in the tooltip and in Settings → Shortcuts.
 - **Honest states.** Every action stays enabled and explains itself on press.
   Empty library (`No configs yet` + `Add or import a config`) is a different
   surface from no match (`No configs match` + `Clear filters`); `N of M` is
-  always visible and reads `M of M` when nothing is filtered.
+  shown only while a filter or a search narrows the view.
 
 ## Colors
 

@@ -4011,6 +4011,199 @@ fn t11_add_dialog_paints_inside_minimum_frame() {
     );
 }
 
+/// New: the dialog takes the height its form needs, up to the window less
+/// the kit's 16 point margin on each side, instead of the kit's fixed 368.
+/// On a 720 tall window that shows Name through Credential without scrolling;
+/// at 368 the Server, Server port and Credential rows sat below the fold,
+/// and the footer's buttons sat flush on the panel's bottom edge.
+#[test]
+fn t11_the_dialog_fits_its_form_up_to_the_window() {
+    let mut h = harness();
+    h.rt.update(|app, tx| app.open_editor_for_new(EditorKind::Config, tx));
+    settle(&mut h.rt, 120);
+    let window = h.rt.window_viewport();
+    let panel = element(&h.rt, "config-dialog-dialog").rect;
+    assert!(
+        panel[1] >= 16.0 - 0.5 && panel[1] + panel[3] <= window.1 - 16.0 + 0.5,
+        "the panel sits inside the window's 16 point margin: {panel:?} in {window:?}"
+    );
+    let scroll = element(&h.rt, "config-scroll").rect;
+    for key in [
+        "config-field-server",
+        "config-field-server-port",
+        "config-field-identity",
+    ] {
+        let rect = element(&h.rt, key).rect;
+        assert!(
+            rect[1] >= scroll[1] - 0.5 && rect[1] + rect[3] <= scroll[1] + scroll[3] + 0.5,
+            "{key} is on screen without scrolling: {rect:?} in viewport {scroll:?}"
+        );
+    }
+    // The footer keeps the body's own padding from the panel's bottom edge.
+    let commit = element(&h.rt, "config-commit").rect;
+    assert!(
+        panel[1] + panel[3] - (commit[1] + commit[3]) >= 16.0 - 0.5,
+        "the footer stands 16 off the panel's bottom: commit {commit:?} panel {panel:?}"
+    );
+    // The body is still a viewport: the form is longer than the window and
+    // scrolls inside it, never out of the panel.
+    assert!(
+        scroll[1] + scroll[3] <= panel[1] + panel[3] && scroll[3] > 300.0,
+        "the scroll viewport takes the room above the footer: {scroll:?} in {panel:?}"
+    );
+    // A form-level failure stays pinned between the scroll and the footer,
+    // inside the panel, without pushing the footer past the panel's bottom.
+    h.rt.update(|app, _| {
+        app.form.commit_error = Some(crate::forms::config::FormError {
+            field: None,
+            message: "Could not start the engine.".to_owned(),
+            engine_words: Some("bind: address already in use".to_owned()),
+            revealed: false,
+        });
+    });
+    settle(&mut h.rt, 120);
+    let panel = element(&h.rt, "config-dialog-dialog").rect;
+    let failure = element(&h.rt, "config-failure").rect;
+    let footer = element(&h.rt, "add-footer").rect;
+    assert!(
+        failure[1] + failure[3] <= footer[1] + 0.5
+            && footer[1] + footer[3] <= panel[1] + panel[3] - 16.0 + 0.5,
+        "failure and footer stay pinned inside the panel: failure {failure:?} footer {footer:?} panel {panel:?}"
+    );
+}
+
+/// New: every dialog's controls sit inside the kit's 16 point inset on every
+/// side, as the shared confirm footer always did. Several bodies padded
+/// only their top: their footers sat flush on the panel's bottom edge, and
+/// the preset draft, the rule editor and the Columns sheet ran their last
+/// control to the panel's right edge.
+#[test]
+fn every_dialog_keeps_its_controls_inside_the_panels_inset() {
+    const INSET: f32 = 16.0;
+    for (name, scene, dialogs) in [
+        (
+            "config",
+            scenes::scene_config_add as fn(&mut App),
+            vec!["config-dialog-dialog"],
+        ),
+        (
+            "subscriptions",
+            scenes::scene_subscriptions,
+            vec!["subscriptions-dialog-dialog"],
+        ),
+        (
+            "presets",
+            scenes::scene_presets,
+            vec!["presets-dialog-dialog"],
+        ),
+        (
+            "preset draft",
+            scenes::scene_preset_draft,
+            vec!["preset-draft-dialog-dialog"],
+        ),
+        (
+            "rule editor",
+            scenes::scene_preset_rules,
+            vec!["rule-editor-dialog-dialog"],
+        ),
+        (
+            "attach",
+            scenes::scene_preset_attach,
+            vec!["preset-attach-dialog-dialog"],
+        ),
+        (
+            "import",
+            scenes::scene_import_preview,
+            vec!["import-dialog-dialog"],
+        ),
+        (
+            "columns",
+            scenes::scene_column_sheet,
+            vec!["columns-dialog"],
+        ),
+        (
+            "lan confirm",
+            scenes::scene_lan_confirm,
+            vec!["lan-confirm-dialog"],
+        ),
+        (
+            "quit",
+            scenes::scene_quit_confirm,
+            vec!["quit-confirm-dialog"],
+        ),
+    ] {
+        let mut rt = runtime_at((1100.0, 720.0));
+        rt.update(|app, _| scene(app));
+        settle(&mut rt, 120);
+        let elements = rt.elements();
+        for key in dialogs {
+            let panel_el = elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{name}: {key} is open"));
+            let panel = panel_el.rect;
+            let (left, right, bottom) = (panel[0], panel[0] + panel[2], panel[1] + panel[3]);
+            for e in elements.iter().filter(|e| {
+                !e.exiting
+                    && e.path.starts_with(&format!("{}/", panel_el.path))
+                    && e.role == "button"
+                    && e.key.as_deref() != Some("close")
+            }) {
+                // A control inside a scroll viewport may sit below its fold;
+                // only its sides are the panel's business.
+                let scrolled = e.path.split('/').any(|segment| segment.ends_with("scroll"));
+                let (r, b) = (e.rect[0] + e.rect[2], e.rect[1] + e.rect[3]);
+                assert!(
+                    r <= right - INSET + 0.5
+                        && e.rect[0] >= left + INSET - 0.5
+                        && (scrolled || b <= bottom - INSET + 0.5),
+                    "{name}: {} at {:?} leaves the {:?} panel's {INSET}pt inset (right {right}, bottom {bottom})",
+                    e.key.as_deref().unwrap_or(""),
+                    e.rect,
+                    panel
+                );
+            }
+        }
+    }
+}
+
+/// New: the rule editor takes the height its tab needs, up to the window
+/// less the kit's margin, as the config dialog does. At the kit's fixed 368
+/// the Domain tab's third field was below the fold.
+#[test]
+fn the_rule_editor_fits_its_tab_up_to_the_window() {
+    let mut rt = runtime_at((1100.0, 720.0));
+    rt.update(|app, _| scenes::scene_preset_rules(app));
+    settle(&mut rt, 120);
+    let window = rt.window_viewport();
+    let panel = element(&rt, "rule-editor-dialog-dialog").rect;
+    assert!(
+        panel[1] >= 16.0 - 0.5 && panel[1] + panel[3] <= window.1 - 16.0 + 0.5,
+        "the panel sits inside the window's 16 point margin: {panel:?} in {window:?}"
+    );
+    let viewport = element(&rt, "rule-draft").rect;
+    assert!(
+        viewport[3] >= 400.0,
+        "the tab's body has the window's room: {viewport:?}"
+    );
+    for key in [
+        "rule-field-domain",
+        "rule-field-domain-suffix",
+        "rule-field-domain-keyword",
+    ] {
+        let rect = element(&rt, key).rect;
+        assert!(
+            rect[1] >= viewport[1] - 0.5 && rect[1] + rect[3] <= viewport[1] + viewport[3] + 0.5,
+            "{key} is on screen without scrolling: {rect:?} in {viewport:?}"
+        );
+    }
+    let save = element(&rt, "rule-save").rect;
+    assert!(
+        panel[1] + panel[3] - (save[1] + save[3]) >= 16.0 - 0.5,
+        "the footer stands 16 off the panel's bottom: {save:?} in {panel:?}"
+    );
+}
+
 /// New: a canary secret in a row's params never reaches any surface the user
 /// can read or copy: the inspector's tree, the console, tooltips, or the
 /// clipboard after every copy verb. The redaction and the bind-only URLs are

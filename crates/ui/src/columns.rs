@@ -8,7 +8,8 @@
 //! so at rest the kit mirrors the layout exactly. The one thing the kit writes
 //! that the layout does not yet know is a width mid-drag: it offers no
 //! drag-ended hook, so [`dragged_widths`] reads that width back from the
-//! frame's poll once the drag has rested.
+//! frame's poll once the drag has rested. An unset Name takes its measured
+//! width ([`unset_name_width`]); the trailing reserve is the one flex column.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -75,14 +76,14 @@ fn text_scale(kit: &Kit) -> f32 {
     kit.ty.ui.size / BASE_UI_SIZE
 }
 
-fn name_style(kit: &Kit) -> TextStyle {
+pub(crate) fn name_style(kit: &Kit) -> TextStyle {
     // 14pt medium on a 17pt line (21pt at 125%) so name (17) + caption (13) =
     // 30pt fits the 36pt comfortable row with 3pt breathing room top and bottom.
     let lh = (17.0 * text_scale(kit) * 2.0).round() / 2.0;
     kit.ty.body_medium.lh(lh)
 }
 
-fn caption_style(kit: &Kit) -> TextStyle {
+pub(crate) fn caption_style(kit: &Kit) -> TextStyle {
     let lh = (13.0 * text_scale(kit) * 2.0).round() / 2.0;
     kit.ty.small.lh(lh)
 }
@@ -292,7 +293,11 @@ impl Fold {
     /// The caption under `row`'s name: the hidden columns' facts, then the
     /// chain's hop. A chain's `via` is not what the Protocol column shows, so
     /// it stays whatever the layout.
-    fn caption<'a>(&self, row: &'a ProxyConfig, via: Option<&'a str>) -> Option<Cow<'a, str>> {
+    pub(crate) fn caption<'a>(
+        &self,
+        row: &'a ProxyConfig,
+        via: Option<&'a str>,
+    ) -> Option<Cow<'a, str>> {
         if !self.caption {
             return None;
         }
@@ -321,7 +326,8 @@ fn nameplate(row: &ProxyConfig, kit: &'static Kit, fold: &Fold, via: Option<&str
         text(row.name.as_str())
             .key("name")
             .font(name_style(kit))
-            .color(kit.c.text_base)
+            // The name leads the row: the strong ink over the muted caption.
+            .color(kit.c.text_strong)
             .truncate()
             .shrink()
             .min_w(0.0)
@@ -453,14 +459,15 @@ pub fn keeps_actions(phase: manyproxy_core::RowPhase) -> bool {
     )
 }
 
-/// The trailing reserve column: fixed at `RESERVE_WIDTH`, empty header, not
+/// The trailing reserve column: at least `RESERVE_WIDTH`, empty header, not
 /// sortable or resizable, always last so horizontal scrolling never drags row
-/// actions off-screen.
+/// actions off-screen. It is the table's one flex column: whatever the named
+/// columns leave lands after the last of them, and its actions sit at its end.
 pub fn reserve_column() -> TableColumn {
     TableColumn::new(RESERVE, "")
-        .width(RESERVE_WIDTH)
+        .flex(1.0)
         .min(RESERVE_WIDTH)
-        .max(RESERVE_WIDTH)
+        .align(Align::End)
         .resizable(false)
 }
 
@@ -670,13 +677,43 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
 /// smallest whole point that clears it without truncation.
 pub const ENDPOINT_MIN: f32 = 134.0;
 
+/// The width `table_columns` declares for `column`: the user's, or the
+/// column's default, never under the floor the table gives it.
+pub fn declared_width(layout: &ColumnLayout, column: ColumnId) -> f32 {
+    let min = if column == ColumnId::Endpoint {
+        ENDPOINT_MIN.max(column.min_width())
+    } else {
+        column.min_width()
+    };
+    layout.width(column).max(min)
+}
+
+/// The width an unset Name column declares: its measured nameplate
+/// (`measured`, see `App::measure_name_column`), or what the `viewport` has
+/// room for beside the gutter, the other columns and the reserve, whichever
+/// is narrower; never under the floor. A table with less room than that
+/// scrolls, as it did when Name flexed up from its floor.
+pub fn unset_name_width(layout: &ColumnLayout, viewport: f32, measured: f32) -> f32 {
+    let others: f32 = ColumnId::ALL
+        .iter()
+        .filter(|column| layout.is_visible(**column) && **column != ColumnId::Name)
+        .map(|column| declared_width(layout, *column))
+        .sum();
+    let room = viewport - crate::mark::GUTTER - others - RESERVE_WIDTH;
+    measured
+        .min(room)
+        .max(ColumnId::Name.min_width())
+        .min(ColumnId::MAX_WIDTH)
+}
+
 /// The kit's columns for the visible part of `layout`, in its order.
 ///
-/// Name flexes only while the user has never dragged it: an unset width is the
-/// kit's flex column, a set one is fixed. Every column sorts, and clamps to the
-/// floor and ceiling core gives it, so a drag can never land on a width the
-/// layout would refuse. Endpoint's floor is the kit face's, not core's.
-pub fn table_columns(layout: &ColumnLayout) -> Vec<TableColumn> {
+/// Name takes `name_width` while the user has never dragged it, and its set
+/// width after; every other column is fixed. Every column sorts, and clamps
+/// to the floor and ceiling core gives it, so a drag can never land on a
+/// width the layout would refuse. Endpoint's floor is the kit face's, not
+/// core's.
+pub fn table_columns(layout: &ColumnLayout, name_width: f32) -> Vec<TableColumn> {
     layout
         .order()
         .iter()
@@ -695,9 +732,9 @@ pub fn table_columns(layout: &ColumnLayout) -> Vec<TableColumn> {
                 sized = sized.align(Align::End);
             }
             if *column == ColumnId::Name && !layout.is_custom(ColumnId::Name) {
-                sized.flex(1.0)
+                sized.width(name_width)
             } else {
-                sized.width(layout.width(*column).max(min))
+                sized.width(declared_width(layout, *column))
             }
         })
         .collect()
@@ -1011,7 +1048,7 @@ mod tests {
         layout.set_hidden(ColumnId::Protocol, false);
         layout.set_hidden(ColumnId::Upstream, false);
         layout.set_hidden(ColumnId::Traffic, false);
-        let cols = table_columns(&layout);
+        let cols = table_columns(&layout, ColumnId::Name.min_width());
         let traffic = cols
             .iter()
             .find(|c| c.id() == ColumnId::Traffic.id())
@@ -1022,12 +1059,40 @@ mod tests {
         let reserve = reserve_column();
         assert_eq!(reserve.id(), RESERVE);
         assert_eq!(reserve.title(), "");
-        assert_eq!(reserve.fixed_width(), Some(RESERVE_WIDTH));
+        // The table's one flex column: the leftover lands in it, and it is
+        // never narrower than the actions it holds.
+        assert_eq!(reserve.flex_weight(), Some(1.0));
         assert_eq!(reserve.min_width(), RESERVE_WIDTH);
-        assert_eq!(reserve.max_width(), RESERVE_WIDTH);
+        assert_eq!(reserve.alignment(), Align::End);
         assert!(!reserve.is_sortable());
         assert!(!reserve.is_resizable());
         assert_eq!(RESERVE_WIDTH, 96.0);
+    }
+
+    #[test]
+    fn an_unset_name_is_content_wide_and_never_wider_than_the_room() {
+        let mut layout = ColumnLayout::default();
+        // A 1335pt table has 805pt of room: the column is the nameplate's.
+        assert_eq!(unset_name_width(&layout, 1335.0, 320.0), 320.0);
+        // A nameplate past the ceiling is held there.
+        assert_eq!(
+            unset_name_width(&layout, 1335.0, 900.0),
+            ColumnId::MAX_WIDTH
+        );
+        // A narrow table gives Name only what is left; a table with less
+        // room than the floor keeps the floor and scrolls.
+        assert_eq!(unset_name_width(&layout, 879.0, 480.0), 449.0);
+        assert_eq!(
+            unset_name_width(&layout, 500.0, 480.0),
+            ColumnId::Name.min_width()
+        );
+        // The room counts only the visible columns.
+        layout.set_hidden(ColumnId::Group, true);
+        assert_eq!(
+            unset_name_width(&layout, 879.0, 480.0),
+            ColumnId::MAX_WIDTH,
+            "with Group hidden the whole nameplate fits"
+        );
     }
 
     #[test]
@@ -1124,7 +1189,7 @@ mod tests {
         let mut layout = ColumnLayout::default();
         layout.set_hidden(ColumnId::Protocol, false);
         layout.set_hidden(ColumnId::Traffic, false);
-        let cols = table_columns(&layout);
+        let cols = table_columns(&layout, ColumnId::Name.min_width());
 
         let render_row = |row: ProxyConfig, density: Density| {
             let scene = Scene {

@@ -166,6 +166,124 @@ fn settle(rt: &mut Runtime<App>) {
     }
 }
 
+/// The `label` and `value` texts under the field row keyed `key`, as the
+/// tree reports them.
+fn field_parts(
+    rt: &Runtime<App>,
+    key: &str,
+) -> (rune::runtime::ElementInfo, rune::runtime::ElementInfo) {
+    let row = element(rt, key);
+    let under = |part: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some(part)
+                    && e.path.starts_with(&format!("{}/", row.path))
+            })
+            .unwrap_or_else(|| panic!("{key} has a {part}"))
+    };
+    (under("label"), under("value"))
+}
+
+/// New: a field's label never runs into its value, at every text size, and
+/// the labels line up as one column. The label column used to be a fixed
+/// 76pt, which `Restore on launch` overflows at 100% and every label
+/// overflows at 150%.
+#[test]
+fn a_field_label_never_touches_its_value_at_any_text_size() {
+    for percent in [100, 150] {
+        let mut rt = runtime_at((1200.0, 800.0), true);
+        rt.update(|app, _| {
+            let _ = app.set_setting(crate::settings::Setting::TextSize(TextSize::from_percent(
+                percent,
+            )));
+            scene_inspector(app);
+        });
+        settle(&mut rt);
+        let rows: Vec<rune::runtime::ElementInfo> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("value")
+                    && e.path.contains("/inspector-one/")
+                    && (e.path.contains("/route-body/") || e.path.contains("/session-body/"))
+            })
+            .collect();
+        assert!(
+            rows.len() >= 4,
+            "the route and session fields are built: {}",
+            rows.len()
+        );
+        let label_style = rt.state.kit_now(true).ty.small;
+        let mut lefts = Vec::new();
+        for value in &rows {
+            let (label, value) = field_parts(&rt, &parent_key(&value.path));
+            let text = label.text.clone().unwrap_or_default();
+            let ink = rune::text::advance(&text, label_style);
+            assert!(
+                ink <= label.rect[2] + 0.5,
+                "{percent}% {}: {text:?} draws {ink:.1}pt in a {:.1}pt label box",
+                parent_key(&label.path),
+                label.rect[2]
+            );
+            assert!(
+                label.rect[0] + label.rect[2] + 4.0 <= value.rect[0],
+                "{percent}% {}: label {:?} runs into value {:?}",
+                parent_key(&label.path),
+                label.rect,
+                value.rect
+            );
+            lefts.push(value.rect[0]);
+        }
+        assert!(
+            lefts.windows(2).all(|pair| pair[0] == pair[1]),
+            "{percent}%: the values start on one edge: {lefts:?}"
+        );
+    }
+}
+
+/// The key of an element's parent segment in its path.
+fn parent_key(path: &str) -> String {
+    path.rsplit('/').nth(1).unwrap_or_default().to_owned()
+}
+
+/// New: with a pane open beside the table, every row stops one point short
+/// of the table's right edge, so a selected row's rim lands beside the
+/// split's 1pt hairline instead of on it, where it read as the selection
+/// bleeding into the inspector. With no pane there, the row runs to the
+/// edge as before.
+#[test]
+fn a_selected_rows_rim_leaves_the_divider_to_the_pane() {
+    let mut rt = runtime_at((1200.0, 800.0), true);
+    serving_row(&mut rt);
+    settle(&mut rt);
+    let wash = palette::tones(true).wash;
+    let rows: Vec<rune::runtime::ElementInfo> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            !e.exiting && e.role == "row" && e.key.as_deref().is_some_and(|k| k.starts_with("row-"))
+        })
+        .collect();
+    assert!(rows.len() >= 2, "rows are built");
+    assert!(
+        rows.iter().any(|e| e.fill == wash),
+        "one of them is selected: {:?}",
+        rows.iter().map(|e| e.fill).collect::<Vec<_>>()
+    );
+    let pane = element(&rt, "inspector-pane").rect;
+    for row in &rows {
+        assert!(
+            row.rect[0] + row.rect[2] <= pane[0] - 1.0 + 0.01,
+            "the row ends a hairline short of the pane: right {} vs pane left {}",
+            row.rect[0] + row.rect[2],
+            pane[0]
+        );
+    }
+}
+
 #[test]
 fn inspector_stacked_sections_replace_the_five_tabs() {
     let mut rt = runtime_at((1200.0, 800.0), true);
