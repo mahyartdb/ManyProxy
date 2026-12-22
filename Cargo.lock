@@ -1883,7 +1883,7 @@ dependencies = [
 name = "manyproxy-core"
 version = "0.2.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "getrandom 0.4.3",
  "interprocess",
