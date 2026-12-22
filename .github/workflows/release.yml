@@ -228,7 +228,7 @@ jobs:
       # crates. The action uploads nothing; the publish-amd64 job publishes
       # the file.
       - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0.24.0
+        uses: anchore/sbom-action@v0.24.4
         with:
           path: .
           format: spdx-json
@@ -580,7 +580,7 @@ jobs:
           Write-Output (Get-Content -Path "SHA256SUMS-windows-arm64.txt")
 
       - name: Generate SPDX SBOM (arm64)
-        uses: anchore/sbom-action@v0.24.0
+        uses: anchore/sbom-action@v0.24.4
         with:
           path: .
           format: spdx-json
