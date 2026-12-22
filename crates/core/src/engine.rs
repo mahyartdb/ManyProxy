@@ -4473,10 +4473,17 @@ pub struct MihomoBackend {
 impl MihomoBackend {
     pub fn new() -> Self {
         let config_path = unique_config_path("mihomo");
-        let home_dir = config_path
-            .parent()
-            .map(|parent| parent.join("mihomo-home"))
-            .unwrap_or_else(|| std::env::temp_dir().join("mihomo-home"));
+        // One home per backend, carved from the config's own unique name:
+        // mihomo keeps `cache.db` in its home and refuses a second start that
+        // shares one, and two backends creating and removing the same
+        // directory race each other into "already exists".
+        let home_dir = config_path.with_file_name(format!(
+            "{}-home",
+            config_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("mihomo")
+        ));
         Self {
             child: None,
             config_path,
@@ -5974,6 +5981,37 @@ mod tests {
     use super::*;
     use crate::secret::Secret;
     use serde_json::json;
+
+    /// Every backend gets a home of its own. With one shared home, backends
+    /// on parallel threads create and remove the same directory at once, and
+    /// Windows answers the loser with "already exists". This is the shape
+    /// the live suite runs in, one process per test, and the shape a second
+    /// engine would have.
+    #[test]
+    fn backends_on_parallel_threads_never_contend_for_one_home() {
+        assert_ne!(
+            MihomoBackend::new().home_dir,
+            MihomoBackend::new().home_dir,
+            "two backends never name one home"
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let backend = MihomoBackend::new();
+                        barrier.wait();
+                        backend.ensure_home_dir().expect("its own home creates");
+                        backend.remove_home_dir();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("no worker panics");
+        }
+    }
 
     /// The mihomo generation entry point the tests call: no presets, no rule
     /// sets, the whole active set in one document.
