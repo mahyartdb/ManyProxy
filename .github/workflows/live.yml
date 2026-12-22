@@ -107,7 +107,9 @@ jobs:
         shell: pwsh
         env:
           MANYPROXY_LIVE_CHECK: "1"
-          MANYPROXY_MIHOMO_BIN: "target\\debug\\mihomo.exe"
+          # Absolute: nextest runs each test binary from target\debug\deps, so
+          # a path relative to the workspace root resolves to nothing there.
+          MANYPROXY_MIHOMO_BIN: "${{ github.workspace }}\\target\\debug\\mihomo.exe"
         run: |
           $ErrorActionPreference = "Stop"
           # Exactly the tests the suite skips without MANYPROXY_LIVE_CHECK,
