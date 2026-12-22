@@ -1,4 +1,4 @@
-//! The SQLite store: schema, queries, DPAPI-sealed secrets and the data dir.
+//! The SQLite store: schema, queries, sealed secrets and the data dir.
 //! Belongs: every row/subscription/settings read and write plus their error types.
 //! Not here: UI state, engine processes, dialog strings.
 use crate::library::{ColumnLayout, Density, LatencyFacet};
@@ -403,7 +403,7 @@ pub fn is_auto_port(port: u16) -> bool {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub const SECRETS_AT_REST_NOTE: &str = "secrets at rest: row params DPAPI-sealed (user scope) plus user-only file permissions (0600/ACL); OS-keychain portability beyond DPAPI user scope is backlog";
+pub const SECRETS_AT_REST_NOTE: &str = "secrets at rest: row params sealed for the user on this system (DPAPI on Windows, Keychain on macOS, Secret Service on Linux) plus user-only file permissions (0600/ACL); a library file copied to another system names the one that can open it";
 
 pub fn harden_file_permissions(path: &Path) {
     #[cfg(unix)]
@@ -686,6 +686,15 @@ pub struct ConfigPatch {
     pub group: Option<String>,
     pub bind_ip: Option<String>,
     pub port: Option<String>,
+}
+
+/// One proxy row's columns as stored, for `Store::remove`.
+struct RawRemoveRow {
+    sealed_params: String,
+    sealed_synced: Option<String>,
+    protocol: String,
+    identity_key: Option<String>,
+    subscription_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3976,7 +3985,7 @@ fn map_subscription_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Subscriptio
 
         url: {
             let stored: String = row.get(2)?;
-            if stored.trim_start().starts_with(crate::secret::MARKER) {
+            if crate::secret::is_sealed(&stored) {
                 crate::secret::Secret::open(&stored).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(
                         2,
@@ -5088,7 +5097,10 @@ impl Store {
         crate::secret::Secret::new(plaintext)
             .seal()
             .map_err(|error| StoreError::Crypto {
-                message: format!("dpapi seal failed: {error}"),
+                message: format!(
+                    "{} seal failed: {error}",
+                    crate::keystore::marker_home(crate::keystore::native_marker())
+                ),
             })
     }
 
@@ -5096,8 +5108,57 @@ impl Store {
         crate::secret::Secret::open(stored)
             .map(|secret| secret.into_plaintext())
             .map_err(|error| StoreError::Crypto {
-                message: format!("dpapi open failed: {error}"),
+                message: format!(
+                    "{} open failed: {error}",
+                    crate::keystore::marker_home(crate::keystore::native_marker())
+                ),
             })
+    }
+
+    /// Best-effort removal of the keystore entry a sealed value points at.
+    /// The row that referenced it is already gone, so the secret is
+    /// unreachable even when this fails; the failure is logged, never fatal.
+    fn forget_sealed(stored: &str) {
+        crate::keystore::forget(stored);
+    }
+
+    /// What `remove` needs from a row, exactly as stored: nothing here is
+    /// unsealed, so a row this system cannot open can still be removed.
+    fn read_raw_for_remove(&self, rowid: i64) -> Result<Option<RawRemoveRow>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT params, protocol, identity_key, subscription_id, synced_params
+                 FROM proxy_configs WHERE id = ?1",
+                params![rowid],
+                |row| {
+                    Ok(RawRemoveRow {
+                        sealed_params: row.get(0)?,
+                        protocol: row.get(1)?,
+                        identity_key: row.get(2)?,
+                        subscription_id: row.get(3)?,
+                        sealed_synced: row.get(4)?,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.into()),
+            })
+    }
+
+    /// The sealed columns a row currently holds, read raw so they can be
+    /// forgotten once a transaction overwrites or deletes them.
+    fn sealed_columns_of(
+        conn: &rusqlite::Connection,
+        rowid: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let (params, synced): (String, Option<String>) = conn.query_row(
+            "SELECT params, synced_params FROM proxy_configs WHERE id = ?1",
+            params![rowid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok([Some(params), synced].into_iter().flatten().collect())
     }
 
     fn schema_error(message: String) -> StoreError {
@@ -5311,7 +5372,7 @@ impl Store {
                     )
                     .ok();
                 let url = match stored {
-                    Some(stored) if stored.trim_start().starts_with(crate::secret::MARKER) => {
+                    Some(stored) if crate::secret::is_sealed(&stored) => {
                         // A URL sealed for another user/machine must not abort
                         // schema setup: skip this tombstone's backfill (leave
                         // subscription_url NULL) instead of failing the open.
@@ -5345,7 +5406,7 @@ impl Store {
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 for (id, value) in rows {
-                    if value.starts_with(crate::secret::MARKER) {
+                    if crate::secret::is_sealed(&value) {
                         continue;
                     }
                     let sealed = Self::seal_or_fail(&value)?;
@@ -5368,7 +5429,7 @@ impl Store {
                 mapped.collect::<Result<Vec<_>, _>>()?
             };
             for (id, url) in rows {
-                if url.trim_start().starts_with(crate::secret::MARKER) {
+                if crate::secret::is_sealed(&url) {
                     continue;
                 }
                 let sealed = Self::seal_or_fail(&url)?;
@@ -5732,6 +5793,11 @@ impl Store {
         } else {
             current.identity_key.clone()
         };
+        let replaced: String = self.conn.query_row(
+            "SELECT params FROM proxy_configs WHERE id = ?1",
+            params![current.rowid()],
+            |row| row.get(0),
+        )?;
         self.conn.execute(
             "UPDATE proxy_configs
              SET name = ?1, protocol = ?2, params = ?3, grp = ?4, bind_ip = ?5, port = ?6,
@@ -5748,6 +5814,7 @@ impl Store {
                 current.rowid(),
             ],
         )?;
+        Self::forget_sealed(&replaced);
         self.get(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
@@ -5757,32 +5824,39 @@ impl Store {
             Ok(rowid) => rowid,
             Err(_) => return Ok(false),
         };
-        let current = self.get(id)?;
-
-        let owner_url: Option<String> = match &current {
-            Some(row) => match &row.subscription_id {
-                Some(sub_id) => self
-                    .get_subscription(sub_id)?
-                    .map(|s| s.url.into_plaintext()),
-                None => None,
-            },
+        // A row whose params this system cannot open (a library file copied
+        // from another OS) must still be deletable: existence and the
+        // tombstone's inputs are plain columns, never an unseal.
+        let Some(raw) = self.read_raw_for_remove(rowid)? else {
+            return Ok(false);
+        };
+        let RawRemoveRow {
+            sealed_params,
+            sealed_synced,
+            protocol,
+            identity_key,
+            subscription_id,
+        } = raw;
+        let opened = crate::secret::Secret::open(&sealed_params).ok();
+        let owner_url: Option<String> = match &subscription_id {
+            Some(sub_id) => self
+                .get_subscription(sub_id)?
+                .map(|s| s.url.into_plaintext()),
             None => None,
         };
         let tx = self.conn.transaction()?;
         let removed = tx.execute("DELETE FROM proxy_configs WHERE id = ?1", params![rowid])?;
         if removed > 0 {
-            if let Some(row) = current {
-                let key = row
-                    .identity_key
-                    .unwrap_or_else(|| widened_identity(&row.protocol, &row.params));
-                if let Some(subscription_id) = row.subscription_id {
+            if let Some(params) = opened {
+                let key = identity_key.unwrap_or_else(|| widened_identity(&protocol, &params));
+                if let Some(subscription_id) = subscription_id {
                     // shortcut: the tombstone's url stays a plaintext column —
                     // it is an equality key and DPAPI seals are not
                     // deterministic, so matching would mean opening every row.
                     // Upgrade when a sealed column plus a migration is worth the
                     // cost, or when the url becomes a token-bearing secret.
-                    let core = rotation_core_from_identity_key(&key)
-                        .or_else(|| rotation_core(&row.params));
+                    let core =
+                        rotation_core_from_identity_key(&key).or_else(|| rotation_core(&params));
                     tx.execute(
                         "INSERT OR IGNORE INTO subscription_tombstones
                            (subscription_id, identity_key, subscription_url, rotation_core)
@@ -5802,6 +5876,12 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if removed > 0 {
+            Self::forget_sealed(&sealed_params);
+            if let Some(synced) = sealed_synced {
+                Self::forget_sealed(&synced);
+            }
+        }
         Ok(removed > 0)
     }
 
@@ -6785,11 +6865,17 @@ impl Store {
         let label = Self::validated_subscription_label(label)?;
         let url = Self::validated_subscription_url(url)?;
         let group = defaulted(group, DEFAULT_GROUP);
+        let replaced: String = self.conn.query_row(
+            "SELECT url FROM subscriptions WHERE id = ?1",
+            params![rowid],
+            |row| row.get(0),
+        )?;
         let sealed_url = Self::seal_or_fail(&url)?;
         self.conn.execute(
             "UPDATE subscriptions SET label = ?1, url = ?2, grp = ?3 WHERE id = ?4",
             params![label, sealed_url, group, rowid],
         )?;
+        Self::forget_sealed(&replaced);
         self.get_subscription(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
@@ -6943,6 +7029,21 @@ impl Store {
         if exists == 0 {
             return Ok(false);
         }
+        // The url is read raw, never unsealed: this call drops it, so a value
+        // this system cannot open must not stop the removal.
+        let sealed_url: String = self.conn.query_row(
+            "SELECT url FROM subscriptions WHERE id = ?1",
+            params![rowid],
+            |row| row.get(0),
+        )?;
+        let member_synced: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT synced_params FROM proxy_configs
+                 WHERE subscription_id = ?1 AND synced_params IS NOT NULL",
+            )?;
+            let listed = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+            listed.collect::<Result<Vec<_>, _>>()?
+        };
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE proxy_configs
@@ -6954,6 +7055,12 @@ impl Store {
 
         let removed = tx.execute("DELETE FROM subscriptions WHERE id = ?1", params![rowid])?;
         tx.commit()?;
+        if removed > 0 {
+            Self::forget_sealed(&sealed_url);
+            for synced in member_synced {
+                Self::forget_sealed(&synced);
+            }
+        }
         Ok(removed > 0)
     }
 
@@ -7406,6 +7513,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
+        let mut replaced: Vec<String> = Vec::new();
         for op in ops {
             match op {
                 Op::Insert { key, config, port } => {
@@ -7437,6 +7545,7 @@ impl Store {
                     let rowid: i64 = id.parse().map_err(|_| {
                         StoreError::Invalid(vec![FieldError::new("id", "bad config id")])
                     })?;
+                    replaced.extend(Self::sealed_columns_of(&tx, rowid)?);
 
                     let sealed = Self::seal_or_fail(&params)?;
                     tx.execute(
@@ -7460,6 +7569,7 @@ impl Store {
                     let rowid: i64 = id.parse().map_err(|_| {
                         StoreError::Invalid(vec![FieldError::new("id", "bad config id")])
                     })?;
+                    replaced.extend(Self::sealed_columns_of(&tx, rowid)?);
 
                     let sealed = Self::seal_or_fail(&params)?;
                     tx.execute(
@@ -7482,6 +7592,7 @@ impl Store {
                     let rowid: i64 = id.parse().map_err(|_| {
                         StoreError::Invalid(vec![FieldError::new("id", "bad config id")])
                     })?;
+                    replaced.extend(Self::sealed_columns_of(&tx, rowid)?);
                     tx.execute("DELETE FROM proxy_configs WHERE id = ?1", params![rowid])?;
 
                     tx.execute(
@@ -7559,6 +7670,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        for sealed in replaced {
+            Self::forget_sealed(&sealed);
+        }
         Ok(outcome)
     }
 
@@ -8233,7 +8347,7 @@ impl Store {
 
         let mut sealed_sub_urls: Vec<String> = Vec::with_capacity(sub_rows.len());
         for sub in &sub_rows {
-            if sub.url.trim_start().starts_with(crate::secret::MARKER) {
+            if crate::secret::is_sealed(&sub.url) {
                 Self::unseal_or_fail(&sub.url).map_err(|error| {
                     let what = if sub.label.trim().is_empty() {
                         format!("subscription {}", sub.id)
@@ -8248,6 +8362,21 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
+        let wiped: Vec<String> = {
+            let mut out = Vec::new();
+            for sql in [
+                "SELECT params FROM proxy_configs WHERE params IS NOT NULL",
+                "SELECT synced_params FROM proxy_configs WHERE synced_params IS NOT NULL",
+                "SELECT url FROM subscriptions",
+            ] {
+                let mut stmt = tx.prepare(sql)?;
+                let listed = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                for value in listed {
+                    out.push(value?);
+                }
+            }
+            out
+        };
 
         tx.execute("DELETE FROM proxy_configs", [])?;
         tx.execute("DELETE FROM subscriptions", [])?;
@@ -8374,6 +8503,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        for sealed in wiped {
+            Self::forget_sealed(&sealed);
+        }
         Ok(RestoreOutcome {
             configs: sealed_rows.len(),
             subscriptions: sub_rows.len(),
@@ -10240,7 +10372,7 @@ mod tests {
             )
             .expect("stored url reads");
         assert!(
-            stored.trim_start().starts_with(crate::secret::MARKER),
+            crate::secret::is_sealed(&stored),
             "v6 stores the url sealed"
         );
 
@@ -10734,6 +10866,256 @@ mod tests {
         store
             .add_subscription("Nightly", "https://example.com/sub.txt", group, true)
             .expect("add subscription works")
+    }
+
+    /// A sealed value shaped for a keystore this machine does not have, so
+    /// the real deletion is a no-op here and the recorder sees the raw value.
+    fn foreign_sealed(tag: &str) -> String {
+        use base64::Engine as _;
+        format!(
+            "keychain1:{}",
+            base64::engine::general_purpose::STANDARD.encode(format!("tag-{tag}"))
+        )
+    }
+
+    fn raw_column(store: &Store, column: &str, id: &str) -> String {
+        store
+            .conn
+            .query_row(
+                &format!("SELECT {column} FROM proxy_configs WHERE id = ?1"),
+                params![id.parse::<i64>().expect("id parses")],
+                |row| row.get(0),
+            )
+            .expect("raw column reads")
+    }
+
+    #[test]
+    fn removing_a_row_forgets_its_sealed_params_and_synced_baseline() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let row = store.add(valid_input("A")).expect("add works");
+        let params = raw_column(&store, "params", &row.id);
+        assert!(crate::secret::is_sealed(&params), "sealed natively");
+        let synced = foreign_sealed("synced");
+        store
+            .conn
+            .execute(
+                "UPDATE proxy_configs SET synced_params = ?1 WHERE id = ?2",
+                params![synced, row.rowid()],
+            )
+            .expect("sealed baseline plants");
+
+        let (removed, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.remove(&row.id).expect("remove works")
+        });
+        assert!(removed, "the row is gone");
+        assert_eq!(
+            forgotten,
+            vec![params, synced],
+            "both sealed columns of the row are forgotten, raw"
+        );
+        assert!(store.list().expect("list works").is_empty());
+    }
+
+    #[test]
+    fn a_row_this_system_cannot_open_is_still_deletable() {
+        // A library file copied from another OS: the row cannot be read, but
+        // the user must be able to remove it, the same rule remove_subscription
+        // already has for a corrupt URL.
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let params = foreign_sealed("copied-from-macos");
+        store
+            .conn
+            .execute(
+                "INSERT INTO proxy_configs (name, protocol, params, grp, enabled, bind_ip, port)
+                 VALUES ('Foreign','vless',?1,'default',0,'127.0.0.1',10899)",
+                params![params],
+            )
+            .expect("foreign row plants");
+        let id = store.conn.last_insert_rowid().to_string();
+        assert!(
+            store.get(&id).is_err(),
+            "the row does not open here, so this is the hard case"
+        );
+        let (removed, forgotten) =
+            crate::keystore::record_deletes_for_test(|| store.remove(&id).expect("remove works"));
+        assert!(removed, "the row is gone");
+        assert_eq!(
+            forgotten,
+            vec![params],
+            "its sealed value is handed to forget (a no-op here)"
+        );
+        assert!(store.list().expect("list works").is_empty());
+    }
+
+    #[test]
+    fn removing_a_row_with_plaintext_params_forgets_nothing() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let row = store.add(valid_input("A")).expect("add works");
+        let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.remove(&row.id).expect("remove works")
+        });
+        // A dpapi1: row is sealed, but it carries its own blob: nothing to forget.
+        for value in &forgotten {
+            assert!(
+                crate::secret::is_sealed(value),
+                "only sealed values reach forget: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn updating_a_row_forgets_the_params_it_replaces() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let row = store.add(valid_input("A")).expect("add works");
+        let params = raw_column(&store, "params", &row.id);
+        assert!(
+            crate::secret::is_sealed(&params),
+            "the row is sealed natively"
+        );
+        let patch = ConfigPatch {
+            name: Some("B".to_string()),
+            ..Default::default()
+        };
+        let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.update(&row.id, patch).expect("update works")
+        });
+        assert_eq!(
+            forgotten,
+            vec![params.clone()],
+            "the replaced params are forgotten"
+        );
+        assert_ne!(
+            raw_column(&store, "params", &row.id),
+            params,
+            "the row holds new params"
+        );
+    }
+
+    #[test]
+    fn removing_a_subscription_forgets_its_sealed_url() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "default");
+        let url = foreign_sealed("sub-url");
+        store
+            .conn
+            .execute(
+                "UPDATE subscriptions SET url = ?1 WHERE id = ?2",
+                params![url, sub.id.parse::<i64>().expect("id parses")],
+            )
+            .expect("sealed url plants");
+        let (removed, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.remove_subscription(&sub.id).expect("remove works")
+        });
+        assert!(removed);
+        assert_eq!(forgotten, vec![url], "the subscription's url is forgotten");
+    }
+
+    #[test]
+    fn updating_a_subscription_forgets_the_url_it_replaces() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "default");
+        let url: String = store
+            .conn
+            .query_row(
+                "SELECT url FROM subscriptions WHERE id = ?1",
+                params![sub.id.parse::<i64>().expect("id parses")],
+                |row| row.get(0),
+            )
+            .expect("raw url reads");
+        assert!(crate::secret::is_sealed(&url), "sealed natively");
+        let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store
+                .update_subscription(&sub.id, "Nightly", "https://example.com/new.txt", "default")
+                .expect("update works")
+        });
+        assert_eq!(
+            forgotten,
+            vec![url.clone()],
+            "the replaced url is forgotten"
+        );
+        assert_eq!(
+            store
+                .get_subscription(&sub.id)
+                .expect("sub reads")
+                .expect("sub kept")
+                .url,
+            "https://example.com/new.txt"
+        );
+    }
+
+    #[test]
+    fn refresh_forgets_the_rows_it_replaces_or_deletes() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "default");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("first refresh works");
+        let rows = store.list().expect("list works");
+        assert_eq!(rows.len(), 2, "two rows land");
+        let one = rows
+            .iter()
+            .find(|row| row.name == "one")
+            .expect("row one landed");
+        let two = rows
+            .iter()
+            .find(|row| row.name == "two")
+            .expect("row two landed");
+        let one_params = raw_column(&store, "params", &one.id);
+        let one_synced = raw_column(&store, "synced_params", &one.id);
+        let two_params = raw_column(&store, "params", &two.id);
+        let two_synced = raw_column(&store, "synced_params", &two.id);
+
+        // The new body keeps "one" with a different endpoint (an upstream
+        // update) and drops "two" (a delete).
+        let body = format!("vless://{SUB_UUID}@moved.example.com:443#one");
+        let (outcome, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store
+                .refresh_with_body(&sub.id, &body, 200)
+                .expect("second refresh works")
+        });
+        assert_eq!(outcome.updated, 1, "one row was updated upstream");
+        assert_eq!(outcome.removed, 1, "one row was removed");
+        let mut forgotten = forgotten;
+        forgotten.sort();
+        let mut expected = vec![one_params, one_synced, two_params, two_synced];
+        expected.sort();
+        assert_eq!(
+            forgotten, expected,
+            "every replaced or deleted sealed column is forgotten"
+        );
+    }
+
+    #[test]
+    fn restore_forgets_every_sealed_value_it_wipes() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "default");
+        let row = store.add(valid_input("A")).expect("add works");
+        let params = foreign_sealed("wipe-params");
+        let url = foreign_sealed("wipe-url");
+        store
+            .conn
+            .execute(
+                "UPDATE proxy_configs SET params = ?1 WHERE id = ?2",
+                params![params, row.rowid()],
+            )
+            .expect("sealed params plants");
+        store
+            .conn
+            .execute(
+                "UPDATE subscriptions SET url = ?1 WHERE id = ?2",
+                params![url, sub.id.parse::<i64>().expect("id parses")],
+            )
+            .expect("sealed url plants");
+        let payload = r#"{"outbounds":[],"library":[],"subscriptions":[],"tombstones":[],"route_presets":[],"meta":{}}"#;
+        let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.restore_library_json(payload).expect("restore works")
+        });
+        let mut forgotten = forgotten;
+        forgotten.sort();
+        let mut expected = vec![params, url];
+        expected.sort();
+        assert_eq!(forgotten, expected, "the wipe forgets what it wipes");
+        assert!(store.list().expect("list works").is_empty());
     }
 
     #[test]
@@ -13600,8 +13982,11 @@ mod tests {
         let _ = std::fs::remove_file(PathBuf::from(format!("{}-wal", path.display())));
         let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", path.display())));
         assert!(
-            SECRETS_AT_REST_NOTE.contains("keychain") && SECRETS_AT_REST_NOTE.contains("DPAPI"),
-            "backlog recorded, got {SECRETS_AT_REST_NOTE}"
+            SECRETS_AT_REST_NOTE.contains("Keychain")
+                && SECRETS_AT_REST_NOTE.contains("DPAPI")
+                && SECRETS_AT_REST_NOTE.contains("Secret Service")
+                && !SECRETS_AT_REST_NOTE.contains("backlog"),
+            "every system's keystore is named and none is backlog, got {SECRETS_AT_REST_NOTE}"
         );
 
         let probe =

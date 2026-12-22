@@ -10,6 +10,7 @@ pub mod engine;
 pub mod health;
 pub mod import;
 pub mod import_flow;
+pub mod keystore;
 pub mod library;
 pub mod models;
 pub mod preset;
