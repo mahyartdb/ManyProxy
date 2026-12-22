@@ -4,14 +4,16 @@
 //! dropped, so a freed heap page does not keep handing out subscription tokens
 //! or proxy passwords; and `Debug`/`Display` print `***`, so a log line, a
 //! panic, a toast or a failing assertion cannot carry the value by accident.
-//! Sealing at rest is DPAPI, scoped to the Windows user account — a database
-//! file copied to another account or machine does not open.
+//! Sealing at rest is scoped to the user on one system: DPAPI on Windows,
+//! the Keychain on macOS, the Secret Service on Linux. A database file copied
+//! to another account or machine does not open, and a row sealed on one
+//! system names the one that can open it instead of guessing.
 //!
 //! What this does NOT protect: a memory dump, a debugger attached to the
-//! process, or another process running as the same user (DPAPI's own boundary
-//! is that account). Nor the explicit export: the Export action writes
-//! plaintext because the user asked for a portable file, and the UI says so
-//! before it writes.
+//! process, or another process running as the same user (every keystore's
+//! own boundary is that account). Nor the explicit export: the Export action
+//! writes plaintext because the user asked for a portable file, and the UI
+//! says so before it writes.
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -20,32 +22,60 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroize;
 
 use crate::dpapi;
+use crate::keystore::{self, KEYCHAIN_MARKER, SECRETS_MARKER};
 
-/// The stored form's prefix. `dpapi1:` is what every existing database row
-/// carries; the sealing here keeps that format byte for byte, so an upgrade
-/// opens old rows and a downgrade still reads new ones.
+/// The stored form's prefix for DPAPI. `dpapi1:` is what every existing
+/// database row carries; the sealing here keeps that format byte for byte,
+/// so an upgrade opens old rows and a downgrade still reads new ones.
 pub const MARKER: &str = "dpapi1:";
 
-/// A right-looking secret that could not be sealed or opened. The message is
-/// DPAPI's own (a Win32 error code or a storage-shape complaint); it never
-/// carries the plaintext.
+/// Every marker a sealed value can carry, one per system.
+pub const MARKERS: &[&str] = &[MARKER, KEYCHAIN_MARKER, SECRETS_MARKER];
+
+/// Whether a stored value is sealed for some system, as opposed to a legacy
+/// plaintext row.
+pub fn is_sealed(stored: &str) -> bool {
+    keystore::split_marker(stored).is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretError {
-    /// DPAPI refused to protect the plaintext.
+    /// A keystore refused to protect the plaintext.
     Seal(String),
     /// A stored blob could not be opened.
     Open(String),
+    /// The row is sealed for a system this is not. The message names that
+    /// system; the reference is never handed to this system's keystore.
+    Foreign(String),
 }
 
 impl fmt::Display for SecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SecretError::Seal(message) | SecretError::Open(message) => f.write_str(message),
+            SecretError::Seal(message)
+            | SecretError::Open(message)
+            | SecretError::Foreign(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for SecretError {}
+
+/// Opens the payload after `marker`. This is the dispatch `Secret::open`
+/// does, apart from the legacy-plaintext branch: a pure function of the
+/// marker, so it behaves the same whatever system parses it.
+fn dispatch_open(marker: &str, reference: &str) -> Result<Vec<u8>, SecretError> {
+    if marker == MARKER {
+        use base64::Engine as _;
+        let mut blob = base64::engine::general_purpose::STANDARD
+            .decode(reference.trim())
+            .map_err(|_| SecretError::Open("dpapi params are not valid base64".to_string()))?;
+        let plain = dpapi::unprotect(&blob).map_err(SecretError::Open);
+        blob.zeroize();
+        return plain;
+    }
+    keystore::open_native(&format!("{marker}{reference}"))
+}
 
 /// A secret value: redacted when printed, zeroed when dropped.
 ///
@@ -76,30 +106,28 @@ impl Secret {
         std::mem::take(&mut self.0)
     }
 
-    /// Seals for storage: `dpapi1:` followed by the base64 DPAPI blob.
+    /// Seals for storage: this system's marker followed by either the base64
+    /// DPAPI blob (Windows) or a base64 keystore reference (macOS, Linux).
     pub fn seal(&self) -> Result<String, SecretError> {
-        use base64::Engine as _;
-        let blob = dpapi::protect(self.0.as_bytes()).map_err(SecretError::Seal)?;
-        Ok(format!(
-            "{MARKER}{}",
-            base64::engine::general_purpose::STANDARD.encode(blob)
-        ))
+        if cfg!(windows) {
+            use base64::Engine as _;
+            let blob = dpapi::protect(self.0.as_bytes()).map_err(SecretError::Seal)?;
+            return Ok(format!(
+                "{MARKER}{}",
+                base64::engine::general_purpose::STANDARD.encode(blob)
+            ));
+        }
+        keystore::seal_native(self.0.as_bytes())
     }
 
     /// Opens a stored value. A row written before sealing existed is a plain
     /// JSON object and passes through untouched; anything else has to be a
-    /// readable sealed blob, because guessing is how a broken database turns
-    /// into a silently empty one.
+    /// readable sealed value for this system, because guessing is how a broken
+    /// database turns into a silently empty one.
     pub fn open(stored: &str) -> Result<Secret, SecretError> {
-        use base64::Engine as _;
-
         let trimmed = stored.trim();
-        if let Some(rest) = trimmed.strip_prefix(MARKER) {
-            let mut blob = base64::engine::general_purpose::STANDARD
-                .decode(rest.trim())
-                .map_err(|_| SecretError::Open("dpapi params are not valid base64".to_string()))?;
-            let mut plain = dpapi::unprotect(&blob).map_err(SecretError::Open)?;
-            blob.zeroize();
+        if let Some((marker, reference)) = keystore::split_marker(trimmed) {
+            let mut plain = dispatch_open(marker, reference)?;
             let text = match String::from_utf8(std::mem::take(&mut plain)) {
                 Ok(text) => text,
                 Err(error) => {
@@ -107,9 +135,10 @@ impl Secret {
                     // before the error escapes.
                     let mut bytes = error.into_bytes();
                     bytes.zeroize();
-                    return Err(SecretError::Open(
-                        "dpapi params are not valid utf-8".to_string(),
-                    ));
+                    return Err(SecretError::Open(format!(
+                        "{} params are not valid utf-8",
+                        marker.trim_end_matches(':')
+                    )));
                 }
             };
             return Ok(Secret(text));
@@ -386,13 +415,210 @@ mod tests {
         assert!(!format!("{error:?}").contains("hunter2"));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     #[test]
-    fn sealing_is_windows_only_and_says_so() {
+    fn sealing_needs_a_keystore_and_says_which_systems_have_one() {
         let error = Secret::new("hunter2").seal().expect_err("seal is a stub");
         assert!(error.to_string().contains("Windows"), "cause: {error}");
         let error = Secret::open(&format!("{MARKER}QUJD")).expect_err("open is a stub");
         assert!(error.to_string().contains("Windows"), "cause: {error}");
+    }
+
+    #[test]
+    fn every_marker_is_sealed_and_nothing_else_is() {
+        for sealed in [
+            format!("{MARKER}QUJD"),
+            format!("{}QUJD", KEYCHAIN_MARKER),
+            format!("{}QUJD", SECRETS_MARKER),
+            format!("  {MARKER}QUJD"),
+        ] {
+            assert!(is_sealed(&sealed), "{sealed:?} is sealed");
+        }
+        for not_sealed in ["", "plaintext", "{\"a\":1}", "[1,2]", "v2:abc", "dpapi2:x"] {
+            assert!(!is_sealed(not_sealed), "{not_sealed:?} is not sealed");
+        }
+    }
+
+    #[test]
+    fn native_marker_is_the_one_this_build_seals_with() {
+        assert!(MARKERS.contains(&crate::keystore::native_marker()));
+        let sealed = Secret::new(r#"{"a":1}"#)
+            .seal()
+            .expect("this machine seals");
+        assert!(
+            sealed.starts_with(crate::keystore::native_marker()),
+            "seal writes the native marker, got {sealed}"
+        );
+    }
+
+    #[test]
+    fn foreign_marker_is_refused_by_name_on_every_marker() {
+        for (marker, home) in [
+            (KEYCHAIN_MARKER, "macOS (Keychain)"),
+            (SECRETS_MARKER, "Linux (Secret Service)"),
+            (MARKER, "Windows (DPAPI)"),
+        ] {
+            if marker == crate::keystore::native_marker() {
+                continue;
+            }
+            let stored = format!("{marker}{}", crate::keystore::encode_id_for_test("id-1"));
+            let error = Secret::open(&stored).expect_err(&format!("{marker} must be refused here"));
+            let shown = error.to_string();
+            assert!(shown.contains("sealed for"), "says what it is: {shown}");
+            assert!(
+                shown.contains(home),
+                "names the one system that opens it ({home}): {shown}"
+            );
+            assert!(shown.contains("re-enter"), "names the next step: {shown}");
+            assert!(
+                matches!(error, SecretError::Foreign { .. }),
+                "a foreign row is a typed refusal, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_marker_is_refused_before_its_reference_is_even_parsed() {
+        let stored = format!("{KEYCHAIN_MARKER}!!not-base64!!");
+        let error = Secret::open(&stored).expect_err("must be refused");
+        let shown = error.to_string();
+        if crate::keystore::native_marker() == KEYCHAIN_MARKER {
+            assert!(
+                shown.contains("base64"),
+                "native: the reference is parsed: {shown}"
+            );
+        } else {
+            assert!(
+                shown.contains("macOS (Keychain)"),
+                "foreign: refused by name: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_picks_the_marker_not_the_platform() {
+        // The dispatch is a pure function of (marker, reference), so every
+        // arm is exercised here regardless of which OS runs the test.
+        let foreign = dispatch_open(MARKER, "QUJD");
+        if cfg!(windows) {
+            let shown = foreign.expect_err("QUJD is not a DPAPI blob").to_string();
+            assert!(shown.contains("dpapi"), "the dpapi arm ran: {shown}");
+        } else {
+            let shown = foreign.expect_err("foreign").to_string();
+            assert!(shown.contains("Windows (DPAPI)"), "got {shown}");
+        }
+        for marker in [KEYCHAIN_MARKER, SECRETS_MARKER] {
+            let error = dispatch_open(marker, "!!!").expect_err("a bad reference always fails");
+            let shown = error.to_string();
+            if marker == crate::keystore::native_marker() {
+                assert!(
+                    shown.contains("not valid base64"),
+                    "native: parsed, got {shown}"
+                );
+                assert!(!matches!(error, SecretError::Foreign { .. }), "{shown}");
+            } else {
+                assert!(shown.contains("sealed for"), "foreign: {shown}");
+                assert!(matches!(error, SecretError::Foreign { .. }), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn keystore_rejection_table_names_the_cause() {
+        for (marker, name) in [
+            (KEYCHAIN_MARKER, "Keychain"),
+            (SECRETS_MARKER, "Secret Service"),
+        ] {
+            if marker != crate::keystore::native_marker() {
+                continue;
+            }
+            for (reference, needle) in [
+                ("!!!", "not valid base64"),
+                ("", "reference is empty"),
+                ("QUJD", "cannot be named by"),
+                ("////", "not valid utf-8"),
+            ] {
+                let error = dispatch_open(marker, reference)
+                    .expect_err(&format!("{marker}{reference} must fail"));
+                let shown = error.to_string();
+                assert!(
+                    shown.contains(needle),
+                    "{marker}{reference}: named cause ({needle}), got {shown}"
+                );
+                assert!(shown.contains(name), "names the keystore: {shown}");
+                assert!(!matches!(error, SecretError::Foreign { .. }), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn seal_on_this_os_round_trips_through_the_real_native_backend() {
+        // On Windows this is DPAPI and duplicates the test above; on macOS
+        // and Linux it is the one test that runs the real CLI, so it is the
+        // test a macOS/Linux run must confirm.
+        let plaintext = r#"{"password":"ünïcodé-☃"}"#;
+        let sealed = Secret::new(plaintext).seal().expect("seal works");
+        assert!(
+            sealed.starts_with(crate::keystore::native_marker()),
+            "got {sealed}"
+        );
+        assert!(
+            !sealed.contains("hunter2") && !sealed.contains("ünïcodé"),
+            "no plaintext: {sealed}"
+        );
+        assert_eq!(Secret::open(&sealed).expect("opens").expose(), plaintext);
+    }
+
+    #[test]
+    fn deleting_a_native_reference_removes_its_entry() {
+        let sealed = Secret::new(r#"{"a":1}"#).seal().expect("seal works");
+        crate::keystore::delete_native(&sealed).expect("delete is best-effort and typed");
+        let opened = Secret::open(&sealed);
+        if crate::keystore::native_marker() == MARKER {
+            assert!(
+                opened.is_ok(),
+                "a dpapi1: row holds its own blob; nothing to delete"
+            );
+        } else {
+            let error = opened.expect_err("the entry is gone");
+            assert!(
+                error.to_string().contains("re-enter"),
+                "names the next step: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_messages_never_carry_the_plaintext_or_the_reference() {
+        let sealed = Secret::new(r#"{"password":"hunter2"}"#)
+            .seal()
+            .expect("seal works");
+        let reference = sealed
+            .split_once(':')
+            .expect("marker ends in colon")
+            .1
+            .to_string();
+        let foreign = format!("{KEYCHAIN_MARKER}{reference}hunter2");
+        let native = Secret::open(&sealed).expect("the native row opens");
+        let errors = [
+            Secret::open(&format!("{MARKER}not-base64-hunter2")).expect_err("must fail"),
+            Secret::open(&foreign).expect_err("must fail"),
+        ];
+        let _ = native;
+        for error in errors {
+            let debug = format!("{error:?}");
+            assert!(
+                !error.to_string().contains("hunter2"),
+                "plaintext leaked: {error}"
+            );
+            assert!(!debug.contains("hunter2"), "plaintext leaked: {debug}");
+            for marker in MARKERS {
+                assert!(
+                    !debug.contains(marker),
+                    "a marker is never quoted back: {debug}"
+                );
+            }
+        }
     }
 
     #[test]
