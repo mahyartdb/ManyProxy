@@ -41,7 +41,7 @@ Ratified never-builds. Do not ticket them, do not build them, and do not present
 - QR screen scan. The typed refusal stays.
 - Per-app process dashboard. The stock clash API has no process attribution, and faking it is banned.
 - Installers. ZIP only.
-- Scheduler-task autostart. HKCU Run stays the only autostart.
+- Scheduler-task autostart. HKCU Run is the only autostart mechanism this product will use; no build has shipped one since the previous interface was removed, so treat autostart as unbuilt until it lands through that door.
 - System proxy, TUN, DNS hijack, and insecure fake-IP machinery.
 - Geo-asset auto-download.
 - WARP cloud registration.
@@ -72,5 +72,5 @@ Name and window title: ManyProxy (single branding seam, `APP_TITLE`). Voice: hon
 1. Local-only, always — if a feature needs system mutation, elevation, or a driver, it does not ship.
 2. Honest state over silent action — confirms name affected rows, failures list per item, toasts never claim clean sweeps.
 3. Nothing acquired silently — binaries are placed by the user, never downloaded; updates never replace executables behind the user's back.
-4. Secrets stay sealed — DPAPI at rest, redacted URLs and logs, clipboard carries binds and ports, never credentials.
+4. Secrets stay sealed — the platform's own store at rest (Windows DPAPI in the shipped build), redacted URLs and logs, clipboard carries binds and ports, never credentials.
 5. Density serves the task — this is an Operate tool; scanability, consistent affordances, and keyboard-visible shortcuts outrank expression.

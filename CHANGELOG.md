@@ -48,6 +48,9 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - A config's name leads its row in the strong ink over its muted second line, and the first-run card has the same quiet fill as the Settings cards instead of an accent bar.
 - Dependency vulnerabilities are fixed and gated by `cargo-audit`/`cargo-deny`, the test suite runs under `cargo-nextest`, and release artifacts now carry signed provenance/SBOM attestations produced by least-privilege jobs with committed engine digests.
 - The library now builds against the same version of the Windows API bindings as the engine's dependencies, so a dependency update can no longer leave the two out of step.
+- A config whose stored secret this system cannot open, such as one from a library file copied from another computer, can be deleted. It could not be, so the only way rid of it was the whole library.
+- The bundled SQLite moves to 3.54.1 with its Rust binding, and five other dependencies take a patch or minor update. A library written by the previous version opens, reads and writes under the new one.
+- Every push now measures whether the workspace compiles on Linux and macOS, package by package. It measures and does not gate: no build of the app exists for either system yet.
 
 ### Fixed
 
@@ -64,6 +67,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - `Clear test results` sits at the right edge under the test URL, where `Change` does, instead of floating mid-panel.
 - The command palette opens under its own button, ending at the button's right edge; it ran to the window's edge and lost its border there.
 - A selected row's highlight no longer paints over the divider beside the inspector or the nav.
+- The README and the packaging page no longer say the app registers an autostart entry. No build has shipped one since the previous interface was removed.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects

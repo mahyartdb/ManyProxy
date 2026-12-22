@@ -80,8 +80,8 @@ This build's UI writes no export file; the store's export path stays as an
 internal seam.
 
 Because the data lives inside the portable folder, uninstalling is deleting
-the folder. The only state outside it is the opt-in `HKCU\...\Run` autostart
-entry. There are no services, drivers, or system proxy, DNS or route writes.
+the folder. This build writes no registry state. There are no services,
+drivers, or system proxy, DNS or route writes.
 
 ## 5. Release checklist
 

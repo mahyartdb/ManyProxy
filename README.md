@@ -61,10 +61,11 @@ Everything the app writes lives in `data\` **beside `manyproxy.exe`**:
 
 Secrets at rest are sealed with Windows DPAPI (user scope, `dpapi1:` prefix),
 and logs, URLs and labels are redacted. **Copy URLs** puts the bind and port on
-the clipboard, never a credential.
+the clipboard, never a credential. A library file is sealed for the user
+account and the system that sealed it: copied elsewhere, it does not open.
 
 **Uninstall = delete the folder.** There is no installer, no uninstaller, and no
-registry state beyond the opt-in HKCU Run autostart entry. Data outside the app
+registry state. Data outside the app
 folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
 `MANYPROXY_LOGS` environment variables override the paths above for testing.
 
