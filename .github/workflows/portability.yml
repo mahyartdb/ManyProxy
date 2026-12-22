@@ -1,0 +1,139 @@
+name: portability
+
+# Measures, never gates: the workspace has never been built on Linux or macOS, so
+# the first runs are expected to be RED until the platform work lands. A red here
+# is a measurement, not flakiness. Each package is checked on its own so one
+# broken crate cannot hide the next; the summary lists every crate that broke and
+# the job then fails, so the run is red exactly when the workspace does not check.
+on:
+  push:
+    branches: [master, integration]
+  pull_request:
+    branches: [master, integration]
+  workflow_dispatch:
+
+concurrency:
+  group: portability-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  # Same CI-only cargo settings as ci.yml: `cargo check` writes no binaries and
+  # never reads debug info, so incremental state and PDBs would only bloat the
+  # cache. Neither changes what a check proves.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Rune's own build-time list (crates/rune/README.md, "Depending on Rune",
+      # at the pinned rev): `libxkbcommon` (layer-shell and overlays) and
+      # `libwayland-client` (wayland-backend's `client_system`) are linked, not
+      # dlopened, and the x11 feature on Rune's `xkbcommon` links
+      # `libxkbcommon-x11` too. That README's runtime list (`libxkbcommon-x11-0`,
+      # `mesa-vulkan-drivers`) is for launching a window, which a check never
+      # does. `pkg-config`, `libfreetype6-dev` and `libfontconfig1-dev` are what
+      # Rune's own vendored text/wayland crates install in their CI: a check
+      # still runs every `build.rs`, and the font stack's does look for
+      # fontconfig. The rest is for this workspace's own C: rusqlite's bundled
+      # SQLite (a C compiler) and aws-lc-sys under ureq's rustls (cmake).
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libfreetype6-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: portability-${{ runner.os }}
+
+      # Logs go to files, not only the console: the summary below counts `error`
+      # lines per file, and the artifact keeps the full text of every check. The
+      # exit status goes to a file too, because a check that fails without an
+      # `error` line (a killed cargo, a full disk) must still turn the job red.
+      # Capture `$?` via `|| rc=$?` because GitHub runs bash with `-eo pipefail`,
+      # which would exit before writing the status file.
+      - name: Check manyproxy-core
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo check --locked -p manyproxy-core 2>&1 | tee check-core.log || rc=$?
+          echo "$rc" > check-core.status
+
+      - name: Check manyproxy-ui
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo check --locked -p manyproxy-ui 2>&1 | tee check-ui.log || rc=$?
+          echo "$rc" > check-ui.status
+
+      - name: Check workspace
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo check --locked --workspace 2>&1 | tee check-workspace.log || rc=$?
+          echo "$rc" > check-workspace.status
+
+      # Counts `^error` lines per log into the step summary, then fails the job
+      # when any check logged an error or exited non-zero. `continue-on-error`
+      # above keeps later checks running; only this step decides the job's
+      # colour, so the summary always describes every crate that broke, not
+      # just the first.
+      - name: Summarise
+        if: always()
+        shell: bash
+        run: |
+          failed=0
+          {
+            echo "## Portability on ${RUNNER_OS}"
+            echo
+            echo "| Check | \`error\` lines | Exit | Result |"
+            echo "| --- | ---: | ---: | --- |"
+            for log in check-core.log check-ui.log check-workspace.log; do
+              if [ ! -f "$log" ]; then
+                echo "| $log | - | - | did not run |"
+                failed=1
+                continue
+              fi
+              errors=$(grep -c '^error' "$log" || true)
+              status=$(cat "${log%.log}.status" 2>/dev/null || echo "?")
+              if [ "$errors" -gt 0 ] || [ "$status" != 0 ]; then
+                echo "| $log | $errors | $status | RED |"
+                failed=1
+              else
+                echo "| $log | 0 | 0 | green |"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" -ne 0 ]; then
+            echo "the workspace does not check on ${RUNNER_OS} — see the table above and the portability-${RUNNER_OS} artifact" >&2
+            exit 1
+          fi
+
+      - name: Upload check logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: portability-${{ runner.os }}
+          path: |
+            '*.log'
+            '*.status'
+          if-no-files-found: ignore
+          retention-days: 7

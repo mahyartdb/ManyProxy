@@ -232,6 +232,9 @@ cargo test --locked        # live proofs are opt-in and skipped by default
 Live proofs need a local `mihomo.exe` plus `MANYPROXY_MIHOMO_BIN`
 and `MANYPROXY_LIVE_CHECK=1`; CI runs
 them from `.github/workflows/live.yml` only.
+Cross-OS `cargo check` runs on Linux and macOS from
+`.github/workflows/portability.yml` to measure portability as platform work
+lands.
 
 The UI is built on Rune (`anomalyco/rune`, pinned via the
 `[patch]` table in `Cargo.toml`); `cargo run` builds it from the same lockfile.
