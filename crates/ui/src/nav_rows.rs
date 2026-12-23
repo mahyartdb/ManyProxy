@@ -204,7 +204,7 @@ pub(super) fn section_add_button(
         .control_size(rune_kit::ControlSize::Small)
         .label(label)
         .help(label)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(kit)
         .key(key)
         .focusable(false)

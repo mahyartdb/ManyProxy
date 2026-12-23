@@ -308,7 +308,19 @@ fn labelled_masked_input() {
         app.editor = Some(EditorKind::Config);
     });
     rt.frame(1.0 / 60.0);
-    let field = control(&rt, "config-identity");
+    // A secure field's accessible name is redacted from the dump, so this
+    // finds the inner editor by its key and role rather than by its name.
+    let wrapper = element(&rt, "config-identity");
+    let field = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting
+                && e.role == "textbox"
+                && e.key.as_deref() == Some("input")
+                && e.path.starts_with(&format!("{}/", wrapper.path))
+        })
+        .expect("config-identity wraps a textbox editor");
     assert_eq!(field.role, "textbox");
     // A secure field reports no text at all: the value never reaches the tree.
     assert!(
@@ -2046,8 +2058,12 @@ fn add_opens_from_the_band_and_ctrl_n_and_a_landed_commit_closes_the_dialog() {
     let added = h.row("Kobe edge");
     assert_eq!(added.port, 10805, "auto-assign took the next free port");
     assert_eq!(
-        h.rt.state.toasts.entries()[0].options.message,
-        "Kobe edge added",
+        h.rt.state
+            .toasts
+            .entries()
+            .last()
+            .map(|entry| entry.options.message.as_str()),
+        Some("Kobe edge added"),
         "and what just happened is said"
     );
     assert_eq!(
@@ -3794,6 +3810,7 @@ fn a_press_on_a_toast_leaves_the_selection_alone() {
     });
     h.frame();
     h.frame();
+    settle(&mut h.rt, 120);
 
     // The toast's own close button: a press squarely on the toast.
     let close = h

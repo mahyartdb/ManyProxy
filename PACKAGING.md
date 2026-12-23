@@ -27,6 +27,9 @@ manyproxy-v<version>-windows-amd64.zip
     README.md
     THIRD-PARTY-NOTICES.md
     licenses\GPL-3.0.txt
+    licenses\Inter-LICENSE.txt
+    licenses\IBMPlexMono-LICENSE.txt
+    licenses\rune-svg-LICENSE-BSD-3-CLAUSE.txt
 ```
 
 The workflow asserts this layout: any other top-level file fails the job, and

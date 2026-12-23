@@ -389,7 +389,7 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
             .radius(kit.radius.sm)
             .help(socks.clone())
             .help_row(http.clone())
-            .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
+            .on_press(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
             .child(
                 text(address)
                     .key("address")
@@ -423,7 +423,7 @@ fn chip(row: &ProxyConfig, kit: &'static Kit, density: Density) -> El {
             .radius(kit.radius.sm)
             .help(socks.clone())
             .help_row(http.clone())
-            .on_press_tx(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
+            .on_press(move |_app: &mut crate::App, tx: &mut rune::Tx| tx.copy(socks.clone()))
             .child(
                 text(tf!("columns.lan", bind = row.bind_ip.trim()))
                     .key("scheme")
@@ -526,7 +526,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
             IconButton::new(&PENCIL)
                 .variant(IconButtonVariant::GhostMuted)
                 .label(tf!("columns.reserve.edit", name = name))
-                .on_press_tx(move |app: &mut crate::App, tx| {
+                .on_press(move |app: &mut crate::App, tx: &mut rune::Tx| {
                     app.open_editor_for(&edit_id, crate::EditorKind::Endpoint, tx)
                 })
                 .build(kit)
@@ -536,7 +536,7 @@ pub fn reserve(id: &str, kit: &'static Kit, running: bool, name: &str, shown: bo
             IconButton::new(kit.glyph.chevron_down)
                 .variant(IconButtonVariant::GhostMuted)
                 .label(tf!("columns.reserve.more", name = name))
-                .on_press_tx(move |app: &mut crate::App, tx| {
+                .on_press(move |app: &mut crate::App, tx: &mut rune::Tx| {
                     let point = tx
                         .press_point()
                         .map(|press| press.window())
@@ -1290,7 +1290,10 @@ mod tests {
             .iter()
             .find(|e| e.key.as_deref() == Some("protocol-badge"))
             .expect("protocol badge");
-        assert_eq!(badge.role, "status");
+        assert_ne!(
+            badge.role, "status",
+            "static protocol badge is not a live status region"
+        );
         assert_eq!(badge.rect[3], 16.0);
         let proto_text = comp
             .iter()

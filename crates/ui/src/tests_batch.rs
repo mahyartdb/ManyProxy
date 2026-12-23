@@ -25,11 +25,17 @@ pub(super) fn selected_rows(rt: &Runtime<App>) -> Vec<String> {
 /// The row the keyboard is on, as the tree announces it: the grid's active
 /// descendant, which the kit sets from its cursor.
 pub(super) fn focused_row(rt: &Runtime<App>) -> Option<String> {
-    let json = a11y_json(rt);
-    let grid = json.find("\"role\":\"grid\"")?;
-    let at = json[grid..].find("\"activeDescendant\":\"")? + grid + "\"activeDescendant\":\"".len();
-    let end = json[at..].find('"')? + at;
-    Some(json[at..end].trim_start_matches("row-").to_owned())
+    let value = rune::rune_json::parse_owned(&a11y_json(rt)).ok()?;
+    fn find(node: &rune::rune_json::Value) -> Option<String> {
+        if node.get("role").and_then(rune::rune_json::Value::as_str) == Some("grid") {
+            return node
+                .get("activeDescendant")
+                .and_then(rune::rune_json::Value::as_str)
+                .map(|key| key.trim_start_matches("row-").to_owned());
+        }
+        node.get("children")?.as_array()?.iter().find_map(find)
+    }
+    find(&value)
 }
 
 /// Holds `mods` for the presses that follow, the way a window reports its

@@ -681,6 +681,7 @@ fn section_el(
     if rows >= COUNT_CHIP_FROM {
         collapsible = collapsible.trailing(
             rune_kit::Badge::new(rows.to_string())
+                .a11y_label(rows.to_string())
                 .build(kit)
                 .key("settings-count-chip")
                 .a11y_hidden(),
@@ -792,6 +793,7 @@ fn card_el(app: &App, kit: &'static Kit, card: &Card) -> El {
         .padding(12.0)
         .radius(kit.radius.md)
         .fill(kit.c.layer_01)
+        .border(1.0, crate::palette::tones(kit.dark).hairline)
         .child(
             row()
                 .key("settings-card-head")

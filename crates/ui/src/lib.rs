@@ -117,6 +117,7 @@ pub fn table_style(density: Density, kit: &Kit) -> TableStyle {
         row_height: (density.pitch() * scale).round(),
         header_height: (density.header_height() * scale).round(),
         cell_pad: 8.0,
+        rule: palette::tones(kit.dark).hairline,
         ..TableStyle::from_kit(kit)
     }
 }
@@ -3625,6 +3626,14 @@ impl App {
     /// Any open menu goes first, as the contract asks: the palette opens
     /// over no dialog.
     pub fn open_palette(&mut self) {
+        self.dismiss_menus();
+        self.palette
+            .step(rune_kit::ComboboxEvent::Toggle { current: None });
+    }
+
+    /// Closes every popup menu; the palette's own trigger toggles the
+    /// palette itself through the kit, so it uses this to clear the rest.
+    pub fn dismiss_menus(&mut self) {
         self.row_menu = None;
         self.inspector_more = false;
         self.more = false;
@@ -3633,8 +3642,6 @@ impl App {
         self.filter_menu = false;
         self.test_menu = false;
         self.console_level_menu = false;
-        self.palette
-            .step(rune_kit::ComboboxEvent::Toggle { current: None });
     }
 
     /// Closes the palette.
@@ -3766,7 +3773,7 @@ impl App {
     /// Clear the whole selection: the set, the anchor and the focus, as
     /// Escape does with the table focused.
     pub fn clear_selection(&mut self) {
-        self.table.clear_selection();
+        self.table.reset_selection();
         self.selection_changed();
     }
 
@@ -4464,10 +4471,9 @@ pub fn run() {
         Store::META_GEOMETRY,
     ))
     .map(|geometry| rune::WindowPlacement {
-        // Physical desktop pixels at the primary scale is what winit
-        // converts logical points with on Windows; core stores the rectangle
-        // in points, so the seed assumes scale 1 and lets the runtime clamp
-        // what lands.
+        // Rune takes physical desktop pixels at the primary scale on Windows;
+        // core stores the rectangle in points, so the seed assumes scale 1
+        // and lets the runtime clamp what lands.
         position: (geometry.x.round() as i32, geometry.y.round() as i32),
         content_size: (
             geometry.width.round() as u32,
@@ -4739,7 +4745,7 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 .any(|key| app.row(domain_id(key)).is_none())
                 || app.focus().is_some_and(|id| app.row(&id).is_none());
             if stale {
-                app.table.clear_selection();
+                app.table.reset_selection();
                 app.selection_changed();
             }
             // A menu open on a row that is gone has nothing left to act on.
@@ -5909,6 +5915,7 @@ fn table(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             };
             row.hover(kit.c.hover)
                 .hover_group()
+                .border_sides([0.0, 0.0, 1.0, 0.0], palette::tones(kit.dark).divider)
                 // The second path to every row verb: the right-click opens the
                 // full menu, and takes the row into the set only when it is
                 // not already there, so a multi-selection survives it.

@@ -12,7 +12,7 @@
 
 use manyproxy_core::{Accent, RowPhase};
 use rune::color::{hex, srgb_encode};
-use rune::Color;
+use rune::{Anim, Color, Curve, Easing, Spring};
 use rune_kit::{Kit, PaletteSeed, StateColors};
 
 pub use crate::appearance::{accent_fill, on_primary};
@@ -24,6 +24,14 @@ const LIGHT_SEED: (&str, &str) = ("#F4F6F9", "#171A1F");
 /// has no token for it, so the shell paints it from here.
 const DARK_PANEL: &str = "#14171C";
 const LIGHT_PANEL: &str = "#FFFFFF";
+
+/// The contract's hairline and row divider: the kit's `border_base`/`border_weak` are
+/// alpha fills that brighten past the contract over a panel, so the two lines take the
+/// table's exact values.
+const DARK_HAIRLINE: &str = "#262B33";
+const LIGHT_HAIRLINE: &str = "#DCE1E8";
+const DARK_DIVIDER: &str = "#1C2026";
+const LIGHT_DIVIDER: &str = "#E8ECF1";
 
 /// The contract's selection wash and rim: a selection is a wash and a rim,
 /// never an accent fill.
@@ -80,6 +88,8 @@ pub(crate) const DARK_ON_PRIMARY: &str = "#0B1020";
 #[derive(Clone, Copy, Debug)]
 pub struct Tones {
     pub panel: Color,
+    pub hairline: Color,
+    pub divider: Color,
     pub wash: Color,
     pub rim: Color,
     pub serving_fill: Color,
@@ -95,10 +105,16 @@ pub struct Tones {
 /// The tones for one mode.
 pub fn tones(dark: bool) -> Tones {
     let pair = |(on_paper, on_wash): (&str, &str)| [color(on_paper), color(on_wash)];
-    let (panel, wash, rim) = if dark {
-        (DARK_PANEL, DARK_WASH, DARK_RIM)
+    let (panel, hairline, divider, wash, rim) = if dark {
+        (DARK_PANEL, DARK_HAIRLINE, DARK_DIVIDER, DARK_WASH, DARK_RIM)
     } else {
-        (LIGHT_PANEL, LIGHT_WASH, LIGHT_RIM)
+        (
+            LIGHT_PANEL,
+            LIGHT_HAIRLINE,
+            LIGHT_DIVIDER,
+            LIGHT_WASH,
+            LIGHT_RIM,
+        )
     };
     let (serving, stopped, failed, advisory) = if dark {
         (DARK_SERVING, DARK_STOPPED, DARK_FAILED, DARK_ADVISORY)
@@ -112,6 +128,8 @@ pub fn tones(dark: bool) -> Tones {
     };
     Tones {
         panel: color(panel),
+        hairline: color(hairline),
+        divider: color(divider),
         wash: color(wash),
         rim: color(rim),
         serving_fill: color(serving),
@@ -162,6 +180,19 @@ pub fn kit(dark: bool, accent: Accent) -> Kit {
         kit.c.text_muted = color(LIGHT_MUTED_INK);
         kit.c.icon_muted = color(LIGHT_MUTED_INK);
     }
+    // Snappy motion: controls and overlays land in about 0.14-0.16 s, the
+    // disclosure spring stays short, and presses release on a tween instead
+    // of the kit's slower default spring.
+    kit.motion = kit
+        .motion
+        .hover_motion(Anim::INSTANT, Curve::tween(0.1, Easing::EASE_OUT))
+        .press_motion(
+            Curve::tween(0.06, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_OUT),
+        );
+    kit.motion.control = Spring::new(0.14, 0.0);
+    kit.motion.overlay = Spring::new(0.16, 0.0);
+    kit.motion.disclosure = rune::tok::motion::SNAP;
     kit
 }
 

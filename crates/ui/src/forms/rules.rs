@@ -56,6 +56,7 @@ pub fn element(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut 
         .copied()
         .unwrap_or(t!("rules.tab.action"));
     let strip = SegmentedControl::new(tabs, tabs.iter().position(|tab| *tab == shown))
+        .key(TABS)
         .label(t!("rules.attributes"))
         .fit()
         .as_tabs()
@@ -63,8 +64,7 @@ pub fn element(draft: &super::preset::RuleDraft, kit: &'static Kit, layer: &mut 
             app.rule_draft.tab = index;
             app.rule_draft.touch();
         })
-        .build(kit)
-        .key(TABS);
+        .build(kit);
     let body = match shown {
         tab if tab == t!("rules.tab.action") => action_tab(draft, kit, layer),
         tab => attribute_tab(draft, tab, kit),

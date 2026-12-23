@@ -73,6 +73,7 @@ fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
         .gap(8.0)
         .center_y()
         .fill(palette::tones(kit.dark).panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette::tones(kit.dark).hairline)
         .child(
             // The caption face, so both sentences stand whole on the bar's one
             // line at the window's minimum width; a cut sentence does not say
@@ -94,7 +95,7 @@ fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
                 .help(t!("engine.open-folder.help"))
-                .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
+                .on_press(move |_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_path(std::path::Path::new(&open));
                 })
                 .build(kit)
@@ -105,7 +106,7 @@ fn missing(binary: &str, searched: &str, kit: &'static Kit) -> El {
                 .variant(ButtonVariant::Contrast)
                 .control_size(rune_kit::ControlSize::Small)
                 .help(t!("engine.how-to.help"))
-                .on_press_tx(|_app: &mut App, tx: &mut Tx| {
+                .on_press(|_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_url(MIHOMO_URL);
                 })
                 .build(kit)
@@ -128,6 +129,7 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .center_y()
                 .fill(palette::tones(kit.dark).panel)
+                .border_sides([1.0, 0.0, 0.0, 0.0], palette::tones(kit.dark).hairline)
                 .child(
                     // The binary's name, not copy: core spells it.
                     text(manyproxy_core::ENGINE_BINARY_BASE)
@@ -203,6 +205,7 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         .gap(12.0)
         .center_y()
         .fill(palette::tones(kit.dark).panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette::tones(kit.dark).hairline)
         .child(
             row()
                 .key("serving")
@@ -252,7 +255,7 @@ fn console_toggle(app: &App, kit: &'static Kit) -> El {
         .help(t!("engine.console.help"))
         // The key is the kit's to draw and to announce, from the verb table.
         .shortcut(console_chord())
-        .on_press_tx(|app: &mut App, tx| app.toggle_console(tx))
+        .on_press(|app: &mut App, tx: &mut Tx| app.toggle_console(tx))
         .build(kit)
         .key("console-toggle")
 }
@@ -278,7 +281,7 @@ fn help(kit: &'static Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label(t!("engine.help"))
         .help(t!("engine.help"))
-        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+        .on_press(|app: &mut App, tx: &mut Tx| {
             app.open_settings_section(crate::settings::Section::Shortcuts, tx);
         })
         .build(kit)

@@ -18,7 +18,7 @@ use rune::{col, el, row, text, El, Tx};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{glyphs, Button, ButtonVariant, Kit, Progress};
 
-use crate::{t, tf, tk, tpf, App, Job, Notice};
+use crate::{palette, t, tf, tk, tpf, App, Job, Notice};
 
 #[path = "nav_rows.rs"]
 pub mod nav_rows;
@@ -223,6 +223,7 @@ pub fn sidebar_with_fold(app: &App, fold: NavFold, kit: &'static Kit) -> El {
             kit,
         ))
         .build(kit)
+        .fill(palette::tones(kit.dark).panel)
 }
 
 fn destination(destination: Destination, app: &App, kit: &'static Kit) -> El {
@@ -392,7 +393,7 @@ fn source_strip(app: &App, kit: &'static Kit) -> Option<El> {
                         Button::new(t!("nav.source.manage"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(rune_kit::ControlSize::Small)
-                            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                            .on_press(move |app: &mut App, tx: &mut Tx| {
                                 app.open_subscriptions(None, tx);
                             })
                             .build(kit)

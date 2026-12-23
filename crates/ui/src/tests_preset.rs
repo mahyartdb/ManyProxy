@@ -727,12 +727,15 @@ fn t59_tabs_surface_source_group() {
         "a source port reads back as the number the rule holds"
     );
     // The strip is the kit's tab semantic, named for what it chooses.
-    assert_eq!(
-        element(&rt, "rule-tabs").role,
-        "tablist",
-        "{}",
-        element(&rt, "rule-tabs").role
-    );
+    let strip = element(&rt, "rule-tabs");
+    let tablist = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting && e.role == "tablist" && e.path.starts_with(&format!("{}/", strip.path))
+        })
+        .expect("the strip wraps a tablist");
+    assert_eq!(tablist.label.as_deref(), Some("Rule attributes"));
 }
 
 /// Old `tests/filters.rs`: the editor renders every key core files under a
@@ -793,7 +796,7 @@ fn t59_editor_folds_render_new_keys() {
         ("Invert", vec!["rule-invert"]),
     ] {
         let index = tabs(&h.rt).iter().position(|t| t == tab).expect("the tab");
-        h.click(&format!("rule-tabs/segment{index}"));
+        h.click(&format!("rule-tabs/segments/segment{index}"));
         h.frame();
         for key in keys {
             assert!(built(&h.rt, key), "{key} is on {tab}");

@@ -326,6 +326,8 @@ fn ctrl_backtick_toggles_the_console_and_never_the_inspector() {
 #[derive(Debug, PartialEq)]
 struct MarkShape {
     lamp: [f32; 4],
+    role: String,
+    label: Option<String>,
     rotation: f32,
     filled: bool,
     fill_alpha: f32,
@@ -361,6 +363,8 @@ fn mark_shape(rt: &Runtime<()>, key: &str) -> MarkShape {
         .collect();
     MarkShape {
         lamp: lamp.rect,
+        role: lamp.role.to_owned(),
+        label: lamp.label.clone(),
         rotation: rt.presented_pose(key).map_or(0.0, |pose| pose.rotation()),
         filled: lamp.fill.a > 0.0,
         fill_alpha: lamp.fill.a,
@@ -419,6 +423,7 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
         for (b_name, b) in shapes.iter().skip(i + 1) {
             pairs += 1;
             let structural = a.filled != b.filled
+                || a.role != b.role
                 || a.children != b.children
                 || a.rotation != b.rotation
                 || a.fill_alpha != b.fill_alpha
@@ -467,10 +472,22 @@ fn the_mark_differs_in_shape_for_every_pair_of_states() {
         stopped.children.is_empty(),
         "Stopped is one shape: {stopped:?}"
     );
-    // Starting is the kit's Spinner: the activity spinner's own dot grid.
+    // Starting is the kit's Spinner: a progressbar whose dots paint through
+    // the runtime's dot cycle, so it has no child shapes and no fill.
+    assert_eq!(starting.role, "progressbar", "Starting is the Spinner");
+    assert_eq!(
+        starting.label.as_deref(),
+        Some("Loading"),
+        "Starting carries the Spinner's own label: {starting:?}"
+    );
+    assert_eq!(
+        starting.lamp[2],
+        mark::DOT,
+        "Starting is the activity spinner's size: {starting:?}"
+    );
     assert!(
-        !starting.filled && !starting.children.is_empty(),
-        "Starting is the Spinner's dots: {starting:?}"
+        !starting.filled && starting.ring.is_none(),
+        "Starting is the Spinner's dots, not a dot or ring: {starting:?}"
     );
 }
 

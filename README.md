@@ -237,8 +237,8 @@ Cross-OS `cargo check` runs on Linux and macOS from
 `.github/workflows/portability.yml` to measure portability as platform work
 lands.
 
-The UI is built on Rune (`anomalyco/rune`, pinned via the
-`[patch]` table in `Cargo.toml`); `cargo run` builds it from the same lockfile.
+The UI is built on Rune (`anomalyco/rune`, pinned by the `rune` entries in
+`Cargo.toml`); `cargo run` builds it from the same lockfile.
 
 ## Reference: claim > code map (audit)
 

@@ -327,7 +327,7 @@ fn endpoint_line(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label(tf!("batch.row.copy-url", scheme = scheme))
-                .on_press_tx(move |_app: &mut App, tx: &mut Tx| tx.copy(copied.clone()))
+                .on_press(move |_app: &mut App, tx: &mut Tx| tx.copy(copied.clone()))
                 .build(kit)
                 .key(key),
         )
@@ -394,7 +394,7 @@ fn operate_row(
             Button::new(t!("verb.edit-endpoint.name"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |app: &mut App, tx| {
+                .on_press(move |app: &mut App, tx: &mut Tx| {
                     // The same draft the endpoint pencil and Ctrl+E open.
                     match &edit_id {
                         Some(id) => app.open_editor_for(id, crate::EditorKind::Endpoint, tx),
@@ -549,7 +549,7 @@ fn health_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .help(t!("inspector.change-help"))
-                        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+                        .on_press(|app: &mut App, tx: &mut Tx| {
                             app.open_settings(crate::settings::Section::Network, "test-url", tx)
                         })
                         .build(kit)
@@ -875,7 +875,7 @@ fn log_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> Option<El>
         Button::new(t!("inspector.open-console"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(|app: &mut App, tx: &mut Tx| app.open_console(tx))
+            .on_press(|app: &mut App, tx: &mut Tx| app.open_console(tx))
             .build(kit)
             .key("inspector-open-console"),
     );

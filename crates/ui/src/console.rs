@@ -259,6 +259,8 @@ impl App {
             .px(8.0)
             .gap(8.0)
             .center_y()
+            .fill(palette::tones(kit.dark).panel)
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette::tones(kit.dark).hairline)
             .child(tabs);
         let logs = self.console_tab == ConsoleTab::Logs;
         // Pause, Clear and the level filter are Logs' verbs. They stay
@@ -485,7 +487,7 @@ impl App {
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .help(t!("console.copy-destination"))
-                        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                        .on_press(move |app: &mut App, tx: &mut Tx| {
                             app.console_copied = Some(key);
                             tx.copy(dest_value.clone());
                         })
@@ -520,7 +522,7 @@ impl App {
                         .color(kit.c.text_base)
                         .shrink()
                         .help(t!("console.copy-endpoint"))
-                        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                        .on_press(move |app: &mut App, tx: &mut Tx| {
                             app.console_copied = Some(key);
                             tx.copy(endpoint_value.clone());
                         }),

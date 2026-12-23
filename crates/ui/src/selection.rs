@@ -28,12 +28,12 @@
 //!   blank viewport is inert. [`App::clear_on_chrome_press`] hears every
 //!   press and clears the ones that land on the table's header or below its
 //!   last row.
-//! - Escape clears the whole set. The kit's own Escape keeps the focused row
-//!   when two or more are selected and ignores the key when one is; the old
-//!   model cleared all. [`on_table_key_preview`] runs in the capture phase,
-//!   before the kit, so the kit never sees that Escape. While a dialog is
-//!   open the modal stops the preview, so the dialog keeps Escape, as T44
-//!   asks.
+//! - Escape clears the whole selection. The kit's own Escape keeps the
+//!   focused row when two or more are selected and ignores the key when one
+//!   is; the old model cleared all. [`on_table_key_preview`] runs in the
+//!   capture phase, before the kit, so the kit never sees that Escape. While
+//!   a dialog is open the modal stops the preview, so the dialog keeps
+//!   Escape, as T44 asks.
 //! - Deleting a selected row clears the set whole, as a reload does when a
 //!   selected row is gone: the kit keeps the set and the anchor together and
 //!   offers no writer for a multi-row set, so the app cannot prune one row
@@ -80,18 +80,11 @@ impl App {
         self.notice = None;
     }
 
-    /// Clears the set, the anchor and the focus, keeping the sort: a scope
-    /// change and a delete of a selected row both need all three gone, and the
-    /// kit offers no writer for the anchor or the cursor.
+    /// Clears the set, the anchor and the focus, keeping the sort, column
+    /// widths, order, visibility and scroll: a scope change and a delete of a
+    /// selected row both need all three gone.
     pub fn reset_table_selection(&mut self) {
-        let sort = self
-            .table
-            .sort()
-            .map(|(column, direction)| (column.to_owned(), direction));
-        self.table = rune_kit::TableState::new().multi_select(true);
-        if let Some((column, direction)) = sort {
-            self.table.set_sort(column, direction);
-        }
+        self.table.reset_selection();
         self.selection_changed();
         self.sync();
     }
@@ -108,9 +101,9 @@ impl App {
 
     /// Every press anywhere in the window, ahead of the pressed element's own
     /// handler: a press on the table's header or below its last row clears
-    /// the set. A press on a row is the kit's to interpret (it may toggle or
-    /// extend), and a press outside the table is nobody's here, so both are
-    /// left alone. The kit clears nothing on either surface.
+    /// the selection whole. A press on a row is the kit's to interpret (it may
+    /// toggle or extend), and a press outside the table is nobody's here, so
+    /// both are left alone. The kit clears nothing on either surface.
     ///
     /// The rows fill their band top-down and overflow it only by scrolling,
     /// so a press below the band is below the last row whenever the band ends
@@ -132,7 +125,7 @@ impl App {
         );
         let rows_end = style.header_height + self.visible.len() as f32 * style.row_height;
         if inside && (press.y < style.header_height || press.y > rows_end) {
-            self.table.clear_selection();
+            self.table.reset_selection();
             self.selection_changed();
         }
     }
@@ -144,7 +137,7 @@ impl App {
 /// key. With nothing selected and no dialog open, Escape falls through.
 pub fn on_table_key_preview(app: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == rune::Key::Escape && ev.mods == Mods::default() && app.table.selected_len() > 0 {
-        app.table.clear_selection();
+        app.table.reset_selection();
         app.selection_changed();
         return true;
     }

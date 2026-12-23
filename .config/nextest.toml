@@ -1,2 +1,12 @@
 [profile.ci]
 fail-fast = false
+
+# The 1,000-row budget test asserts wall-clock time; run it with the whole
+# machine so unrelated parallel tests do not spend its budget.
+[[profile.default.overrides]]
+filter = 'test(thousand_rows_render_filter_and_scroll)'
+threads-required = "num-cpus"
+
+[[profile.ci.overrides]]
+filter = 'test(thousand_rows_render_filter_and_scroll)'
+threads-required = "num-cpus"

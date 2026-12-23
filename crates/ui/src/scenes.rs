@@ -140,7 +140,7 @@ fn scene_palette(app: &mut App) {
 
 /// First run: a library that has never held a config, and the engine beside
 /// the app. The plate carries the lesson and the paste field.
-fn scene_first_run(app: &mut App) {
+pub(crate) fn scene_first_run(app: &mut App) {
     scene_empty(app);
     app.engine = crate::Engine::Ready;
     // The plate stands only once the worker has read the library: the reply's
@@ -830,14 +830,14 @@ pub(crate) fn scene_inspector_stopped(app: &mut App) {
 /// selection itself comes from the script that drives the scene.
 pub(crate) fn scene_inspector_aggregate(app: &mut App) {
     scene_columns(app);
-    app.table.clear_selection();
+    app.table.reset_selection();
     app.inspector.set_open(true);
 }
 
 /// No selection: the resting card.
 pub(crate) fn scene_inspector_resting(app: &mut App) {
     scene_running(app);
-    app.table.clear_selection();
+    app.table.reset_selection();
     app.inspector.set_open(true);
 }
 

@@ -205,10 +205,10 @@ jobs:
           if ((@($actualFiles) -join "`n") -ne (@($expectedFiles) -join "`n")) {
             throw ("bundle layout guard: staging must contain EXACTLY the four listed files at the top level; found: " + (@($actualFiles) -join ", "))
           }
-          $expectedLicenses = @("GPL-3.0.txt") | Sort-Object
+          $expectedLicenses = @("GPL-3.0.txt", "IBMPlexMono-LICENSE.txt", "Inter-LICENSE.txt", "rune-svg-LICENSE-BSD-3-CLAUSE.txt") | Sort-Object
           $actualLicenses = (Get-ChildItem -Path "$stage\licenses" -File | Sort-Object -Property Name).Name
           if ((@($actualLicenses) -join "`n") -ne (@($expectedLicenses) -join "`n")) {
-            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt; found: " + (@($actualLicenses) -join ", "))
+            throw ("bundle layout guard: licenses\ must contain EXACTLY the engine and bundled-font/SVG licenses; found: " + (@($actualLicenses) -join ", "))
           }
           Write-Output ("Staged the exact bundle layout: " + (@($actualFiles) -join ", ") + " | licenses: " + (@($actualLicenses) -join ", "))
           Compress-Archive -Path $stage -DestinationPath $zip
@@ -384,7 +384,7 @@ jobs:
           ManyProxy $env:TAG — portable windows-amd64 bundle.
 
           - Unzip anywhere; ``manyproxy.exe`` + the mihomo engine sit beside it; no installer, no admin needed (loopback defaults).
-          - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the engine license text under ``licenses/`` (``GPL-3.0.txt``).
+          - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the license texts under ``licenses/`` (``GPL-3.0.txt`` for the engine, plus the bundled font and SVG notices).
           - Sidecar pin shipped as-is: mihomo $env:MIHOMO_VERSION (MetaCubeX/mihomo).
           - windows-amd64 gate: fmt → clippy → test run in this workflow BEFORE the release build (and per commit in ci.yml), so a tag on an un-gated commit ships nothing; sidecar pins shipped as listed above; live proofs stay opt-in in live.yml and out of the release path (amd64-only — accepted asymmetry).
           - Signed attestations: build provenance and an SPDX SBOM attestation for the zip are signed by GitHub Actions (Sigstore). Verify with ``gh attestation verify --owner mahyartdb manyproxy-v$env:VER-windows-amd64.zip``.
@@ -558,10 +558,10 @@ jobs:
           if ((@($actualFiles) -join "`n") -ne (@($expectedFiles) -join "`n")) {
             throw ("bundle layout guard: staging must contain EXACTLY the four listed files at the top level; found: " + (@($actualFiles) -join ", "))
           }
-          $expectedLicenses = @("GPL-3.0.txt") | Sort-Object
+          $expectedLicenses = @("GPL-3.0.txt", "IBMPlexMono-LICENSE.txt", "Inter-LICENSE.txt", "rune-svg-LICENSE-BSD-3-CLAUSE.txt") | Sort-Object
           $actualLicenses = (Get-ChildItem -Path "$stage\licenses" -File | Sort-Object -Property Name).Name
           if ((@($actualLicenses) -join "`n") -ne (@($expectedLicenses) -join "`n")) {
-            throw ("bundle layout guard: licenses\ must contain EXACTLY GPL-3.0.txt; found: " + (@($actualLicenses) -join ", "))
+            throw ("bundle layout guard: licenses\ must contain EXACTLY the engine and bundled-font/SVG licenses; found: " + (@($actualLicenses) -join ", "))
           }
           Write-Output ("Staged the exact bundle layout: " + (@($actualFiles) -join ", ") + " | licenses: " + (@($actualLicenses) -join ", "))
           Compress-Archive -Path $stage -DestinationPath $zip

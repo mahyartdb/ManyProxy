@@ -17,7 +17,7 @@ use manyproxy_core::{
     Subscription, SubscriptionFetchPolicy, DEFAULT_AUTO_REFRESH_SECS, DEFAULT_GROUP,
 };
 use rune::{col, row, text, El, TextEdit, Tx};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
 
 use crate::dialog::{dialog_field, field_control, labelled_input};
 use crate::t;
@@ -357,12 +357,17 @@ fn blocked_words(reason: &str) -> String {
 /// Every source as the manager lists it: its label, when it last refreshed,
 /// how many configs it holds, and Refresh, Edit and Remove.
 fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
-    let mut list = col().key("sub-list").w_full().gap(8.0).child(
-        text(t!("form.sub.list.title"))
-            .key("sub-list-title")
-            .font(kit.ty.small_medium)
-            .color(kit.c.text_muted),
-    );
+    let mut list = col()
+        .key("sub-list")
+        .w_full()
+        .gap(8.0)
+        .child(Divider::horizontal().build(kit).key("sub-list-divider"))
+        .child(
+            text(t!("form.sub.list.title"))
+                .key("sub-list-title")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_muted),
+        );
     for sub in &app.subscriptions {
         let id = sub.id.clone();
         let count = app

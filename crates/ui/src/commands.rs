@@ -52,7 +52,9 @@ pub fn palette(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         // The key is the kit's to draw and to announce, never a word in the
         // help: it comes from the verb table, as every chord does.
         .shortcut(verb_chord("palette"))
-        .on_press(|app: &mut App| app.toggle_palette())
+        // The kit's trigger press chains its own toggle; this pass only
+        // closes the other menus the palette opens over.
+        .on_press(|app: &mut App| app.dismiss_menus())
         .build(kit)
         .key("band-palette");
     let options = options(app);

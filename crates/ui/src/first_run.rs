@@ -162,7 +162,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .child(field.grow(1.0).min_w(0.0).key("first-run-paste"))
                 .child(
                     Button::new(t!("first-run.paste"))
-                        .on_press_tx(|app: &mut App, tx: &mut Tx| app.plate_submit(tx))
+                        .on_press(|app: &mut App, tx: &mut Tx| app.plate_submit(tx))
                         .build(kit)
                         .key("first-run-import"),
                 ),
@@ -189,7 +189,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .child(
                     Button::new(t!("first-run.add"))
                         .variant(ButtonVariant::Ghost)
-                        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+                        .on_press(|app: &mut App, tx: &mut Tx| {
                             app.open_editor_for_new(crate::forms::EditorKind::Config, tx)
                         })
                         .build(kit)
@@ -198,7 +198,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .child(
                     Button::new(t!("first-run.import"))
                         .variant(ButtonVariant::Ghost)
-                        .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
+                        .on_press(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
                         .build(kit)
                         .key("empty-import"),
                 ),
@@ -227,6 +227,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .padding(12.0)
                 .radius(kit.radius.md)
                 .fill(kit.c.layer_01)
+                .border(1.0, palette::tones(dark).hairline)
                 .max_w(PLATE_WIDTH)
                 .w_full()
                 .child(body),
@@ -259,7 +260,8 @@ fn engine(app: &App, kit: &'static Kit, words: &str, tone: Color) -> El {
                 .key("first-run-engine-line")
                 .font(kit.ty.small)
                 .color(tone)
-                .truncate()
+                .wrap()
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         )
@@ -268,7 +270,7 @@ fn engine(app: &App, kit: &'static Kit, words: &str, tone: Color) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(t!("engine.open-folder.help"))
-                .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
+                .on_press(move |_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_path(std::path::Path::new(&folder));
                 })
                 .build(kit)

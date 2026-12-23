@@ -491,31 +491,44 @@ fn content_width(rt: &Runtime<App>) -> f32 {
         .rect[2]
 }
 
-/// The a11y dump of the node keyed `key`, from its opening brace to the
-/// start of its `children` (the kit lists states before children).
+/// The a11y node keyed `key`, serialized.
 fn a11y_node(rt: &Runtime<App>, key: &str) -> String {
-    let json = a11y_json(rt);
-    let at = json
-        .find(&format!("\"key\":\"{key}\""))
-        .unwrap_or_else(|| panic!("{key} is in the a11y tree"));
-    let mut depth = 0usize;
-    let start = json[..at].rfind('{').unwrap_or(0);
-    let body = &json[start..];
-    let mut end = body.len();
-    for (i, ch) in body.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = i + 1;
-                    break;
-                }
-            }
-            _ => {}
+    let value = rune::rune_json::parse_owned(&a11y_json(rt)).expect("a11y json parses");
+    fn find<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if node.get("key").and_then(rune::rune_json::Value::as_str) == Some(key) {
+            return Some(node);
         }
+        node.get("children")?
+            .as_array()?
+            .iter()
+            .find_map(|child| find(child, key))
     }
-    body[..end].to_owned()
+    find(&value, key)
+        .unwrap_or_else(|| panic!("{key} is in the a11y tree"))
+        .to_string()
+}
+
+/// The a11y node with `role` and accessible name `name`, serialized.
+pub(super) fn a11y_node_named(rt: &Runtime<App>, role: &str, name: &str) -> String {
+    let value = rune::rune_json::parse_owned(&a11y_json(rt)).expect("a11y json parses");
+    fn find<'a>(
+        node: &'a rune::rune_json::Value,
+        role: &str,
+        name: &str,
+    ) -> Option<&'a rune::rune_json::Value> {
+        if node.get("role").and_then(rune::rune_json::Value::as_str) == Some(role)
+            && node.get("name").and_then(rune::rune_json::Value::as_str) == Some(name)
+        {
+            return Some(node);
+        }
+        node.get("children")?
+            .as_array()?
+            .iter()
+            .find_map(|child| find(child, role, name))
+    }
+    find(&value, role, name)
+        .unwrap_or_else(|| panic!("{role} named {name} is in the a11y tree"))
+        .to_string()
 }
 
 fn header_centre(rt: &Runtime<App>, id: &str) -> (f32, f32) {
@@ -1993,3 +2006,6 @@ mod settings_tests;
 
 #[path = "tests_lifetime.rs"]
 mod lifetime_tests;
+
+#[path = "tests_fuzz.rs"]
+mod fuzz_tests;

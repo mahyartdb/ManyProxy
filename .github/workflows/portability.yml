@@ -41,16 +41,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # Rune's own build-time list (crates/rune/README.md, "Depending on Rune",
-      # at the pinned rev): `libxkbcommon` (layer-shell and overlays) and
-      # `libwayland-client` (wayland-backend's `client_system`) are linked, not
-      # dlopened, and the x11 feature on Rune's `xkbcommon` links
-      # `libxkbcommon-x11` too. That README's runtime list (`libxkbcommon-x11-0`,
-      # `mesa-vulkan-drivers`) is for launching a window, which a check never
-      # does. `pkg-config`, `libfreetype6-dev` and `libfontconfig1-dev` are what
-      # Rune's own vendored text/wayland crates install in their CI: a check
-      # still runs every `build.rs`, and the font stack's does look for
-      # fontconfig. The rest is for this workspace's own C: rusqlite's bundled
+      # Rune 080b627 dlopens `libxkbcommon` and `libwayland-client` at run time
+      # and carries its own text stack. The headers below are kept for build
+      # scripts in the transitive graph that still probe pkg-config/freetype/
+      # fontconfig; the rest is for this workspace's own C: rusqlite's bundled
       # SQLite (a C compiler) and aws-lc-sys under ureq's rustls (cmake).
       - name: Linux system dependencies
         if: runner.os == 'Linux'

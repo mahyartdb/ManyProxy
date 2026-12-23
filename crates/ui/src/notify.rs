@@ -7,12 +7,12 @@
 //! Belongs: which events are worth a notification, and what each says.
 //! Not here: the in-app toasts (`forms::toasts`).
 //!
-//! Missing kit feature: a notification backend this build can link.
-//! `rune-notify` at the pinned rev pulls a second `windows` crate line into
-//! the graph, and the vendored `wgpu-hal` does not compile against it. So
-//! the decision and the words are built and tested here, and nothing is
-//! posted: [`Event::notification`] is the `(id, title, body)` a post
-//! takes, with no call to make it reach the notification area.
+//! Missing kit feature: no notification backend is linked in this build.
+//! Rune's own `rune-notify` provides one, but wiring it needs a desktop
+//! identity and a permission flow the app has not taken on yet. So the
+//! decision and the words are built and tested here, and nothing is posted:
+//! [`Event::notification`] is the `(id, title, body)` a post takes, with no
+//! call to make it reach the notification area.
 
 use crate::App;
 

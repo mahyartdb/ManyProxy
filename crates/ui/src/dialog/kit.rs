@@ -51,7 +51,7 @@ pub fn labelled_textarea(label: &str, edit: &TextEdit) -> TextArea {
 /// their accessible name and their role on the parts inside them, so this
 /// wrapper adds neither: it is transparent to assistive technology, and only
 /// gives a tree read, a `Tx::focus` and a test one key to find the control by.
-pub fn field_control(key: impl Into<String>, control: El) -> El {
+pub fn field_control(key: impl rune::IntoMemoKey, control: El) -> El {
     row().key(key).w_full().child(control)
 }
 
@@ -67,7 +67,7 @@ pub fn field_control(key: impl Into<String>, control: El) -> El {
 /// once. The kit's own prefix and suffix keep the help text under the control.
 pub fn dialog_field(
     kit: &Kit,
-    key: impl Into<String>,
+    key: impl rune::IntoMemoKey,
     label: &str,
     required: bool,
     help: Option<&str>,

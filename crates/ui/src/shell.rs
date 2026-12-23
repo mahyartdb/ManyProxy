@@ -90,14 +90,16 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
     bar.trailing(
         Button::new(t!("band.import"))
             .variant(ButtonVariant::Ghost)
-            .on_press_tx(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
+            .on_press(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
             .build(kit)
             .key("import-action"),
     )
     .trailing(
         Button::new(t!("band.add"))
             .variant(ButtonVariant::Ghost)
-            .on_press_tx(|app: &mut App, tx| app.open_editor_for_new(crate::EditorKind::Config, tx))
+            .on_press(|app: &mut App, tx: &mut Tx| {
+                app.open_editor_for_new(crate::EditorKind::Config, tx)
+            })
             .build(kit)
             .key("add-action"),
     )
@@ -142,8 +144,8 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
         .frame_inset(0.0)
         .pane_motion(
             PaneMotion::new()
-                .scale_with_width(300.0, 0.15, 0.3)
-                .fade_tail(0.15),
+                .scale_with_width(300.0, 0.12, 0.22)
+                .fade_tail(0.12),
         )
         .sidebar_peek(SidebarPeek::new())
         .reduced_motion(cx.is_reduced_motion())
@@ -163,6 +165,9 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
 /// or a library still loading, and a plate that mounted for one frame would
 /// be a flash, and an exit animation the table would pay for in commits.
 pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    // The hairline on the main pane's left edge stands only while the nav
+    // pane is open, matching the 1pt padding the split leaves for it.
+    let hairline = |pane: &PaneState| if pane.is_open() { 1.0 } else { 0.0 };
     // Settings stands where the table stands while the nav's `Settings` is
     // selected: a page, not a dialog, and reachable on an empty library too.
     if app.nav == NavSelection::Destination(nav::Destination::Settings) {
@@ -171,6 +176,10 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             .w_full()
             .h_full()
             .min_h(0.0)
+            .border_sides(
+                [hairline(&app.nav_pane), 0.0, 0.0, 0.0],
+                palette::tones(kit.dark).hairline,
+            )
             .child(crate::settings::page(app, kit, overlays));
     }
     if app.rows.is_empty() && app.now.is_some() && !app.load_failed {
@@ -179,6 +188,10 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
             .w_full()
             .h_full()
             .clip_soft(0.0)
+            .border_sides(
+                [hairline(&app.nav_pane), 0.0, 0.0, 0.0],
+                palette::tones(kit.dark).hairline,
+            )
             .child(banner(app, kit))
             .child(
                 el().key("first-run-slot")
@@ -243,12 +256,15 @@ pub fn main(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     // meets an open pane, under the content; a selected row's rim painted
     // over it and read as the selection bleeding into the pane. The column
     // stops at the hairline instead.
-    let hairline = |pane: &PaneState| if pane.is_open() { 1.0 } else { 0.0 };
     col()
         .key("main")
         .w_full()
         .h_full()
         .clip_soft(0.0)
+        .border_sides(
+            [hairline(&app.nav_pane), 0.0, 0.0, 0.0],
+            palette::tones(kit.dark).hairline,
+        )
         .on_key_preview(selection::on_table_key_preview)
         .pl(hairline(&app.nav_pane))
         .pr(hairline(&app.inspector))

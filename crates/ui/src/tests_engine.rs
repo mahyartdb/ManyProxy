@@ -325,17 +325,17 @@ fn console_starts_collapsed_and_launch_defaults_are_logs_all() {
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
-    for (key, on) in [
-        ("t-logs", true),
-        ("t-connections", false),
-        ("t-traffic", false),
+    for (key, label, on) in [
+        ("t-logs", "Logs", true),
+        ("t-connections", "Connections", false),
+        ("t-traffic", "Traffic", false),
     ] {
         assert!(built(&rt, key), "{key} is in the strip");
-        let node = a11y_node(&rt, key);
+        let node = a11y_node_named(&rt, "tab", label);
         let state = if on { "selected" } else { "unselected" };
         assert!(
             node.contains(&format!("\"{state}\"")),
-            "{key} should be {state}: {node}"
+            "{label} should be {state}: {node}"
         );
     }
     for (key, on) in [
@@ -967,10 +967,17 @@ fn render_console_header() {
         ("t-connections", "Connections"),
         ("t-traffic", "Traffic"),
     ] {
-        let tab = element(&rt, key);
+        let tab = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.role == "tab"
+                    && e.label.as_deref() == Some(title)
+                    && e.path.contains(&format!("/{key}/"))
+            })
+            .unwrap_or_else(|| panic!("{key} is a tab"));
         assert!(tab.rect[2] > 20.0, "{key} has width: {:?}", tab.rect);
-        assert_eq!(tab.label.as_deref(), Some(title));
-        assert_eq!(tab.role, "tab");
     }
     let tabs = element(&rt, "console-tabs");
     let all = element(&rt, "console-scope-all");

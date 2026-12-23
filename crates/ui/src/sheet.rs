@@ -373,12 +373,15 @@ fn config_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// landed. The files are read again at the commit, so the counts the preview
 /// shows are what it read, and the toast after is what was written.
 fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mut Vec<El>) {
-    let mut body = col()
-        .key("import-preview-body")
+    let tones = crate::palette::tones(kit.dark);
+    let mut found = col()
+        .key("import-preview-found")
         .w_full()
-        .gap(12.0)
-        .px(crate::forms::config::DIALOG_BODY_PADDING)
-        .pb(crate::forms::config::DIALOG_BODY_PADDING)
+        .gap(4.0)
+        .padding(10.0)
+        .radius(kit.radius.md)
+        .fill(tones.panel)
+        .border(1.0, tones.hairline)
         .child(
             text(preview.summary())
                 .key("import-preview-summary")
@@ -387,7 +390,7 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
                 .color(kit.c.text_base),
         );
     if !preview.names.is_empty() {
-        body = body.child(
+        found = found.child(
             text(tf!("dialog.import.files", files = preview.names.join(", ")))
                 .key("import-files")
                 .font(kit.ty.small)
@@ -395,22 +398,38 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
                 .wrap(),
         );
     }
+    let mut body = col()
+        .key("import-preview-body")
+        .w_full()
+        .gap(12.0)
+        .px(crate::forms::config::DIALOG_BODY_PADDING)
+        .pb(crate::forms::config::DIALOG_BODY_PADDING)
+        .child(found);
     if let Some(first) = &preview.first_failure {
         body = body.child(
-            text(tf!(
-                "dialog.import.failures",
-                counted = crate::forms::import::counted(
-                    preview.failures,
-                    "item did not parse and is skipped",
-                    "items did not parse and are skipped"
+            col()
+                .key("import-preview-problems")
+                .w_full()
+                .padding(10.0)
+                .radius(kit.radius.md)
+                .fill(tones.panel)
+                .border(1.0, tones.hairline)
+                .child(
+                    text(tf!(
+                        "dialog.import.failures",
+                        counted = crate::forms::import::counted(
+                            preview.failures,
+                            "item did not parse and is skipped",
+                            "items did not parse and are skipped"
+                        ),
+                        first = first
+                    ))
+                    .key("import-preview-failures")
+                    .role("status")
+                    .font(kit.ty.ui)
+                    .color(tones.advisory_text[0])
+                    .wrap(),
                 ),
-                first = first
-            ))
-            .key("import-preview-failures")
-            .role("status")
-            .font(kit.ty.ui)
-            .color(crate::palette::tones(kit.dark).advisory_text[0])
-            .wrap(),
         );
     }
     body = body.child(crate::dialog::dialog_footer(
@@ -778,7 +797,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                         } else {
                             t!("form.preset.edit-help")
                         })
-                        .on_press_tx(move |app: &mut App, tx: &mut Tx| app.edit_preset(&edit, tx))
+                        .on_press(move |app: &mut App, tx: &mut Tx| app.edit_preset(&edit, tx))
                         .build(kit)
                         .key(format!("preset-edit-{}", preset.id)),
                 )
@@ -840,7 +859,7 @@ fn preset_list(app: &App, kit: &'static Kit) -> El {
                 .child(
                     Button::new(t!("form.preset.new"))
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
+                        .on_press(|app: &mut App, tx: &mut Tx| app.new_preset(tx))
                         .build(kit)
                         .key("preset-new"),
                 ),
@@ -1503,12 +1522,14 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .open(true)
         .description(t!("dialog.preset-attach.description"))
         .width(480.0)
+        .fit()
         .on_close(|app: &mut App| app.close_attach())
         .child(
             list.w_full()
-                .grow(1.0)
+                .shrink()
                 .min_h(0.0)
                 .px(crate::forms::config::DIALOG_BODY_PADDING)
+                .pb(crate::forms::config::DIALOG_BODY_PADDING)
                 .scroll(Default::default()),
         ),
         kit,

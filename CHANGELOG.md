@@ -51,6 +51,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - A config whose stored secret this system cannot open, such as one from a library file copied from another computer, can be deleted. It could not be, so the only way rid of it was the whole library.
 - The bundled SQLite moves to 3.54.1 with its Rust binding, and five other dependencies take a patch or minor update. A library written by the previous version opens, reads and writes under the new one.
 - Every push now measures whether the workspace compiles on Linux and macOS, package by package. It measures and does not gate: no build of the app exists for either system yet.
+- The UI moves to the new Rune and rune-kit revision: the old vendored windowing patches are gone, the app trims Rune's default media, web and extra-codec features to the set it uses, dividers and frames come from the new hairline tokens, the bundled font and SVG licence notices ship under `licenses/`, and a selected row's caret and range follow the kit's own selection model.
 
 ### Fixed
 

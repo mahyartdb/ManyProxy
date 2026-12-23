@@ -250,13 +250,11 @@ fn open_settings_dialog() {
 /// The a11y node keyed `key`, without its children: the node's own name,
 /// role and state, so two ways to one page can be compared for the page
 /// they opened.
-fn a11y_json_of(rt: &Runtime<App>, key: &str) -> serde_json::Value {
-    fn find(node: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
-        if node.get("key").and_then(serde_json::Value::as_str) == Some(key) {
+fn a11y_json_of(rt: &Runtime<App>, key: &str) -> rune::rune_json::Value {
+    fn find(node: &rune::rune_json::Value, key: &str) -> Option<rune::rune_json::Value> {
+        if node.get("key").and_then(rune::rune_json::Value::as_str) == Some(key) {
             let mut own = node.clone();
-            if let Some(object) = own.as_object_mut() {
-                object.remove("children");
-            }
+            own.remove("children");
             return Some(own);
         }
         node.get("children")?
@@ -1787,7 +1785,7 @@ fn the_palette_is_a_combobox_and_modal_while_open() {
         .into_iter()
         .find(|e| !e.exiting && e.focused)
         .expect("something has the keyboard");
-    assert_eq!(search.role, "textbox", "the palette's search field has it");
+    assert_eq!(search.role, "combobox", "the palette's search field has it");
     assert!(
         search.path.starts_with(&content.path),
         "and the field is the palette's"
@@ -2354,19 +2352,19 @@ fn no_verb_id_or_chord_is_duplicated() {
 /// name in the runtime's a11y tree.
 #[test]
 fn every_icon_only_control_has_an_accessible_name() {
-    fn check_buttons(node: &serde_json::Value, scene: &str, checked: &mut usize) {
-        if node.get("role").and_then(serde_json::Value::as_str) == Some("button") {
+    fn check_buttons(node: &rune::rune_json::Value, scene: &str, checked: &mut usize) {
+        if node.get("role").and_then(rune::rune_json::Value::as_str) == Some("button") {
             let has_text = node
                 .get("children")
-                .and_then(serde_json::Value::as_array)
+                .and_then(rune::rune_json::Value::as_array)
                 .is_some_and(|children| {
                     children.iter().any(|child| {
                         matches!(
-                            child.get("role").and_then(serde_json::Value::as_str),
+                            child.get("role").and_then(rune::rune_json::Value::as_str),
                             Some("text") | Some("label") | Some("text_run")
                         ) || child
                             .get("name")
-                            .and_then(serde_json::Value::as_str)
+                            .and_then(rune::rune_json::Value::as_str)
                             .is_some_and(|v| !v.trim().is_empty())
                     })
                 });
@@ -2374,11 +2372,11 @@ fn every_icon_only_control_has_an_accessible_name() {
                 *checked += 1;
                 let key = node
                     .get("key")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(rune::rune_json::Value::as_str)
                     .unwrap_or("<unkeyed>");
                 let name = node
                     .get("name")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(rune::rune_json::Value::as_str)
                     .unwrap_or("");
                 assert!(
                     !name.trim().is_empty(),
@@ -2386,7 +2384,10 @@ fn every_icon_only_control_has_an_accessible_name() {
                 );
             }
         }
-        if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+        if let Some(children) = node
+            .get("children")
+            .and_then(rune::rune_json::Value::as_array)
+        {
             for child in children {
                 check_buttons(child, scene, checked);
             }
