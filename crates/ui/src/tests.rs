@@ -1386,6 +1386,57 @@ fn header_rect(rt: &Runtime<App>, id: &str) -> [f32; 4] {
         .rect
 }
 
+/// New: a stored Name width past the library's widest nameplate is released
+/// to auto and saved once. A Fit measured over rows since deleted, or a
+/// library replaced by an import, left the column as wide as a name no row
+/// has any more, and the void before Endpoint was that dead width.
+#[test]
+fn a_stale_name_width_past_the_widest_nameplate_is_released() {
+    let mut h = Harness::new(library());
+    h.load();
+    settle(&mut h.rt, 120);
+    let kit = base_kit(true);
+    let nameplate = |rows: &[ProxyConfig]| {
+        rows.iter()
+            .map(|row| columns::measure(row, ColumnId::Name, kit))
+            .fold(0.0, f32::max)
+    };
+    let auto = (nameplate(&h.rt.state.rows) + FIT_CHROME).max(ColumnId::Name.min_width());
+    assert!(auto < 300.0, "the library's names are short: {auto}");
+
+    // A width no row needs: wider than the widest nameplate.
+    h.rt.update(|app, _| {
+        app.layout.set_width(ColumnId::Name, auto + 170.0);
+        app.sync();
+    });
+    settle(&mut h.rt, 120);
+    assert!(
+        !h.rt.state.layout.is_custom(ColumnId::Name),
+        "the stale width is released to auto"
+    );
+    assert_eq!(
+        header_width(&h.rt, "name"),
+        auto,
+        "and the column is its nameplate's width again"
+    );
+    assert!(
+        matches!(h.jobs.try_recv(), Ok(Job::SaveLayout { .. })),
+        "the release is saved, so it survives a restart"
+    );
+
+    // A width the user chose that the rows still use is theirs to keep.
+    h.rt.update(|app, _| {
+        app.layout.set_width(ColumnId::Name, auto - 20.0);
+        app.sync();
+    });
+    h.frame();
+    assert!(
+        h.rt.state.layout.is_custom(ColumnId::Name),
+        "a width at or under the nameplate is the user's"
+    );
+    assert!(h.jobs.try_recv().is_err(), "and nothing is saved for it");
+}
+
 #[test]
 fn horizontal_scroll_moves_header_and_rows_together() {
     let mut h = Harness::new(library());

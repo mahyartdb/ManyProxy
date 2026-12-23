@@ -186,7 +186,10 @@ fn upstream_cell(upstream: Option<&str>, kit: &'static Kit) -> El {
 /// `Align::End`. A stopped row reads as its zeros, so the column always shows
 /// data; the stored totals are the serving row's. Never a dash.
 fn traffic_cell(traffic: Option<(u64, u64)>, serving: bool, kit: &'static Kit) -> El {
-    let cell = el().key("traffic-cell").w_full().h_full().center_y();
+    // Not full-width: the column is `Align::End`, so the kit justifies this
+    // cell to the column's right edge under its header. A full-width cell
+    // left its values at the column's start, apart from a right-set header.
+    let cell = el().key("traffic-cell").h_full().center_y();
     let (rx, tx) = if serving {
         traffic.unwrap_or((0, 0))
     } else {

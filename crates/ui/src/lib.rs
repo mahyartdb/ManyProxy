@@ -2685,6 +2685,19 @@ impl App {
     /// visibility from the layout, and the shown row order from the sort. Runs
     /// after every change to rows, sort or layout, never per cell.
     fn sync(&mut self) {
+        self.name_width = self.measure_name_column();
+        // A stored Name width past the library's widest nameplate is dead
+        // space: a Fit measured over rows since deleted, or a library
+        // replaced by an import. Released to auto, which is the width the
+        // rows need; a width at or under the nameplate is the user's and stays.
+        if self.layout.is_custom(ColumnId::Name)
+            && self.layout.width(ColumnId::Name) > self.name_width + 0.5
+        {
+            self.layout.reset_width(ColumnId::Name);
+            self.send(Job::SaveLayout {
+                layout: self.layout,
+            });
+        }
         columns::reconcile(&mut self.table, &self.layout);
         self.via = columns::first_hops(&self.rows);
         self.upstreams = columns::upstreams(&self.rows);
@@ -2705,7 +2718,6 @@ impl App {
         self.sorted = sorted.into_iter().map(|row| row.id).collect();
         self.reindex();
         self.visible = self.visible_ids();
-        self.name_width = self.measure_name_column();
     }
 
     /// The width an unset Name column lays out at: the library's widest

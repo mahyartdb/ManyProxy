@@ -127,6 +127,10 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
 pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let nav_state = app.nav_pane;
     let inspector_state = app.inspector;
+    // The kit's shell ground and toolbar band are its deep background. The
+    // contract's chrome bands, the title band and the nav beside it, are the
+    // panel colour; the main pane's paper is `main`'s own column.
+    let panel = palette::tones(kit.dark).panel;
     SplitView::new(main(app, kit, overlays))
         .sidebar(
             &nav_state,
@@ -139,6 +143,7 @@ pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<
             inspector::inspector(app, kit, overlays),
         )
         .toolbar(band(app, kit, crate::commands::palette(app, kit, overlays)))
+        .background(Some(panel))
         .sidebar_toggle(SidebarToggle::new().in_header())
         .flat_main(true)
         .frame_inset(0.0)

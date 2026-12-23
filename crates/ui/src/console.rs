@@ -245,6 +245,9 @@ impl App {
             }))
             .active(Some(active))
             .label(t!("console.views"))
+            // The kit sizes a horizontal strip's tabs to equal shares up to
+            // 224pt; a view switcher is as wide as its words.
+            .intrinsic_widths(true)
             .on_select(|app: &mut App, id: &str, _| app.set_console_tab(id))
             .build(kit)
             // The strip grows into the room the row leaves it: with no width

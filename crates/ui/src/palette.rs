@@ -159,6 +159,10 @@ fn seed(dark: bool, accent: Accent) -> PaletteSeed {
 pub fn kit(dark: bool, accent: Accent) -> Kit {
     let t = tones(dark);
     let mut kit = Kit::from_palette(seed(dark, accent));
+    // The shell's popovers and chrome bands take the contract's panel edge
+    // and row divider, not the kit's alpha borders that brighten over a panel.
+    kit.c.border_base = t.hairline;
+    kit.c.border_weak = t.divider;
     kit.c.success = state(t.serving_text[0], t.serving_fill);
     kit.c.warning = state(t.advisory_text[0], t.advisory_ring);
     kit.c.danger = state(t.failed_text[0], t.failed_fill);
