@@ -52,6 +52,8 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - The bundled SQLite moves to 3.54.1 with its Rust binding, and five other dependencies take a patch or minor update. A library written by the previous version opens, reads and writes under the new one.
 - Every push now measures whether the workspace compiles on Linux and macOS, package by package. It measures and does not gate: no build of the app exists for either system yet.
 - The UI moves to the new Rune and rune-kit revision: the old vendored windowing patches are gone, the app trims Rune's default media, web and extra-codec features to the set it uses, dividers and frames come from the new hairline tokens, the bundled font and SVG licence notices ship under `licenses/`, and a selected row's caret and range follow the kit's own selection model.
+- The import preview lists the configs it will add, by name, under the count; past eight it says how many more. The parse failures are a titled warning banner instead of a line of amber text.
+- The first-run plate's `Add one by hand` and `Import a file or subscription` are outlined buttons, so they read as the two ways in they are.
 
 ### Fixed
 
@@ -67,6 +69,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - In the inspector, a field's label no longer runs into its value, at every text size, and the labels line up as one column.
 - `Clear test results` sits at the right edge under the test URL, where `Change` does, instead of floating mid-panel.
 - The command palette opens under its own button, ending at the button's right edge; it ran to the window's edge and lost its border there.
+- The subscriptions manager's `Auto-refresh` is one labelled row with the switch at its end; its label, help and switch were squeezed onto a single 16pt line. Each subscription reads as one row, and the routing-preset picker lists the global default and every preset with one indent.
 - A selected row's highlight no longer paints over the divider beside the inspector or the nav.
 - The README and the packaging page no longer say the app registers an autostart entry. No build has shipped one since the previous interface was removed.
 ## [0.2.1] - 2026-11-22

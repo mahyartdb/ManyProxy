@@ -305,7 +305,56 @@ fn import_a_file_reaches_the_native_open_dialog() {
     let _ = std::fs::remove_file(&second);
 }
 
-/// Old `tests/library.rs`: the preview's footer commits the import, end to
+/// New: the preview lists the configs it will add, by name, so the user
+/// checks what was found and not only how many. Past a screenful the list
+/// stops and names how many more there are.
+#[test]
+fn the_preview_lists_the_configs_it_will_add() {
+    let mut h = empty();
+    let mut links = String::new();
+    for index in 0..10 {
+        links.push_str(&format!(
+            "vless://11111111-2222-4333-8444-{index:012}@n{index}.example.com:443#edge-{index}\n"
+        ));
+    }
+    let file = std::env::temp_dir().join("manyproxy-import-list-test.txt");
+    std::fs::write(&file, links).expect("the fixture writes");
+    h.rt.update(|app, _| {
+        app.preview = Some(crate::forms::import::Preview::read(
+            crate::forms::import::Intake::files(vec![file.clone()]),
+        ));
+    });
+    h.frame();
+    assert_eq!(
+        texts_under(&h.rt, "import-preview-summary"),
+        ["10 configs in manyproxy-import-list-test.txt"]
+    );
+    let texts: Vec<String> = (0..8)
+        .filter_map(|index| {
+            h.rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("import-found-{index}")))
+                .and_then(|e| e.text)
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        (0..8)
+            .map(|index| format!("edge-{index}"))
+            .collect::<Vec<_>>(),
+        "the first eight names are listed, in intake order"
+    );
+    assert_eq!(
+        texts_under(&h.rt, "import-found-more"),
+        ["and 2 more configs"],
+        "the rest are counted, not listed"
+    );
+    assert!(
+        !built(&h.rt, "import-found-8"),
+        "the list stops at eight and never scrolls the dialog"
+    );
+    let _ = std::fs::remove_file(&file);
+}
 /// end: one press, one write, the dialog closes, and one toast says so.
 #[test]
 fn dialog_footer_ok_commits_import_end_to_end() {
@@ -466,7 +515,7 @@ fn an_ambiguous_multi_source_opens_the_preview() {
         h.jobs.try_recv().is_err(),
         "nothing is written before the user says so"
     );
-    let failures = texts_under(&h.rt, "import-preview-failures").join(" ");
+    let failures = texts_under(&h.rt, "import-preview-problems").join(" ");
     assert!(
         failures.starts_with("1 item did not parse and is skipped."),
         "{failures}"

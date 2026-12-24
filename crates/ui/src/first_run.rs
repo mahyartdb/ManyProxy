@@ -187,8 +187,11 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
+                    // Outlined, not ghost: on an empty plate these are the two
+                    // ways in beside the paste field, and a ghost button is
+                    // bare words until the pointer rests on it.
                     Button::new(t!("first-run.add"))
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Outline)
                         .on_press(|app: &mut App, tx: &mut Tx| {
                             app.open_editor_for_new(crate::forms::EditorKind::Config, tx)
                         })
@@ -197,7 +200,7 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 )
                 .child(
                     Button::new(t!("first-run.import"))
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Outline)
                         .on_press(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
                         .build(kit)
                         .key("empty-import"),

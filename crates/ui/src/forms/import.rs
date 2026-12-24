@@ -72,6 +72,9 @@ pub struct Preview {
     pub intake: Intake,
     /// The files' names, without their folders.
     pub names: Vec<String>,
+    /// The names of the configs the preview found, in the order the intake
+    /// holds them: what the commit will add, so the user checks it first.
+    pub found: Vec<String>,
     /// How many configs the preview found.
     pub configs: usize,
     /// The first link that did not parse, at the user's level.
@@ -88,6 +91,11 @@ impl Preview {
         let lines = source_lines(&intake.text);
         Preview {
             names: file_names(&intake.files),
+            found: batch
+                .configs
+                .iter()
+                .map(|config| config.name.clone())
+                .collect(),
             configs: batch.configs.len(),
             failures: batch.failures.len() + unreadable.len(),
             first_failure: batch

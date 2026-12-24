@@ -16,8 +16,10 @@ use manyproxy_core::{
     format_interval_secs, http_subscription_warning, redact_link, subscription_fetch_policy,
     Subscription, SubscriptionFetchPolicy, DEFAULT_AUTO_REFRESH_SECS, DEFAULT_GROUP,
 };
-use rune::{col, row, text, El, TextEdit, Tx};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
+use rune::{col, el, row, text, El, TextEdit, Tx};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Divider, Kit, ListRow, SegmentedControl, Switch,
+};
 
 use crate::dialog::{dialog_field, field_control, labelled_input};
 use crate::t;
@@ -263,15 +265,26 @@ impl SubForm {
                 ),
             ))
             .child(
-                Switch::new(self.auto_refresh)
-                    .label(t!("form.sub.auto.label"))
+                // A titled row with the switch at its end, as the Settings
+                // page lays its switch cards out: the kit's bare `Switch`
+                // keeps its label, description and control on one 16pt line.
+                ListRow::new(t!("form.sub.auto.label"))
+                    .key("sub-auto-row")
                     .description(t!("form.sub.auto.help"))
-                    .on_toggle(|app: &mut crate::App| {
-                        app.sub_form.auto_refresh = !app.sub_form.auto_refresh;
-                        app.sub_form.touch();
-                    })
-                    .build(kit)
-                    .key("sub-auto"),
+                    .trailing(
+                        Switch::new(self.auto_refresh)
+                            .label(t!("form.sub.auto.label"))
+                            .hide_label()
+                            .on_toggle(|app: &mut crate::App| {
+                                app.sub_form.auto_refresh = !app.sub_form.auto_refresh;
+                                app.sub_form.touch();
+                            })
+                            .build(kit)
+                            // The switch keeps the key a press and a test
+                            // reach it by; the row is its frame.
+                            .key("sub-auto"),
+                    )
+                    .build(kit),
             )
             .child(
                 col()
@@ -403,88 +416,99 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
                 interval = interval_label(sub.interval_secs)
             )
         };
+        let refresh = {
+            let id = id.clone();
+            Button::new(t!("nav.source.refresh"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut crate::App| app.refresh_source(&id))
+                .build(kit)
+                .key(format!("sub-refresh-{}", sub.id))
+        };
+        let edit = {
+            let target = sub.clone();
+            let edit_key = format!("sub-edit-{}", sub.id);
+            let editing_this = editing == Some(sub.id.as_str());
+            Button::new(t!("dialog.edit"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .expanded(editing_this)
+                .on_press(move |app: &mut crate::App| app.edit_subscription(&target))
+                .build(kit)
+                .key(edit_key)
+        };
+        let remove = {
+            let id = id.clone();
+            Button::new(t!("dialog.remove"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut crate::App| app.remove_subscription(&id))
+                .build(kit)
+                .key(format!("sub-remove-{}", sub.id))
+        };
+        let url_line = tf!(
+            "form.sub.url-line",
+            url = redact_link(sub.url.expose()),
+            auto = crate::i18n::text(if sub.auto_refresh {
+                tk!("console.on")
+            } else {
+                tk!("console.off")
+            })
+        );
+        // The kit's `ListRow` takes one muted description; this row's detail
+        // is its own tone, because a failed refresh reads as one. So the row
+        // is laid out here to the kit row's shape: the dot leads the name,
+        // the two lines sit under it, and the verbs end the row.
+        let pad = 20.0;
         list = list.child(
-            col()
+            row()
                 .key(format!("sub-row-{}", sub.id))
                 .w_full()
-                .gap(2.0)
+                .items_start()
+                .gap(8.0)
+                .py(6.0)
+                .px(pad * 0.5)
+                .radius(kit.radius.md)
+                .child(el().key("sub-row-dot").w(8.0).h(20.0).center().child(
+                    crate::nav::freshness_dot(failed, sub.last_refresh_at.is_some(), kit),
+                ))
                 .child(
-                    row()
-                        .key("sub-row-head")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(crate::nav::freshness_dot(
-                            failed,
-                            sub.last_refresh_at.is_some(),
-                            kit,
-                        ))
+                    col()
+                        .key("sub-row-text")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
                         .child(
                             text(sub.label.clone())
                                 .key("sub-row-label")
                                 .font(kit.ty.ui_medium)
                                 .color(kit.c.text_base)
-                                .truncate()
-                                .shrink()
-                                .min_w(0.0)
-                                .grow(1.0),
+                                .truncate(),
                         )
                         .child(
-                            Button::new(t!("nav.source.refresh"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press({
-                                    let id = id.clone();
-                                    move |app: &mut crate::App| app.refresh_source(&id)
-                                })
-                                .build(kit)
-                                .key(format!("sub-refresh-{}", sub.id)),
+                            text(detail)
+                                .key("sub-row-detail")
+                                .font(kit.ty.small)
+                                .color(tone)
+                                .wrap(),
                         )
                         .child(
-                            Button::new(t!("dialog.edit"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .expanded(editing == Some(sub.id.as_str()))
-                                .on_press({
-                                    let sub = sub.clone();
-                                    move |app: &mut crate::App| app.edit_subscription(&sub)
-                                })
-                                .build(kit)
-                                .key(format!("sub-edit-{}", sub.id)),
-                        )
-                        .child(
-                            Button::new(t!("dialog.remove"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press({
-                                    let id = id.clone();
-                                    move |app: &mut crate::App| app.remove_subscription(&id)
-                                })
-                                .build(kit)
-                                .key(format!("sub-remove-{}", sub.id)),
+                            text(url_line)
+                                .key("sub-row-url")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
+                                .truncate(),
                         ),
                 )
                 .child(
-                    text(detail)
-                        .key("sub-row-detail")
-                        .font(kit.ty.small)
-                        .color(tone)
-                        .truncate(),
-                )
-                .child(
-                    text(tf!(
-                        "form.sub.url-line",
-                        url = redact_link(sub.url.expose()),
-                        auto = crate::i18n::text(if sub.auto_refresh {
-                            tk!("console.on")
-                        } else {
-                            tk!("console.off")
-                        })
-                    ))
-                    .key("sub-row-url")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .truncate(),
+                    row()
+                        .key("sub-row-actions")
+                        .gap(2.0)
+                        .shrink()
+                        .child(refresh)
+                        .child(edit)
+                        .child(remove),
                 ),
         );
     }

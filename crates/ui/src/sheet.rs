@@ -13,8 +13,8 @@ use manyproxy_core::preset::{
 use manyproxy_core::{lan_confirm_description, lan_confirm_text, ColumnLayout, LAN_CONFIRM_TITLE};
 use rune::{col, el, row, text, El, Tx};
 use rune_kit::{
-    Badge, Button, ButtonVariant, Checkbox, Collapsible, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit,
+    Badge, Button, ButtonVariant, Callout, Checkbox, Collapsible, ControlSize, Dialog, Divider,
+    IconButton, IconButtonVariant, Kit, ListRow,
 };
 
 use crate::dialog::{
@@ -374,10 +374,13 @@ fn config_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// shows are what it read, and the toast after is what was written.
 fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mut Vec<El>) {
     let tones = crate::palette::tones(kit.dark);
+    // What the commit will add, by name: the preview is a check, and a count
+    // cannot be checked. The list stops at a screenful and names the rest.
+    const LISTED: usize = 8;
     let mut found = col()
         .key("import-preview-found")
         .w_full()
-        .gap(4.0)
+        .gap(6.0)
         .padding(10.0)
         .radius(kit.radius.md)
         .fill(tones.panel)
@@ -398,6 +401,45 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
                 .wrap(),
         );
     }
+    if !preview.found.is_empty() {
+        let mut list = col()
+            .key("import-preview-list")
+            .w_full()
+            .gap(2.0)
+            .pt(4.0)
+            .child(
+                Divider::horizontal()
+                    .build(kit)
+                    .key("import-preview-list-divider"),
+            )
+            .child(
+                text(t!("dialog.import.found"))
+                    .key("import-preview-list-title")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted),
+            );
+        for (index, name) in preview.found.iter().enumerate().take(LISTED) {
+            list = list.child(
+                text(name.clone())
+                    .key(format!("import-found-{index}"))
+                    .font(kit.ty.mono.features("'tnum' 1"))
+                    .color(kit.c.text_base)
+                    .truncate(),
+            );
+        }
+        if preview.found.len() > LISTED {
+            list = list.child(
+                text(tpf!(
+                    "dialog.import.found-more",
+                    preview.found.len() - LISTED
+                ))
+                .key("import-found-more")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+            );
+        }
+        found = found.child(list);
+    }
     let mut body = col()
         .key("import-preview-body")
         .w_full()
@@ -407,29 +449,18 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
         .child(found);
     if let Some(first) = &preview.first_failure {
         body = body.child(
-            col()
-                .key("import-preview-problems")
-                .w_full()
-                .padding(10.0)
-                .radius(kit.radius.md)
-                .fill(tones.panel)
-                .border(1.0, tones.hairline)
-                .child(
-                    text(tf!(
-                        "dialog.import.failures",
-                        counted = crate::forms::import::counted(
-                            preview.failures,
-                            "item did not parse and is skipped",
-                            "items did not parse and are skipped"
-                        ),
-                        first = first
-                    ))
-                    .key("import-preview-failures")
-                    .role("status")
-                    .font(kit.ty.ui)
-                    .color(tones.advisory_text[0])
-                    .wrap(),
-                ),
+            Callout::warning()
+                .title(tf!(
+                    "dialog.import.failures",
+                    counted = crate::forms::import::counted(
+                        preview.failures,
+                        "item did not parse and is skipped",
+                        "items did not parse and are skipped"
+                    ),
+                    first = first
+                ))
+                .build(kit)
+                .key("import-preview-problems"),
         );
     }
     body = body.child(crate::dialog::dialog_footer(
@@ -1420,34 +1451,13 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
                 .wrap(),
         )
         .child(
-            row()
+            // The global default, as the first row of the same list: one
+            // indent and rhythm for it and the presets under it.
+            ListRow::new(t!("inspector.preset.proxy-all"))
                 .key("preset-attach-proxy-all")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .key("preset-attach-proxy-all-info")
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(t!("inspector.preset.proxy-all"))
-                                .key("preset-attach-name")
-                                .font(kit.ty.ui_medium)
-                                .color(kit.c.text_base)
-                                .truncate(),
-                        )
-                        .child(
-                            text(t!("form.preset.global.proxy-all.description"))
-                                .key("preset-attach-proxy-all-desc")
-                                .font(kit.ty.small)
-                                .color(kit.c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(if proxy_all_attached {
+                .control_size(ControlSize::Small)
+                .description(t!("form.preset.global.proxy-all.description"))
+                .trailing(if proxy_all_attached {
                     Button::new(t!("form.preset.detach"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -1456,13 +1466,15 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
                         .key("preset-detach")
                 } else {
                     Button::new(t!("form.preset.attach"))
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(|app: &mut App| {
                             app.attach_preset(Some(GLOBAL_PRESET_PROXY_ALL_ID.to_owned()))
                         })
                         .build(kit)
                         .key("preset-attach-proxy-all-btn")
-                }),
+                })
+                .build(kit),
         );
     if app.presets.is_empty() {
         list = list.child(
@@ -1481,36 +1493,31 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     for preset in &app.presets {
         let attached = config.preset_id.as_deref() == Some(preset.id.as_str());
         let id = preset.id.clone();
+        let verb = if attached {
+            Button::new(t!("form.preset.detach"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.attach_preset(None))
+                .build(kit)
+                .key("preset-detach")
+        } else {
+            Button::new(t!("form.preset.attach"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut App| app.attach_preset(Some(id.clone())))
+                .build(kit)
+                .key(format!("preset-attach-{}", preset.id))
+        };
+        // One kit row per preset, as the manager lists it: its name, the
+        // usage line the manager shows for it, and Attach as the row's
+        // trailing control.
         rows = rows.child(
-            row()
+            ListRow::new(preset.name.clone())
                 .key(format!("preset-attach-row-{}", preset.id))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(preset.name.clone())
-                        .key("preset-attach-name")
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(if attached {
-                    Button::new(t!("form.preset.detach"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |app: &mut App| app.attach_preset(None))
-                        .build(kit)
-                        .key("preset-detach")
-                } else {
-                    Button::new(t!("form.preset.attach"))
-                        .control_size(ControlSize::Small)
-                        .on_press(move |app: &mut App| app.attach_preset(Some(id.clone())))
-                        .build(kit)
-                        .key(format!("preset-attach-{}", preset.id))
-                }),
+                .control_size(ControlSize::Small)
+                .description(row_detail(preset, app.preset_attachments(&preset.id)))
+                .trailing(verb)
+                .build(kit),
         );
     }
     let list = list.child(rows);
