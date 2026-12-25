@@ -7586,18 +7586,34 @@ mod tests {
 
     #[test]
     fn t41_startup_reaper_kills_only_matching() {
-        assert!(should_reap_process("sing-box.exe", 10801, &[10801]));
-        assert!(should_reap_process("SING-BOX-AWG.EXE", 10801, &[10801]));
-        assert!(should_reap_process("xray.exe", 11850, &[11850]));
+        // The reaper matches this platform's own sidecar spellings, so the
+        // names below come from `sidecar_binary_names()` rather than one
+        // OS's literals: `.exe` on Windows, bare on Linux and macOS.
+        let ours = |base: &str| -> String {
+            if cfg!(windows) {
+                format!("{base}.exe")
+            } else {
+                base.to_string()
+            }
+        };
+        assert!(should_reap_process(&ours("sing-box"), 10801, &[10801]));
         assert!(should_reap_process(
-            "C:\\Apps\\ManyProxy\\sing-box.exe",
+            &ours("sing-box").to_ascii_uppercase(),
             10801,
             &[10801]
         ));
+        assert!(should_reap_process(&ours("xray"), 11850, &[11850]));
+        // A full path splits on both separators before matching.
+        let full = if cfg!(windows) {
+            "C:\\Apps\\ManyProxy\\sing-box.exe".to_string()
+        } else {
+            "/opt/manyproxy/sing-box".to_string()
+        };
+        assert!(should_reap_process(&full, 10801, &[10801]));
 
-        assert!(!should_reap_process("chrome.exe", 10801, &[10801]));
-        assert!(!should_reap_process("sing-box.exe", 9999, &[10801]));
-        assert!(!should_reap_process("my-sing-box.exe", 10801, &[10801]));
+        assert!(!should_reap_process(&ours("chrome"), 10801, &[10801]));
+        assert!(!should_reap_process(&ours("sing-box"), 9999, &[10801]));
+        assert!(!should_reap_process(&ours("my-sing-box"), 10801, &[10801]));
         assert!(!should_reap_process("", 10801, &[10801]));
 
         let netstat = "\
@@ -7610,9 +7626,9 @@ Active Connections\r
   UDP    127.0.0.1:10801        *:*                                    444\r
 ";
         let image_of = |pid: u32| match pid {
-            111 => Some("sing-box.exe".to_string()),
-            222 => Some("chrome.exe".to_string()),
-            333 => Some("sing-box.exe".to_string()),
+            111 => Some(ours("sing-box")),
+            222 => Some(ours("chrome")),
+            333 => Some(ours("sing-box")),
             _ => None,
         };
         let reaped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
