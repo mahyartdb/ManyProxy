@@ -368,12 +368,24 @@ mod tests {
             file_names(&[
                 PathBuf::from("/tmp/a.conf"),
                 PathBuf::from("b.json"),
-                PathBuf::from("C:\\drops\\home.txt"),
+                // A Windows drive path only splits on Windows: on Unix the
+                // backslash is a legal filename character, and `file_name`
+                // keeps the whole string. No real user hands the dialog a
+                // foreign platform's path - the file dialog and drag-drop
+                // both speak the running platform - so the assert pins the
+                // platform's own reading.
+                PathBuf::from(if cfg!(windows) {
+                    "C:\\drops\\home.txt"
+                } else {
+                    "/drops/home.txt"
+                }),
             ]),
             ["a.conf", "b.json", "home.txt"]
         );
         assert!(file_names(&[]).is_empty());
-        // Core's own label, which the dialog's words reuse, drops folders too.
+        // Core's own label, which the dialog's words reuse, drops folders
+        // too: `file_basename` splits on both separators, so the Windows
+        // literal reads the same on every platform.
         assert_eq!(
             manyproxy_core::import_files_label(Some("C:\\drops\\home.conf"), None),
             Some("File: home.conf".to_owned())
