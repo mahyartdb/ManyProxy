@@ -3,13 +3,13 @@
 # Bumps are reviewed in PRs: changing a digest here changes what the release
 # workflow is allowed to extract and execute, so the diff must name the new
 # upstream version and cite the asset it came from.
-# The mihomo release publishes NO checksum-style asset (no SHA256SUMS, no
-# .dgst), so there is no upstream manifest to corroborate against. These
-# digests were computed from the pinned upstream assets and matched the
-# `digest` field GitHub records on each asset in the releases API. The
-# committed pin is the ONLY authenticity check.
-# The darwin and linux lines are pinned ahead of the macOS and Linux rows;
-# no workflow reads them yet.
+# The mihomo release publishes no checksum asset (no SHA256SUMS, no .dgst).
+# GitHub records a `digest` on every release asset, and each pin below equals
+# it, so a new pin can be corroborated before it is committed; the workflow
+# enforces only the committed pin. See PACKAGING.md, section 5.
+# Five of the six lines are read by the release rows in
+# .github/workflows/release.yml. The darwin-amd64 line is pinned for a macOS
+# Intel row that does not exist yet; no workflow reads it.
 #
 # Format: <lowercase hex sha256>  <filename>
 cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79  mihomo-windows-amd64-compatible-v1.19.34.zip

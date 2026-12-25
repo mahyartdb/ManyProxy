@@ -1,10 +1,13 @@
 name: portability
 
-# Measures, never gates: the workspace has never been built on Linux or macOS, so
-# the first runs are expected to be RED until the platform work lands. A red here
-# is a measurement, not flakiness. Each package is checked on its own so one
-# broken crate cannot hide the next; the summary lists every crate that broke and
-# the job then fails, so the run is red exactly when the workspace does not check.
+# Measures, never gates: it tells you, per OS, which step of the gate would
+# fail there, without failing the commit. Linux x64 `cargo check` has been
+# green; the suite itself had never run on Linux or macOS before this job ran
+# it, so red test rows are expected until the platform work lands, and a red
+# here is a measurement, not flakiness. Each step logs to its own file so one
+# broken crate or test cannot hide the next; the summary lists every step that
+# broke and the failing tests by name. The release rows (.github/workflows/
+# release.yml) are where the same gate decides whether an asset may exist.
 on:
   push:
     branches: [master, integration]
@@ -19,23 +22,26 @@ concurrency:
 permissions: {}
 
 env:
-  # Same CI-only cargo settings as ci.yml: `cargo check` writes no binaries and
-  # never reads debug info, so incremental state and PDBs would only bloat the
-  # cache. Neither changes what a check proves.
+  # Same CI-only cargo settings as ci.yml: incremental state bloats the cache
+  # and debug info is never read here. The test step builds test profiles, so
+  # their debug info is off too, exactly as ci.yml has it.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # The same images the release rows build on, so a measurement here
+        # describes the runner a release will meet.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,11 +58,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libfreetype6-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 
-      - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: portability-${{ runner.os }}
+          # matrix.os, not runner.os: Linux x64 and Linux arm64 share
+          # runner.os=Linux and would overwrite each other's cache.
+          shared-key: portability-${{ matrix.os }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       # Logs go to files, not only the console: the summary below counts `error`
       # lines per file, and the artifact keeps the full text of every check. The
@@ -85,6 +99,41 @@ jobs:
           cargo check --locked --workspace 2>&1 | tee check-workspace.log || rc=$?
           echo "$rc" > check-workspace.status
 
+      # The rest of the gate the release rows run, measured here per OS before
+      # any tag. These compile far more than `cargo check`, so they run only
+      # once the checks above say the workspace builds at all.
+      - name: Format
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --check 2>&1 | tee gate-fmt.log || rc=$?
+          echo "$rc" > gate-fmt.status
+
+      - name: Clippy
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee gate-clippy.log || rc=$?
+          echo "$rc" > gate-clippy.status
+
+      # `--profile ci` sets fail-fast = false (.config/nextest.toml), so one
+      # red test does not hide the others: the point of this job is to list
+      # everything that differs on this OS.
+      - name: Tests
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo nextest run --locked --workspace --profile ci 2>&1 | tee gate-test.log || rc=$?
+          echo "$rc" > gate-test.status
+
+      # nextest does not run doctests, so they are measured on their own.
+      - name: Doctests
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo test --locked --workspace --doc 2>&1 | tee gate-doc.log || rc=$?
+          echo "$rc" > gate-doc.status
+
       # Counts `^error` lines per log into the step summary, then fails the job
       # when any check logged an error or exited non-zero. `continue-on-error`
       # above keeps later checks running; only this step decides the job's
@@ -96,11 +145,11 @@ jobs:
         run: |
           failed=0
           {
-            echo "## Portability on ${RUNNER_OS}"
+            echo "## Portability on ${RUNNER_OS} (${{ matrix.os }})"
             echo
-            echo "| Check | \`error\` lines | Exit | Result |"
+            echo "| Step | \`error\` lines | Exit | Result |"
             echo "| --- | ---: | ---: | --- |"
-            for log in check-core.log check-ui.log check-workspace.log; do
+            for log in check-core.log check-ui.log check-workspace.log gate-fmt.log gate-clippy.log gate-test.log gate-doc.log; do
               if [ ! -f "$log" ]; then
                 echo "| $log | - | - | did not run |"
                 failed=1
@@ -115,9 +164,27 @@ jobs:
                 echo "| $log | 0 | 0 | green |"
               fi
             done
+            # The failing tests by name, so a red test row can be acted on
+            # without opening the artifact. nextest marks each with FAIL [
+            if [ -f gate-test.log ]; then
+              red_tests=$(grep -E '^\s+FAIL\[' gate-test.log | sed -E 's/^\s+FAIL\[[^]]*\]\s+//' | sort -u || true)
+              if [ -n "$red_tests" ]; then
+                echo
+                echo "### Failing tests"
+                echo
+                echo '```'
+                echo "$red_tests"
+                echo '```'
+              fi
+              summary_line=$(grep -E '^\s+Summary \[' gate-test.log | tail -n 1 || true)
+              if [ -n "$summary_line" ]; then
+                echo
+                echo "$summary_line"
+              fi
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$failed" -ne 0 ]; then
-            echo "the workspace does not check on ${RUNNER_OS} — see the table above and the portability-${RUNNER_OS} artifact" >&2
+            echo "the gate does not pass on ${{ matrix.os }} — see the table above and the portability-${{ matrix.os }} artifact" >&2
             exit 1
           fi
 
@@ -125,7 +192,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: portability-${{ runner.os }}
+          name: portability-${{ matrix.os }}
           path: |
             '*.log'
             '*.status'

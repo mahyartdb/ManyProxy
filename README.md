@@ -1,42 +1,78 @@
 # ManyProxy
 
-ManyProxy is a Windows desktop app for a personal library of proxy
-configurations. It stores the configs, imports share links, files and
-subscriptions, and serves each config on its own loopback endpoint -
-`socks5://127.0.0.1:<port>` and `http://127.0.0.1:<port>` - so individual apps
-can be pointed at the proxy they need.
+ManyProxy is a desktop app for a personal library of proxy configurations.
+It stores the configs, imports share links, files and subscriptions, and
+serves each config on its own loopback endpoint - `socks5://127.0.0.1:<port>`
+and `http://127.0.0.1:<port>` - so individual apps can be pointed at the proxy
+they need.
 
 It is local-only by design: **no system proxy, no TUN interface, no DNS rewrite,
 no elevation.** Nothing outside the app folder and its own data folder is
 changed. Health testing (URL test) shows which endpoints actually work.
 
-## Supported platform
+## Supported platforms
 
-- **Windows 10/11, x64 (windows-amd64)** - the only supported target today.
-- `windows-arm64` is drafted behind a gated release row (see
-  `.github/workflows/release.yml`); it is not supported yet.
-- Linux and macOS are tracked as an aspiration only (issue
-  [#6](https://github.com/mahyartdb/ManyProxy/issues/6)), not supported.
+Every target ships as one folder you unzip or untar anywhere and run. No
+installer, no administrator rights, no writes outside the folder.
+
+| Target | Archive | Status |
+| --- | --- | --- |
+| Windows 10/11, x64 | `manyproxy-v<tag>-windows-amd64.zip` | Supported |
+| Windows 11 on ARM | `manyproxy-v<tag>-windows-arm64.zip` | Supported |
+| Linux, x64 (glibc 2.39+) | `manyproxy-v<tag>-linux-amd64.tar.gz` | Gated: see below |
+| Linux, arm64 (glibc 2.39+) | `manyproxy-v<tag>-linux-arm64.tar.gz` | Gated: see below |
+| macOS 15+, Apple silicon | `manyproxy-v<tag>-macos-arm64.tar.gz` | Gated: see below |
+
+**Gated** means a target's archive exists on a release only when that
+release's full gate - format, lint, and the whole test suite - passed on that
+OS and CPU, and the engine verified there. The release notes end with one line
+per gated target saying whether it was green and published, or red and absent.
+A red row never holds back another: the Windows x64 release always ships on
+its own gate. If your platform's archive is missing from a release, that row
+was red for it; the notes say so.
+
+Not built: Windows on 32-bit x86, macOS on Intel, and Linux on musl (Alpine).
+The Linux builds are made on Ubuntu 24.04 and need its glibc, 2.39, or a newer
+one; they do not run on an older distribution.
 
 There is no web, mobile, or CLI edition - only the native desktop app.
 
-## Install (portable ZIP)
+## Install
 
-1. Download `manyproxy-v<tag>-windows-amd64.zip` from
-   [GitHub Releases](https://github.com/mahyartdb/ManyProxy/releases) and unzip it
-   anywhere you like (a normal folder, another drive, a USB stick).
-2. Keep the unzipped files together in one folder. The ZIP holds exactly
-   `manyproxy.exe`, `mihomo.exe`, `README.md`, `THIRD-PARTY-NOTICES.md` and
-   `licenses/`.
-3. Run `manyproxy.exe`. No installer, no administrator rights, no AppData or
-   Program Files writes - the defaults bind to loopback only.
+1. Download the archive for your platform from
+   [GitHub Releases](https://github.com/mahyartdb/ManyProxy/releases) and
+   unpack it anywhere you like: a normal folder, another drive, a USB stick.
+   On Linux and macOS, in a terminal:
+   `tar -xzf manyproxy-v<tag>-<target>.tar.gz`.
+2. Keep the files together in one folder. It holds exactly `manyproxy` and
+   `mihomo` (`manyproxy.exe` and `mihomo.exe` on Windows), `README.md`,
+   `THIRD-PARTY-NOTICES.md` and `licenses/`.
+3. Run `manyproxy.exe`, or on Linux and macOS `./manyproxy` from inside the
+   folder. The defaults bind to loopback only.
 
-The engines ship in the ZIP, so there is nothing to download or place before
-the first run. See [docs/user/cores.md](docs/user/cores.md) for the engine
-ManyProxy runs.
+The engine ships in the archive, so there is nothing to download or place
+before the first run. See [docs/user/cores.md](docs/user/cores.md) for the
+engine ManyProxy runs.
 
-The beta has no code-signing story. Each release publishes `SHA256SUMS.txt`
-plus Sigstore provenance and SBOM attestations; see
+On macOS, both binaries are unsigned and not notarized. A browser download
+marks them quarantined and Gatekeeper refuses them: `"manyproxy" cannot be
+opened because the developer cannot be verified`. Remove the mark once, for
+the whole folder, then run from a terminal:
+
+```sh
+xattr -dr com.apple.quarantine manyproxy-v<tag>-macos-arm64
+./manyproxy-v<tag>-macos-arm64/manyproxy
+```
+
+A download made with `curl` or `wget` is not marked and needs no such step.
+
+On Linux there is no tray icon in this build, so closing the window quits
+ManyProxy instead of hiding it; the confirm that names running rows still
+appears first. Run `./manyproxy` from the folder.
+
+The beta has no code-signing story. Each target publishes its own
+`SHA256SUMS-<target>.txt` (`SHA256SUMS.txt` for Windows x64), and releases
+after v0.2.1 also carry Sigstore provenance and SBOM attestations; see
 [SECURITY.md](SECURITY.md) for how to verify a download.
 
 ### Updating
@@ -50,7 +86,8 @@ want to keep the old library).
 
 ## Where data lives
 
-Everything the app writes lives in `data\` **beside `manyproxy.exe`**:
+Everything the app writes lives in a `data` folder **beside the ManyProxy
+executable** (`manyproxy.exe` on Windows, `manyproxy` elsewhere):
 
 | Path | Contents |
 | --- | --- |
@@ -59,13 +96,17 @@ Everything the app writes lives in `data\` **beside `manyproxy.exe`**:
 | `data\manyproxy-logs.txt` | Visible session logs |
 | `data\library.db.bak-*`, `data\library.db.corrupt-*` | Automatic backups and quarantine copies |
 
-Secrets at rest are sealed with Windows DPAPI (user scope, `dpapi1:` prefix),
-and logs, URLs and labels are redacted. **Copy URLs** puts the bind and port on
-the clipboard, never a credential. A library file is sealed for the user
-account and the system that sealed it: copied elsewhere, it does not open.
+(The table shows the Windows spelling; elsewhere the folder separator is `/`.)
 
-**Uninstall = delete the folder.** There is no installer, no uninstaller, and no
-registry state. Data outside the app
+Secrets at rest are sealed by the OS keystore for the signed-in user: Windows
+DPAPI (user scope, `dpapi1:` prefix), the macOS Keychain (`keychain1:`), or
+the Linux Secret Service (`secrets1:`). Logs, URLs and labels are redacted.
+**Copy URLs** puts the bind and port on the clipboard, never a credential. A
+library file is sealed for the user account and the system that sealed it:
+copied elsewhere, it does not open.
+
+**Uninstall = delete the folder.** There is no installer, no uninstaller, and
+on Windows no registry state. Data outside the app
 folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
 `MANYPROXY_LOGS` environment variables override the paths above for testing.
 
@@ -161,9 +202,11 @@ reads no release feed. These are durable constraints, covered by the
 - **Subscription refresh failed.** The subscription keeps its last-good members
   and shows the error. Common causes: unreachable URL, non-2xx response, a body
   over 8 MiB, a fetch that takes longer than 20 s, or a non-UTF-8 body.
-- **SmartScreen / antivirus warning.** Unsigned fresh binaries that spawn
-  engines and listen on loopback routinely trip heuristics. Verify the file
-  against `SHA256SUMS.txt`; never disable antivirus.
+- **SmartScreen / antivirus warning** (Windows), **Gatekeeper** (macOS).
+  Unsigned fresh binaries that spawn engines and listen on loopback routinely
+  trip heuristics. Verify the file against `SHA256SUMS-<target>.txt`; never
+  disable antivirus. On macOS, see the quarantine step under
+  [Install](#install).
 
 ## Import formats
 
@@ -233,9 +276,11 @@ cargo test --locked        # live proofs are opt-in and skipped by default
 Live proofs need a local `mihomo.exe` plus `MANYPROXY_MIHOMO_BIN`
 and `MANYPROXY_LIVE_CHECK=1`; CI runs
 them from `.github/workflows/live.yml` only.
-Cross-OS `cargo check` runs on Linux and macOS from
-`.github/workflows/portability.yml` to measure portability as platform work
-lands.
+On Linux and macOS the whole gate - format, lint, the test suite and the
+doctests - runs from `.github/workflows/portability.yml` on every push, to
+measure portability as platform work lands. It never fails the commit; the
+release workflow (`.github/workflows/release.yml`) is where the same gate
+decides whether a Linux or macOS archive may exist.
 
 The UI is built on Rune (`anomalyco/rune`, pinned by the `rune` entries in
 `Cargo.toml`); `cargo run` builds it from the same lockfile.

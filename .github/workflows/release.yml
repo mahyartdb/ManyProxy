@@ -11,14 +11,14 @@ name: release
 # every sidecar URL below is a public constant.
 #
 # PIN DISCIPLINE
-# - mihomo 1.19.34 — MetaCubeX's official release assets (zips), one per
-#   arch. The release publishes NO checksum-style asset (no SHA256SUMS, no
-#   .dgst), so there is no upstream manifest to corroborate against: the
-#   committed pin in pins/sidecars.sha256 is the only authenticity check,
-#   and the binary reporting the pinned version is the identity check (the
-#   same check live.yml performs). Same version as .github/workflows/live.yml;
-#   workflows cannot share env across files, so the value is duplicated here
-#   with this comment as the cross-link.
+# - mihomo 1.19.34 - MetaCubeX's official release assets, one per OS and
+# arch: zips on Windows, a bare gzipped executable on Linux and macOS. The
+# release publishes no checksum asset. GitHub records a `digest` on every
+# asset and each committed pin in pins/sidecars.sha256 equals it; the
+# workflow enforces the committed pin, and the binary reporting the pinned
+# version is the identity check (the same check live.yml performs). Same
+# version as .github/workflows/live.yml; workflows cannot share env across
+# files, so the value is duplicated here with this comment as the cross-link.
 #
 # ARM64 note: the windows-arm64 row (job `windows-arm64` below plus the
 # `release-body` coordination job) uses the same pin discipline on the arm64
@@ -28,6 +28,18 @@ name: release
 # Runner caveat: the free windows-11-arm runner is available to public repos
 # (release-time property — human step). Until the repo is public this job is
 # drafted but rehearses nowhere; the amd64 row is unaffected either way.
+#
+# Linux and macOS rows (job `unix`): the same gated pattern per target, and
+# the same honesty rule: an asset appears only when that target's full gate
+# is green on that OS and the pinned engine verifies there. Each row stands
+# alone: a red row publishes nothing for its target and the release body says
+# so, while every green row and the windows-amd64 release are unaffected.
+# They are `.tar.gz`, not `.zip`, because a ZIP made portably drops the
+# executable bit the two binaries need; a tarball keeps it and is still one
+# folder to move. macOS is arm64 only: the pinned darwin asset is an arm64
+# Mach-O, and it is built and gated on an arm64 runner. The engine's `.gz`
+# assets are a bare gzipped executable each (checked against the pinned
+# bytes), not archives.
 
 on:
   push:
@@ -60,6 +72,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   MIHOMO_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip"
   MIHOMO_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-arm64-v1.19.34.zip"
+  MIHOMO_LINUX_AMD64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz"
+  MIHOMO_LINUX_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-arm64-v1.19.34.gz"
+  MIHOMO_MACOS_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz"
 
 jobs:
   # A tag can point at a commit whose advisory database has since changed, so
@@ -386,10 +401,10 @@ jobs:
           - Unzip anywhere; ``manyproxy.exe`` + the mihomo engine sit beside it; no installer, no admin needed (loopback defaults).
           - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the license texts under ``licenses/`` (``GPL-3.0.txt`` for the engine, plus the bundled font and SVG notices).
           - Sidecar pin shipped as-is: mihomo $env:MIHOMO_VERSION (MetaCubeX/mihomo).
-          - windows-amd64 gate: fmt → clippy → test run in this workflow BEFORE the release build (and per commit in ci.yml), so a tag on an un-gated commit ships nothing; sidecar pins shipped as listed above; live proofs stay opt-in in live.yml and out of the release path (amd64-only — accepted asymmetry).
-          - Signed attestations: build provenance and an SPDX SBOM attestation for the zip are signed by GitHub Actions (Sigstore). Verify with ``gh attestation verify --owner mahyartdb manyproxy-v$env:VER-windows-amd64.zip``.
-          - ``SHA256SUMS.txt`` covers every published file — the zip, both binaries, the SBOM, and both attestation bundles (this build has no code-signing story; hashes are the honesty floor).
-          - No auto-update: the app never downloads or replaces executables. It checks the release feed once a week; Settings → Updates can turn that off. Updating = replacing the folder by hand. Data lives in ``data\`` beside the exe; deleting the folder uninstalls cleanly.
+          - Every target is gated: fmt → clippy → test run in this workflow BEFORE the release build, on the OS and CPU that target ships for. A red gate publishes nothing for that target; the per-target lines at the end of these notes say which rows were green.
+          - Signed attestations: build provenance and an SPDX SBOM attestation for each archive are signed by GitHub Actions (Sigstore). Verify with ``gh attestation verify <archive> --repo mahyartdb/ManyProxy``.
+          - ``SHA256SUMS*.txt`` covers every published file of its target — the archive, both binaries, the SBOM, and both attestation bundles (this build has no code-signing story; hashes are the honesty floor).
+          - No update check: this build reads no release feed and never downloads or replaces executables. Updating = replacing the folder by hand. Data lives in ``data\`` beside the exe; deleting the folder uninstalls cleanly.
           "@
           Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8NoBOM
           # --notes-file is authoritative: --generate-notes would append
@@ -601,28 +616,295 @@ jobs:
             manyproxy-v${{ env.VER }}-windows-arm64.spdx.json
           if-no-files-found: error
 
-  # H1: the arm64 twin of publish-amd64 — it never compiles or executes
-  # third-party code; it only attests and re-sums files downloaded from the
-  # build artifact. Its `contents: read` keeps even the artifact download out
-  # of the write scope; only the attest/release actions need their scopes.
-  publish-arm64:
-    needs: [windows-arm64]
+  # Linux and macOS rows. One definition, three targets; each stands alone
+  # (fail-fast is off, so a red row cancels nothing). The gate is the same
+  # four commands the Windows rows run, on the OS and CPU the target ships
+  # for: `cargo test` has to pass there before an asset may exist there.
+  # No display server is installed on purpose: the suite renders headless
+  # and Rune falls back to its CPU painter when no Vulkan driver is present.
+  unix:
+    needs: [supply-chain]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - row: linux-amd64
+            runner: ubuntu-24.04
+            engine: mihomo-linux-amd64-compatible-v1.19.34.gz
+            engine_url: MIHOMO_LINUX_AMD64_URL
+          - row: linux-arm64
+            runner: ubuntu-24.04-arm
+            engine: mihomo-linux-arm64-v1.19.34.gz
+            engine_url: MIHOMO_LINUX_ARM64_URL
+          # Pinned rather than `-latest`: that label moved to a newer image
+          # mid-build season, and this row's floor (the glibc and SDK it
+          # links against) should move only when this file does.
+          - row: macos-arm64
+            runner: macos-15
+            engine: mihomo-darwin-arm64-v1.19.34.gz
+            engine_url: MIHOMO_MACOS_ARM64_URL
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.row }}
+
+      # The runtime libraries Rune loads with dlopen on Linux. They are the
+      # same two packages the user guide names, so a green gate here means a
+      # user's machine with them installed runs the same code path.
+      - name: Linux runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0
+
+      - name: Resolve bundle version from tag
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          # Both inputs come in through env so the expressions never
+          # interpolate into the script body (L1).
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$DISPATCH_TAG"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VER=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Release gate — tag version matches Cargo.toml (${{ matrix.row }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)
+          tag_core="${VER%%[-+]*}"
+          manifest_core="${manifest%%[-+]*}"
+          echo "Tag: $TAG (numeric core $tag_core) | Cargo.toml version: $manifest"
+          if [ "$tag_core" != "$manifest_core" ]; then
+            echo "version gate: release tag '$TAG' has numeric core $tag_core but Cargo.toml says $manifest — bump Cargo.toml's [package] version to $tag_core before tagging (the About dialog and update feed read the manifest version, so the tag alone cannot version the app)" >&2
+            exit 1
+          fi
+
+      - uses: ./.github/actions/rust-gate
+
+      - name: Build (release, locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+
+      - name: Fetch pinned mihomo (print URL, download, verify)
+        shell: bash
+        env:
+          ENGINE_URL: ${{ env[matrix.engine_url] }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bins"
+          echo "Pin: mihomo $MIHOMO_VERSION ${{ matrix.row }} | URL: $ENGINE_URL"
+          curl --fail --show-error --silent --location --retry 3 \
+            --output "$RUNNER_TEMP/${{ matrix.engine }}" "$ENGINE_URL"
+
+      - name: Verify mihomo against the committed pin
+        uses: ./.github/actions/verify-sidecar
+        with:
+          file: ${{ runner.temp }}/${{ matrix.engine }}
+          name: ${{ matrix.engine }}
+
+      - name: Fetch pinned mihomo (unpack and probe the pinned version)
+        shell: bash
+        run: |
+          set -euo pipefail
+          engine="$RUNNER_TEMP/${{ matrix.engine }}"
+          bin="$RUNNER_TEMP/bins/mihomo"
+          # Digest-pinned above. The asset is a bare gzipped executable, not
+          # an archive: the first bytes decompress to an ELF or Mach-O header.
+          gzip -dc "$engine" > "$bin"
+          chmod +x "$bin"
+          probe=$("$bin" -v 2>&1 | tr '\n' ' ')
+          echo "mihomo version output: $probe"
+          case "$probe" in
+            *"$MIHOMO_VERSION"*) ;;
+            *) echo "mihomo pin unverifiable: binary reported \"$probe\", expected version $MIHOMO_VERSION (URL was $ENGINE_URL; no mirror substitution allowed)" >&2; exit 1 ;;
+          esac
+
+      - name: Assemble tarball (exact layout) and guard the layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="manyproxy-v$VER-${{ matrix.row }}"
+          tarball="$stage.tar.gz"
+          case "$TAG" in v*) ;; *) echo "bundle naming guard: tag \"$TAG\" must match v* (naming convention requires it for release assets)" >&2; exit 1 ;; esac
+
+          # Leaf file names of a directory, sorted: on both GNU and BSD
+          # `find`, which disagree on -printf. Runs in a subshell so the
+          # caller's positional parameters survive.
+          leaves() {
+            local entry name=""
+            for entry in "$1"/*; do
+              [ -f "$entry" ] || continue
+              name="$name$(basename "$entry")"$'\n'
+            done
+            printf '%s' "$name" | sort
+          }
+          sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+            else shasum -a 256 "$1" | cut -d' ' -f1
+            fi
+          }
+          # One archive recipe for every row: GNU tar's determinism flags.
+          # macOS ships BSD tar as `tar` and GNU tar as `gtar`.
+          TAR=tar
+          if command -v gtar >/dev/null 2>&1; then TAR=gtar; fi
+          echo "using: $($TAR --version | head -n 1)"
+
+          rm -rf "$stage"
+          mkdir -p "$stage/licenses"
+          cp target/release/manyproxy "$stage/manyproxy"
+          cp README.md THIRD-PARTY-NOTICES.md "$stage/"
+          cp licenses/* "$stage/licenses/"
+          cp "$RUNNER_TEMP/bins/mihomo" "$stage/mihomo"
+          chmod +x "$stage/manyproxy" "$stage/mihomo"
+
+          expected=$(printf '%s\n' README.md THIRD-PARTY-NOTICES.md manyproxy mihomo | sort)
+          actual=$(leaves "$stage")
+          if [ "$expected" != "$actual" ]; then
+            echo "bundle layout guard: staging must contain EXACTLY the four listed files at the top level; found: $(echo "$actual" | tr '\n' ',')" >&2
+            exit 1
+          fi
+          expected_lic=$(printf '%s\n' GPL-3.0.txt IBMPlexMono-LICENSE.txt Inter-LICENSE.txt rune-svg-LICENSE-BSD-3-CLAUSE.txt | sort)
+          actual_lic=$(leaves "$stage/licenses")
+          if [ "$expected_lic" != "$actual_lic" ]; then
+            echo "bundle layout guard: licenses/ must contain EXACTLY the engine and bundled-font/SVG licenses; found: $(echo "$actual_lic" | tr '\n' ',')" >&2
+            exit 1
+          fi
+
+          # COPYFILE_DISABLE keeps macOS from adding ._* AppleDouble sidecars;
+          # GNU tar ignores it. Sorted, numeric owner, a fixed mtime and no
+          # other metadata: the same commit and engine give the same tarball.
+          COPYFILE_DISABLE=1 "$TAR" --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime='UTC 1970-01-01' --format=gnu -czf "$tarball" "$stage"
+
+          # Round-trip the archive the way a user meets it: unpack it
+          # somewhere else and check it there. The staged tree cannot fail
+          # these; the archive can. The executable bit is what a portable ZIP
+          # or an artifact upload drops, and it is the reason this is a
+          # tarball built where the binaries were.
+          unpacked="$RUNNER_TEMP/unpacked"
+          rm -rf "$unpacked"
+          mkdir -p "$unpacked"
+          "$TAR" -xzf "$tarball" -C "$unpacked"
+          for bin in manyproxy mihomo; do
+            if [ ! -x "$unpacked/$stage/$bin" ]; then
+              echo "bundle layout guard: $stage/$bin did not survive the archive as executable — a user could not run it" >&2
+              exit 1
+            fi
+          done
+          unpacked_actual=$(leaves "$unpacked/$stage")
+          if [ "$unpacked_actual" != "$actual" ]; then
+            echo "bundle layout guard: the archive does not unpack to the staged layout; found: $(echo "$unpacked_actual" | tr '\n' ',')" >&2
+            exit 1
+          fi
+          unpacked_lic=$(leaves "$unpacked/$stage/licenses")
+          if [ "$unpacked_lic" != "$actual_lic" ]; then
+            echo "bundle layout guard: the archive does not unpack to the staged licenses/; found: $(echo "$unpacked_lic" | tr '\n' ',')" >&2
+            exit 1
+          fi
+          if "$TAR" -tzf "$tarball" | grep -q '/\._'; then
+            echo "bundle layout guard: the tarball carries macOS AppleDouble (.*) sidecars" >&2
+            exit 1
+          fi
+          echo "Staged the exact bundle layout: $(echo "$actual" | tr '\n' ',') | licenses: $(echo "$actual_lic" | tr '\n' ',')"
+
+          # First pass: tarball + each staged binary. publish-extra regenerates
+          # this file to also cover the SBOM and both attestation bundles; the
+          # archive and binary lines keep these same hashes.
+          sums="SHA256SUMS-${{ matrix.row }}.txt"
+          : > "$sums"
+          for item in "$tarball" "$stage/manyproxy" "$stage/mihomo"; do
+            printf '%s  %s\n' "$(sha256 "$item")" "$(basename "$item")" >> "$sums"
+          done
+          echo "$sums:"
+          cat "$sums"
+
+      # SPDX SBOM over the Rust dependency graph: Cargo.lock and the
+      # workspace crates. The action uploads nothing.
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          config: .syft.yaml
+          output-file: manyproxy-v${{ env.VER }}-${{ matrix.row }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # No `if: always()`: a failed row must not upload a stale first-pass
+      # sums file for the publish job to attest and release.
+      - name: Upload bundle as build artifact (input to publish-extra; rehearsal runs deliver here)
+        uses: actions/upload-artifact@v7
+        with:
+          name: "manyproxy-${{ env.VER }}-${{ matrix.row }}"
+          path: |
+            manyproxy-v${{ env.VER }}-${{ matrix.row }}.tar.gz
+            SHA256SUMS-${{ matrix.row }}.txt
+            manyproxy-v${{ env.VER }}-${{ matrix.row }}.spdx.json
+          if-no-files-found: error
+
+  # Every row but the primary: windows-arm64 and the three Linux/macOS
+  # rows. One definition, four legs, and each leg stands alone. A leg
+  # attests, re-sums, and (on a tag push) attaches only its own row's files,
+  # so one red row cannot hold back another.
+  #
+  # H1: like publish-amd64, this job never compiles or executes third-party
+  # code. It checks out nothing, and it unpacks the archive only to hash the
+  # two binaries inside. That is what earns it the write scopes: they attach
+  # files, and nothing here can produce a file worth attaching.
+  publish-extra:
+    needs: [publish-amd64, windows-arm64, unix]
+    if: ${{ always() && needs.publish-amd64.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
       attestations: write
       id-token: write
       artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - row: windows-arm64
+            ext: zip
+            bin_ext: .exe
+            build: windows-arm64
+          - row: linux-amd64
+            ext: tar.gz
+            bin_ext: ''
+            build: unix
+          - row: linux-arm64
+            ext: tar.gz
+            bin_ext: ''
+            build: unix
+          - row: macos-arm64
+            ext: tar.gz
+            bin_ext: ''
+            build: unix
     steps:
       - name: Resolve release tag names
         shell: bash
         env:
           DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          # Tag push: use the pushed tag. Rehearsal dispatch: use the input tag.
-          # GITHUB_ENV writes only reach later steps, so VER is computed from a
-          # shell variable, and the dispatch input arrives via env (L1).
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else
@@ -631,108 +913,175 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VER=${TAG#v}" >> "$GITHUB_ENV"
 
-      - name: Download the arm64 bundle artifact
+      # A row whose build job failed never uploaded an artifact, and a leg
+      # may publish only from an artifact that arrived. The guarantee runs one
+      # way, and that is the way that matters: a row is never shown green
+      # unless its archive is on the release (release-body checks that
+      # against the release itself). A leg whose whole build job is green but
+      # whose artifact did not arrive fails loudly, because that is a broken
+      # pipeline. For the unix rows the build result is the job's, shared by
+      # three legs, so a leg beside a failed sibling cannot tell a red row
+      # from a lost download; it then stays silent, and its row reads red.
+      - name: Download the bundle artifact
+        id: download
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
-          name: "manyproxy-${{ env.VER }}-windows-arm64"
-          path: arm64-assets
+          name: "manyproxy-${{ env.VER }}-${{ matrix.row }}"
+          path: assets
 
-      - name: Unpack the bundle zip for attestation subjects
-        shell: pwsh
+      - name: Decide whether this row has a bundle to publish
+        id: have
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs[matrix.build].result }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $zip = Get-ChildItem -Path "arm64-assets" -Filter "manyproxy-v*-windows-arm64.zip" | Select-Object -First 1
-          if (-not $zip) { throw "arm64 bundle zip missing from the downloaded artifact" }
-          Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
+          set -euo pipefail
+          archive="assets/manyproxy-v$VER-${{ matrix.row }}.${{ matrix.ext }}"
+          if [ -f "$archive" ]; then
+            echo "publish=true" >> "$GITHUB_ENV"
+            echo "row ${{ matrix.row }}: bundle present (build job $BUILD_RESULT)"
+            exit 0
+          fi
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "row ${{ matrix.row }}: its build job is green but no artifact arrived (download $DOWNLOAD_OUTCOME) — refusing to call a broken pipeline a green row" >&2
+            exit 1
+          fi
+          echo "publish=false" >> "$GITHUB_ENV"
+          echo "row ${{ matrix.row }}: no bundle (build job $BUILD_RESULT) — nothing to publish for this target"
 
-      # Provenance over the arm64 zip and its two staged binaries; not over
-      # the sums file, which is regenerated below to cover this attestation.
-      - name: Attest build provenance (arm64 zip + staged binaries)
+      - name: Unpack the archive for attestation subjects
+        if: env.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.ext }}" in
+            zip) unzip -q "assets/manyproxy-v$VER-${{ matrix.row }}.zip" ;;
+            tar.gz) tar -xzf "assets/manyproxy-v$VER-${{ matrix.row }}.tar.gz" ;;
+          esac
+
+      # Provenance over the archive and its two staged binaries; not over the
+      # sums file, which is regenerated below to cover this attestation.
+      - name: Attest build provenance (archive + staged binaries)
+        if: env.publish == 'true'
         id: attest-provenance
         uses: actions/attest@v4
         with:
           subject-path: |
-            arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.zip
-            manyproxy-v${{ env.VER }}-windows-arm64/manyproxy.exe
-            manyproxy-v${{ env.VER }}-windows-arm64/mihomo.exe
+            assets/manyproxy-v${{ env.VER }}-${{ matrix.row }}.${{ matrix.ext }}
+            manyproxy-v${{ env.VER }}-${{ matrix.row }}/manyproxy${{ matrix.bin_ext }}
+            manyproxy-v${{ env.VER }}-${{ matrix.row }}/mihomo${{ matrix.bin_ext }}
 
-      - name: Save the arm64 provenance bundle under its release asset name
-        shell: pwsh
+      - name: Save the provenance bundle under its release asset name
+        if: env.publish == 'true'
+        shell: bash
+        env:
+          SRC: ${{ steps.attest-provenance.outputs.bundle-path }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $src = "${{ steps.attest-provenance.outputs.bundle-path }}"
-          if ([string]::IsNullOrWhiteSpace($src) -or -not (Test-Path -LiteralPath $src)) {
-            throw "arm64 provenance attestation produced no bundle (bundle-path: '$src') — refusing to publish an arm64 asset without provenance"
-          }
-          Copy-Item -LiteralPath $src -Destination "arm64-assets/manyproxy-v$env:VER-windows-arm64.intoto.jsonl" -Force
+          set -euo pipefail
+          if [ -z "${SRC:-}" ] || [ ! -f "$SRC" ]; then
+            echo "provenance attestation produced no bundle (bundle-path: '$SRC') — refusing to publish ${{ matrix.row }} without provenance" >&2
+            exit 1
+          fi
+          cp "$SRC" "assets/manyproxy-v$VER-${{ matrix.row }}.intoto.jsonl"
 
-      - name: Attest the arm64 SPDX SBOM
+      - name: Attest the SPDX SBOM
+        if: env.publish == 'true'
         id: attest-sbom
         uses: actions/attest@v4
         with:
-          subject-path: arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.zip
-          sbom-path: arm64-assets/manyproxy-v${{ env.VER }}-windows-arm64.spdx.json
+          subject-path: assets/manyproxy-v${{ env.VER }}-${{ matrix.row }}.${{ matrix.ext }}
+          sbom-path: assets/manyproxy-v${{ env.VER }}-${{ matrix.row }}.spdx.json
 
-      - name: Save the arm64 SBOM attestation bundle under its release asset name
-        shell: pwsh
+      - name: Save the SBOM attestation bundle under its release asset name
+        if: env.publish == 'true'
+        shell: bash
+        env:
+          SRC: ${{ steps.attest-sbom.outputs.bundle-path }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $src = "${{ steps.attest-sbom.outputs.bundle-path }}"
-          if ([string]::IsNullOrWhiteSpace($src) -or -not (Test-Path -LiteralPath $src)) {
-            throw "arm64 SBOM attestation produced no bundle (bundle-path: '$src') — refusing to publish an arm64 asset without an SBOM attestation"
-          }
-          Copy-Item -LiteralPath $src -Destination "arm64-assets/manyproxy-v$env:VER-windows-arm64.sbom.intoto.jsonl" -Force
+          set -euo pipefail
+          if [ -z "${SRC:-}" ] || [ ! -f "$SRC" ]; then
+            echo "SBOM attestation produced no bundle (bundle-path: '$SRC') — refusing to publish ${{ matrix.row }} without an SBOM attestation" >&2
+            exit 1
+          fi
+          cp "$SRC" "assets/manyproxy-v$VER-${{ matrix.row }}.sbom.intoto.jsonl"
 
-      # Final sums over every published arm64 file; the zip and binaries keep
-      # the same hashes as the first pass.
-      - name: Regenerate SHA256SUMS-windows-arm64.txt over every published file
-        shell: pwsh
+      # Final sums over every published file of this row; the archive and
+      # binaries keep the same hashes as the first pass. One sums file per
+      # target: the generic binary names would collide across rows.
+      - name: Regenerate the sums file over every published file
+        if: env.publish == 'true'
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          $stage = "manyproxy-v$env:VER-windows-arm64"
-          $hashItems = @(
-            "arm64-assets/manyproxy-v$env:VER-windows-arm64.zip",
-            "$stage/manyproxy.exe", "$stage/mihomo.exe",
-            "arm64-assets/manyproxy-v$env:VER-windows-arm64.spdx.json",
-            "arm64-assets/manyproxy-v$env:VER-windows-arm64.intoto.jsonl",
-            "arm64-assets/manyproxy-v$env:VER-windows-arm64.sbom.intoto.jsonl"
-          )
-          $hashes = $hashItems | ForEach-Object {
-            "{0}  {1}" -f ((Get-FileHash -Path $_ -Algorithm SHA256).Hash).ToLowerInvariant(), (Split-Path $_ -Leaf)
-          }
-          Set-Content -Path "arm64-assets/SHA256SUMS-windows-arm64.txt" -Value $hashes -Encoding utf8NoBOM
-          Write-Output "SHA256SUMS-windows-arm64.txt:"
-          Write-Output (Get-Content -Path "arm64-assets/SHA256SUMS-windows-arm64.txt")
+          set -euo pipefail
+          row="${{ matrix.row }}"
+          stage="manyproxy-v$VER-$row"
+          bin_ext="${{ matrix.bin_ext }}"
+          sums="assets/SHA256SUMS-$row.txt"
+          : > "$sums"
+          for item in \
+            "assets/manyproxy-v$VER-$row.${{ matrix.ext }}" \
+            "$stage/manyproxy$bin_ext" "$stage/mihomo$bin_ext" \
+            "assets/manyproxy-v$VER-$row.spdx.json" \
+            "assets/manyproxy-v$VER-$row.intoto.jsonl" \
+            "assets/manyproxy-v$VER-$row.sbom.intoto.jsonl"; do
+            printf '%s  %s\n' "$(sha256sum "$item" | cut -d' ' -f1)" "$(basename "$item")" >> "$sums"
+          done
+          echo "$sums:"
+          cat "$sums"
 
-      - name: Upload the attested arm64 bundle as build artifact (rehearsal runs deliver here)
+      - name: Upload the attested bundle as build artifact (rehearsal runs deliver here)
+        if: env.publish == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: "manyproxy-${{ env.VER }}-windows-arm64-published"
-          path: arm64-assets
+          name: "manyproxy-${{ env.VER }}-${{ matrix.row }}-published"
+          path: assets
           if-no-files-found: error
 
-  # T-04 — coordination job: the publish-amd64 job creates the release (T-03),
-  # the publish-arm64 job attests its bundle in parallel, and THIS job (needs:
-  # both publish jobs) attaches the arm64 bundle to the release and appends
-  # the arm64 green/red gate line to the body — race-free, and it states the
-  # arm64 row's red result even when an earlier job failed (that statement
-  # cannot come from inside a failed job). Rehearsal dispatches never reach it.
+      # Tag pushes only. Asset filenames are disjoint across rows, so the
+      # legs can attach in parallel; the release itself already exists,
+      # because this job waits on publish-amd64.
+      - name: Attach this row's files to the release
+        if: env.publish == 'true' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          row="${{ matrix.row }}"
+          sums="SHA256SUMS-$row.txt"
+          gh release upload "$TAG" \
+            "assets/manyproxy-v$VER-$row.${{ matrix.ext }}" \
+            "assets/$sums" \
+            "assets/manyproxy-v$VER-$row.spdx.json" \
+            "assets/manyproxy-v$VER-$row.intoto.jsonl" \
+            "assets/manyproxy-v$VER-$row.sbom.intoto.jsonl" \
+            --repo "$REPO" \
+            --clobber
+
+      # A row with nothing to publish ends here, green: its red result is
+      # the build job's, and release-body states it from the release's own
+      # asset list.
+
+  # Coordination job: it runs once, after every publish leg, and it alone
+  # edits the release body, so parallel legs never race on it. It states each
+  # extra row's result from what actually landed on the release, never from
+  # a job result it cannot see per leg. Rehearsal dispatches never reach it.
   release-body:
-    name: release-body (attach arm64 asset + arm64 gate line)
-    needs: [publish-amd64, publish-arm64]
-    if: ${{ always() && github.ref_type == 'tag' }}
+    name: release-body (verify attestations + per-row gate lines)
+    needs: [publish-amd64, publish-extra]
+    if: ${{ always() && github.ref_type == 'tag' && needs.publish-amd64.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
       # gh attestation verify reads the repository's attestations.
       attestations: read
-    # T-04 note: this job checks out NOTHING (it only downloads the arm64
-    # artifact and release assets), so every `gh release` call here must name
-    # the repository explicitly — `gh` infers the target from the git remote,
-    # and without a checkout it fails with "not a git repository" and drops
-    # the arm64 asset and the gate line. Hence `--repo "${{ github.repository }}"`
-    # on each call.
+    # This job checks out NOTHING, so every `gh` call names the repository
+    # explicitly: without a checkout `gh` infers the target from the git
+    # remote and fails with "not a git repository".
     steps:
       - name: Resolve release tag names
         shell: bash
@@ -740,74 +1089,76 @@ jobs:
           echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           echo "VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
-      - name: Download the attested arm64 bundle artifact (only when the arm64 row published it)
-        if: needs.publish-arm64.result == 'success'
-        uses: actions/download-artifact@v8
-        with:
-          name: "manyproxy-${{ env.VER }}-windows-arm64-published"
-          path: arm64-assets
-
-      - name: Attach the arm64 zip, its sums, SBOM and attestation bundles to the release
-        if: needs.publish-arm64.result == 'success'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          gh release upload "$TAG" \
-            "arm64-assets/manyproxy-v${TAG#v}-windows-arm64.zip" \
-            "arm64-assets/SHA256SUMS-windows-arm64.txt" \
-            "arm64-assets/manyproxy-v${TAG#v}-windows-arm64.spdx.json" \
-            "arm64-assets/manyproxy-v${TAG#v}-windows-arm64.intoto.jsonl" \
-            "arm64-assets/manyproxy-v${TAG#v}-windows-arm64.sbom.intoto.jsonl" \
-            --repo "${{ github.repository }}" \
-            --clobber
-
-      # A broken attestation fails the release loudly. amd64 must verify; the
-      # arm64 zip is verified only when this run actually published it, so an
-      # arm64 red row still leaves the amd64 release intact.
+      # A broken attestation fails the release loudly. The primary archive
+      # must verify; every extra archive verifies when it is on the release.
       - name: Verify the published attestations
-        if: needs.publish-amd64.result == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          ARM_RESULT: ${{ needs.publish-arm64.result }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p verify
-          gh release download "$TAG" --repo "${{ github.repository }}" --dir verify --pattern "manyproxy-v*-windows-amd64.zip"
-          gh attestation verify verify/manyproxy-v*-windows-amd64.zip --repo "${{ github.repository }}"
-          if [ "$ARM_RESULT" = "success" ]; then
-            gh release download "$TAG" --repo "${{ github.repository }}" --dir verify --pattern "manyproxy-v*-windows-arm64.zip"
-            gh attestation verify verify/manyproxy-v*-windows-arm64.zip --repo "${{ github.repository }}"
-          else
-            echo "windows-arm64 asset not published this run — nothing to verify"
-          fi
+          rows="windows-amd64 windows-arm64 linux-amd64 linux-arm64 macos-arm64"
+          for row in $rows; do
+            case "$row" in
+              windows-*) ext=zip ;;
+              *) ext=tar.gz ;;
+            esac
+            name="manyproxy-v$VER-$row.$ext"
+            rm -rf verify && mkdir -p verify
+            if gh release download "$TAG" --repo "$REPO" --dir verify --pattern "$name" 2>/dev/null; then
+              echo "verifying attestation: $name"
+              gh attestation verify "verify/$name" --repo "$REPO"
+            elif [ "$row" = "windows-amd64" ]; then
+              echo "$name is not on the release — the primary bundle must be published and attested" >&2
+              exit 1
+            else
+              echo "$name is not on the release — row $row published nothing"
+            fi
+          done
 
-      - name: Append the windows-arm64 green/red gate line to the release body
+      - name: Append one gate line per extra row to the release body
         if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          ARM_RESULT: ${{ needs.publish-arm64.result }}
+          REPO: ${{ github.repository }}
           MIHOMO_VERSION: ${{ env.MIHOMO_VERSION }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq .body > body-pre.md
-          if [ -z "$(cat body-pre.md | tr -d '[:space:]')" ]; then
+          # A row is green only when both its archive and its sums file are on
+          # the release: a publish leg that died between the two uploads must
+          # not read as published.
+          on_release() {
+            case "$1" in
+              windows-*) ext=zip ;;
+              *) ext=tar.gz ;;
+            esac
+            names=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+            grep -qx "manyproxy-v$VER-$1.$ext" <<< "$names" && grep -qx "SHA256SUMS-$1.txt" <<< "$names"
+          }
+          gh release view "$TAG" --repo "$REPO" --json body --jq .body > body-pre.md
+          if [ -z "$(tr -d '[:space:]' < body-pre.md)" ]; then
             echo "release body is empty — the amd64 release step likely never ran (the publish-amd64 job failed); failing loudly" >&2
             exit 1
           fi
-          # M3 idempotency: a re-run (or a re-run of a failed attempt) must not
-          # append the gate line twice — drop any existing arm64 row first.
-          grep -v '^- windows-arm64 row:' body-pre.md > body-pre.tmp || true
-          mv body-pre.tmp body-pre.md
-          if [ "$ARM_RESULT" != "success" ]; then
-            LINE="- windows-arm64 row: **gate red** (the full fmt → clippy → test gate on the windows-11-arm runner did not pass un-skipped, or the pinned mihomo arm64 asset failed verification) — no arm64 asset is published for $TAG and the windows-amd64 release is unaffected. Pinned arm64 sidecar for this row: mihomo $MIHOMO_VERSION (MetaCubeX windows-arm64 zip)."
-          else
-            LINE="- windows-arm64 row: **gate green** (fmt → clippy → test, un-skipped, on the windows-11-arm runner) and the asset is published with the pinned sidecar — mihomo $MIHOMO_VERSION (MetaCubeX windows-arm64 zip, verified against the committed pin). Hashes: SHA256SUMS-windows-arm64.txt."
-          fi
-          printf '%s\n' "" "$LINE" >> body-pre.md
-          gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file body-pre.md
+          # Idempotency: a re-run must not append the gate lines twice.
+          grep -vE '^- (windows-arm64|linux-amd64|linux-arm64|macos-arm64) row:' body-pre.md > body-pre.tmp || true
+          {
+            cat body-pre.tmp
+            for row in windows-arm64 linux-amd64 linux-arm64 macos-arm64; do
+              case "$row" in
+                windows-arm64) runner="windows-11-arm" ;;
+                linux-amd64) runner="ubuntu-24.04" ;;
+                linux-arm64) runner="ubuntu-24.04-arm" ;;
+                macos-arm64) runner="macos-15" ;;
+              esac
+              if on_release "$row"; then
+                printf '%s\n' "- $row row: **gate green** (fmt → clippy → test, un-skipped, on the $runner runner) and the archive is published with the pinned engine — mihomo $MIHOMO_VERSION, verified against the committed pin. Hashes: SHA256SUMS-$row.txt."
+              else
+                printf '%s\n' "- $row row: **gate red** (the full fmt → clippy → test gate on the $runner runner did not pass, or the pinned engine failed verification there) — no $row archive is published for $TAG and every other row is unaffected."
+              fi
+            done
+          } > body.md
+          gh release edit "$TAG" --repo "$REPO" --notes-file body.md

@@ -29,7 +29,9 @@ runs:
         # runs per line in a loop — a piped ForEach-Object would flatten the
         # per-line arrays and turn $_[0] into a single character.
         $entry = $null
-        foreach ($line in (Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE "pins\sidecars.sha256") -ErrorAction Stop)) {
+        # A literal separator: on Linux and macOS .NET reads "\" as a filename
+        # character, so a Windows-style path would name no file.
+        foreach ($line in (Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE (Join-Path "pins" "sidecars.sha256")) -ErrorAction Stop)) {
           $fields = $line -split "\s+"
           if ($fields[0] -match "^[0-9a-fA-F]{64}$" -and $fields[1] -ceq $env:SIDECAR_NAME) {
             $entry = $fields

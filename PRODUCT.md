@@ -4,7 +4,7 @@
 
 ## Platform
 
-desktop (Windows 10/11 64-bit Rune app (anomalyco/rune, pinned rev) - outside the web/ios/android/adaptive schema, so no mobile or web native references apply)
+desktop (Windows 10/11 64-bit and Windows 11 on ARM; gated Linux x64/arm64 and macOS Apple-silicon release rows that ship only when the full gate is green on that OS — Rune app (anomalyco/rune, pinned rev) - outside the web/ios/android/adaptive schema, so no mobile or web native references apply)
 
 ## Users
 
@@ -20,7 +20,7 @@ Local-only, zero system mutation — a claim a neighboring proxy client could no
 
 ## Operating Context
 
-Windows 10/11 64-bit desktop app (Rune), run via `cargo run` in dev or the built exe. The app exe and its one engine binary (`mihomo`) sit in the same folder, and the release ZIP ships both. Resolution is app-dir only, never `PATH`. Data lives in a local user-owned SQLite file; secrets at rest are sealed with Windows DPAPI (user scope). Core workflows: Add dialog (Name and Group under Identity, the protocol picker under Protocol, then the protocol's own guided fields, then Endpoint with bind + port and auto-assign; the params JSON editor is a separate Advanced sheet, folded shut by default), Import (paste imports directly when the content parses cleanly, files and drag-drop otherwise, preview only for ambiguous multi-source), Subscriptions manager (label, URL, group, auto-refresh with per-subscription radio intervals), per-row Start/Stop/Test/Copy URLs/Logs (Test is the URL test against the Settings test URL; there is no separate Ping verb, and no Export or Share verb ships), bulk bar for multi-select. Each library row also edits its own loopback bind + port inline (Enter commits, Esc reverts) with per-row Start/Stop and Edit in the same row; upstream and secrets stay dialog-owned. Shortcuts ride the buttons: Add `Ctrl-N`, Import `Ctrl-O`, Start `F5`, Stop `Shift-F5`, Test `Ctrl-T`, Copy SOCKS URL `Ctrl-U` — plus a `Ctrl-K` command palette. There is no Help menu. Closing the window hides to the tray by default and keeps every endpoint serving; with the tray unavailable it falls back to a confirm naming running rows. No admin rights needed for default loopback use.
+Windows 10/11 64-bit desktop app (Rune), run via `cargo run` in dev or the built exe; the same build ships for Windows 11 on ARM, and as gated release rows for Linux x64/arm64 and macOS Apple silicon. The app executable and its one engine binary (`mihomo`) sit in the same folder, and the release archive (ZIP, or `.tar.gz` off Windows) ships both. Resolution is app-dir only, never `PATH`. Data lives in a local user-owned SQLite file; secrets at rest are sealed by the OS keystore (Windows DPAPI, macOS Keychain, Linux Secret Service). Core workflows: Add dialog (Name and Group under Identity, the protocol picker under Protocol, then the protocol's own guided fields, then Endpoint with bind + port and auto-assign; the params JSON editor is a separate Advanced sheet, folded shut by default), Import (paste imports directly when the content parses cleanly, files and drag-drop otherwise, preview only for ambiguous multi-source), Subscriptions manager (label, URL, group, auto-refresh with per-subscription radio intervals), per-row Start/Stop/Test/Copy URLs/Logs (Test is the URL test against the Settings test URL; there is no separate Ping verb, and no Export or Share verb ships), bulk bar for multi-select. Each library row also edits its own loopback bind + port inline (Enter commits, Esc reverts) with per-row Start/Stop and Edit in the same row; upstream and secrets stay dialog-owned. Shortcuts ride the buttons: Add `Ctrl-N`, Import `Ctrl-O`, Start `F5`, Stop `Shift-F5`, Test `Ctrl-T`, Copy SOCKS URL `Ctrl-U` — plus a `Ctrl-K` command palette. There is no Help menu. Closing the window hides to the tray by default and keeps every endpoint serving; with the tray unavailable it falls back to a confirm naming running rows. No admin rights needed for default loopback use.
 
 ## Capabilities and Constraints
 
@@ -40,7 +40,7 @@ Ratified never-builds. Do not ticket them, do not build them, and do not present
 - Front and landing per-group chain hops.
 - QR screen scan. The typed refusal stays.
 - Per-app process dashboard. The stock clash API has no process attribution, and faking it is banned.
-- Installers. ZIP only.
+- Installers. One folder you unpack and move: a ZIP on Windows, a `.tar.gz` on Linux and macOS. Nothing is installed.
 - Scheduler-task autostart. HKCU Run is the only autostart mechanism this product will use; no build has shipped one since the previous interface was removed, so treat autostart as unbuilt until it lands through that door.
 - System proxy, TUN, DNS hijack, and insecure fake-IP machinery.
 - Geo-asset auto-download.
@@ -54,7 +54,7 @@ Parked candidates, each needs its own decision before work starts: a language pi
 
 Parked with a written decision (B10): a signed in-app update download. An honest version is a detached Ed25519 signature over the artifact with the public key compiled in, verified before the published hash, refusing a tampered file with the signer's fingerprint in the message, and rotating keys without a new binary. It cannot land as written: it overturns two ratified rules on this page — "no auto-update replacing binaries" and "Installers. ZIP only" — and the rotation requirement forces a user-visible trust root that does not exist yet (a data-folder trusted-keys file, a Settings row for it, and a refuse-an-unknown-signer flow), which is a policy decision, not a dependency choice. Reviving it needs the owner to overturn those two rules and ratify the trust root first; the shape to build is recorded here so the analysis is not lost. No update check ships: this build has no release-feed client, and the version shows in the Settings footer and nowhere else.
 
-Future epics live as outlines on the GitHub tracker and need a grilling session each: #5 (a user-owned single Go core from the ThroneCore lineage; its packing half is settled, since one mihomo engine now ships instead of three sidecars) and #6 (the linux/macOS port, earning per-OS release rows with real keyring backends).
+Future epics live as outlines on the GitHub tracker and need a grilling session each: #5 (a user-owned single Go core from the ThroneCore lineage; its packing half is settled, since one mihomo engine now ships instead of three sidecars) and #6 (the linux/macOS port). For #6 two halves now exist: the keyring backends (`keystore.rs`) are written, and the release workflow carries gated Linux x64/arm64 and macOS arm64 rows that publish only when the full gate is green on that OS. Still ungrilled and open in #6: the Linux tray (this build has none, since Rune's `dbus` feature is off), per-OS autostart, a macOS `.app` bundle versus the bare folder, and a macOS Intel row (its engine pin is committed, no row reads it).
 
 ## Brand Commitments
 
@@ -72,5 +72,5 @@ Name and window title: ManyProxy (single branding seam, `APP_TITLE`). Voice: hon
 1. Local-only, always — if a feature needs system mutation, elevation, or a driver, it does not ship.
 2. Honest state over silent action — confirms name affected rows, failures list per item, toasts never claim clean sweeps.
 3. Nothing acquired silently — binaries are placed by the user, never downloaded; updates never replace executables behind the user's back.
-4. Secrets stay sealed — the platform's own store at rest (Windows DPAPI in the shipped build), redacted URLs and logs, clipboard carries binds and ports, never credentials.
+4. Secrets stay sealed - the platform's own store at rest (Windows DPAPI, the macOS Keychain, the Linux Secret Service), redacted URLs and logs, clipboard carries binds and ports, never credentials.
 5. Density serves the task — this is an Operate tool; scanability, consistent affordances, and keyboard-visible shortcuts outrank expression.

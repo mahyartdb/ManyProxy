@@ -23,6 +23,8 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - The config dialog guides each protocol's fields again: constrained choices for network, TLS and transport, per-protocol blocks with their fields, WireGuard and AmneziaWG key generation and UUID generation, the chain hop picker validating hops exactly as the store does, and a help line on every field. The Advanced JSON editor stays beside it, and edits in either fold into the other.
 - The window, the taskbar and the tray carry the app icon.
 - CI and the live mihomo proofs now run on every push to `integration` as well as `master`.
+- Releases carry Linux and macOS builds as gated targets: Linux on x64 and arm64, and macOS on Apple silicon. Each is a `.tar.gz` holding the same files as the Windows ZIP, and it appears on a release only when the format check, the lint, the whole test suite and the doctests passed on that OS and CPU, and the engine verified there. The release notes end with one line per gated target saying whether its build was green and published or red and absent. A red target never holds back another, and the Windows x64 release always ships on its own. Linux on musl, 32-bit Windows and Intel macOS are not built. On macOS the two binaries are unsigned, so the first launch needs the quarantine mark removed; the README gives the one command.
+- Windows on ARM is supported. It had been called a draft while its release row was green in three rehearsals and its ZIP shipped in three releases.
 
 ### Changed
 
@@ -72,11 +74,15 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - The subscriptions manager's `Auto-refresh` is one labelled row with the switch at its end; its label, help and switch were squeezed onto a single 16pt line. Each subscription reads as one row, and the routing-preset picker lists the global default and every preset with one indent.
 - A selected row's highlight no longer paints over the divider beside the inspector or the nav.
 - The README and the packaging page no longer say the app registers an autostart entry. No build has shipped one since the previous interface was removed.
-- A stable build is never offered a prerelease. The update check held a release back only when the feed said `prerelease: true` in exactly that form, so a feed that wrote the flag as a number, as a string or left it out had a `-rc` or `-beta` release offered as an update. A release is now held back when its own tag says it is a prerelease, whatever the feed's flag says.
+- A stable build is never offered a prerelease. The release comparison held a release back only when the feed said `prerelease: true` in exactly that form, so a feed that wrote the flag as a number, as a string or left it out had a `-rc` or `-beta` release read as newer. A release is now held back when its own tag says it is a prerelease, whatever the feed's flag says. No build reads a release feed yet, so this changes no screen today; it corrects the comparison for when one does.
 - The config dialog, the rule editor and the subscriptions manager fade their body into the rule above their buttons instead of cutting a line of text in half against them.
 - A first run without the engine says so in a red notice that names the folder ManyProxy looked in and carries `Open app folder`. It was a line of red text with the button beside it. The notice no longer tells you to restart: ManyProxy looks for the engine again on its own.
 - The banner that stands when the data folder refuses a write is a red strip with a warning mark. It was a line of red text on the plain background, and its text is now one step darker so it stays readable on the red.
 - The Columns sheet gives each column a full-height row with a rule between rows, and `Reset all` is outlined so it does not read as a fourth `Reset …` beside the three that each undo one thing.
+- The release notes no longer say the app checks for updates once a week or that Settings has an Updates switch. Neither is true: this build reads no release feed.
+- SECURITY.md told users to verify a download's build attestation, and gave a command that answered 404 for every release published so far. Attestations were added to the release workflow the day after v0.2.1 was cut, so no tagged release has carried one yet. The page now says which releases carry them and that v0.2.1 carries hashes only.
+- The README, the packaging page, the notices and the pins file describe the targets that are actually built: the engine's Linux and macOS assets are one gzipped executable each, not archives, and each committed pin equals the `digest` GitHub records for its asset.
+- A dormant About text claimed Settings has an autostart entry and session restore. No autostart ships.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects

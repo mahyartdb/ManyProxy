@@ -122,7 +122,7 @@ pub fn about_body(
     out.push_str(&format!(
         "\nData:\n  library: {db_path}\n  export default: {export_path}\n"
     ));
-    out.push_str("\nOpt-in only: autostart (HKCU Run entry) and session restore live in Settings, both default off; no auto-update.\n");
+    out.push_str("\nNo autostart, no auto-update: neither ships.\n");
     out.push_str("\nShortcuts:\n");
     for (action, keys) in SHORTCUT_LINES {
         out.push_str(&format!("  {action}: {keys}\n"));

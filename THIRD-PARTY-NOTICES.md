@@ -1,9 +1,10 @@
-# THIRD-PARTY-NOTICES for the ManyProxy windows-amd64 bundle
+# THIRD-PARTY-NOTICES for the ManyProxy release bundles
 
 This file lists the third-party code that ships inside the
-`manyproxy-v<tag>-windows-amd64.zip` release: the Rust application and its
+`manyproxy-v<tag>-<target>.zip` and `manyproxy-v<tag>-<target>.tar.gz`
+releases: the Rust application and its
 Cargo.lock-pinned crate dependencies, plus the one bundled engine
-(`mihomo.exe`). It names each component plainly, links each component's
+(`mihomo.exe` on Windows, `mihomo` elsewhere). It names each component plainly, links each component's
 canonical upstream URL, and — for the bundled engine — ships the full license
 text beside this file under `licenses/`, together with the licences of the
 fonts and SVG code Rune embeds in the app binary. Other crates inside
