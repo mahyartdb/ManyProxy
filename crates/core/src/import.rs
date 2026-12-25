@@ -8238,23 +8238,30 @@ mod tests {
         );
 
         let mut file_store = Store::open_in_memory().expect("store opens");
-        let file_down = {
-            let file_batch = import_file_content("wg-vpn.conf", T71_WG_CONF);
-            crate::dpapi::set_fail_for_test(true);
-            let down = commit_batch(&mut file_store, file_batch, "default");
-            crate::dpapi::set_fail_for_test(false);
-            down
-        };
-        let error = file_down.expect_err("DPAPI-down file commit aborts");
-        assert!(
-            matches!(error, crate::store::StoreError::Crypto { .. }),
-            "distinct crypto variant, got {error:?}"
-        );
-        assert!(error.to_string().contains("dpapi"), "loud dpapi cause");
-        assert!(
-            file_store.list().expect("list works").is_empty(),
-            "aborted file commit leaves no rows"
-        );
+        // DPAPI-down is a Windows contract: dpapi::set_fail_for_test forces
+        // the real DPAPI to refuse, which does not exist on other platforms.
+        // The in-memory test keystore bypasses it there, so this section
+        // runs only where DPAPI is the backend.
+        #[cfg(windows)]
+        {
+            let file_down = {
+                let file_batch = import_file_content("wg-vpn.conf", T71_WG_CONF);
+                crate::dpapi::set_fail_for_test(true);
+                let down = commit_batch(&mut file_store, file_batch, "default");
+                crate::dpapi::set_fail_for_test(false);
+                down
+            };
+            let error = file_down.expect_err("DPAPI-down file commit aborts");
+            assert!(
+                matches!(error, crate::store::StoreError::Crypto { .. }),
+                "distinct crypto variant, got {error:?}"
+            );
+            assert!(error.to_string().contains("dpapi"), "loud dpapi cause");
+            assert!(
+                file_store.list().expect("list works").is_empty(),
+                "aborted file commit leaves no rows"
+            );
+        }
 
         let file_batch = import_file_content("wg-vpn.conf", T71_WG_CONF);
         let outcome =

@@ -176,11 +176,11 @@ fn foreign_marker_error(marker: &str) -> SecretError {
 }
 
 fn backend(marker: &str) -> Box<dyn Keystore> {
-    // The test keystore is opt-in per process, never a fallback: production
-    // builds do not compile it, and a test binary that never asks for it
-    // still exercises the real backend or fails loudly.
+    // The test keystore is process-global once installed, never a fallback:
+    // production builds do not compile it, and a test binary that never
+    // asks for it still exercises the real backend or fails loudly.
     #[cfg(any(test, feature = "test-support"))]
-    if TEST_KEYSTORE.with(|slot| slot.borrow().is_some()) {
+    if test_keystore_installed() {
         return Box::new(ProcessKeystore);
     }
     match marker {
@@ -193,35 +193,35 @@ fn backend(marker: &str) -> Box<dyn Keystore> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// The installed test keystore, `Some` once `install_test_keystore` ran.
-    /// Thread-local, because tests run on many threads: each worker thread
-    /// installs its own store, and a thread that never installs gets the
-    /// platform backend.
-    static TEST_KEYSTORE: std::cell::RefCell<Option<()>> =
-        const { std::cell::RefCell::new(None) };
+fn test_keystore_installed() -> bool {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// The installed test keystore's entries, `(id, secret)`, process-local
-    /// per thread. Ids are 128 random bits from `seal_via`, so entries never
-    /// collide and nothing is cleared between tests: a test that seals and
-    /// opens its own rows round-trips through the same map, and secrets
-    /// other tests sealed stay reachable, as in one real keystore.
-    static PROCESS_KEYSTORE: std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+fn mark_test_keystore_installed() {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+#[cfg(any(test, feature = "test-support"))]
+static PROCESS_KEYSTORE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Routes every `seal_native`/`open_native`/`delete_native` call of this
-/// thread to an in-memory keystore, for tests: CI runners have no Secret
-/// Service or Keychain daemon, and tests must not write the developer's
-/// real one. The routing dies with the thread; a production build compiles
-/// none of it. Returns the same shape of error the real backends refuse a
-/// tampered row with, so tamper tests stay honest.
+/// process to an in-memory keystore, for tests. Process-global, because
+/// commits also run on threads other than the one that opened the store
+/// (subscription refresh, the engine), and the first, thread-local seam
+/// missed them: 35 Linux failures were exactly that leak. nextest runs each
+/// test in its own process, so entries do not bleed between tests. Ids are
+/// 128 random bits from `seal_via`, so entries never collide and nothing is
+/// cleared: a test that seals and opens its own rows round-trips through
+/// the same map, as in one real keystore. A production build compiles none
+/// of this.
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_test_keystore() {
-    TEST_KEYSTORE.with(|slot| *slot.borrow_mut() = Some(()));
+    mark_test_keystore_installed();
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -230,21 +230,26 @@ struct ProcessKeystore;
 #[cfg(any(test, feature = "test-support"))]
 impl Keystore for ProcessKeystore {
     fn store(&mut self, id: &str, secret: &[u8]) -> Result<(), String> {
-        PROCESS_KEYSTORE.with(|map| {
-            map.borrow_mut().insert(id.to_owned(), secret.to_vec());
-            Ok(())
-        })
+        let mut map = PROCESS_KEYSTORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(id.to_owned(), secret.to_vec());
+        Ok(())
     }
 
     fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>, String> {
-        PROCESS_KEYSTORE.with(|map| Ok(map.borrow().get(id).cloned()))
+        let map = PROCESS_KEYSTORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(map.get(id).cloned())
     }
 
     fn delete(&mut self, id: &str) -> Result<(), String> {
-        PROCESS_KEYSTORE.with(|map| {
-            map.borrow_mut().remove(id);
-            Ok(())
-        })
+        let mut map = PROCESS_KEYSTORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(id);
+        Ok(())
     }
 }
 

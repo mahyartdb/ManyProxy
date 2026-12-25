@@ -4754,6 +4754,13 @@ impl Store {
     }
 
     pub fn open_file(path: &Path) -> Result<Self, StoreError> {
+        // Hermetic under test-support, as `open_in_memory` is: a test that
+        // opens a file store in a temp dir must seal through the in-memory
+        // keystore, not the OS one (no daemon on CI, and a developer's real
+        // keychain must not receive test entries). Production builds do not
+        // compile this.
+        #[cfg(any(test, feature = "test-support"))]
+        crate::keystore::install_test_keystore();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|error| StoreError::Io {
@@ -14412,6 +14419,9 @@ mod tests {
         }
     }
 
+    // DPAPI is the Windows backend: these pin its own contract (round-trip,
+    // tamper loudness, refuse-when-down) and are compiled where it exists.
+    #[cfg(windows)]
     #[test]
     fn ticket35_dpapi_round_trip() {
         let plain = br#"{"private_key":"SECRET-PRIVATE-KEY-MATERIAL"}"#;
@@ -14424,6 +14434,7 @@ mod tests {
         assert_eq!(opened, plain, "round trip is exact");
     }
 
+    #[cfg(windows)]
     #[test]
     fn ticket35_dpapi_tamper_fails_loud() {
         let mut sealed = crate::dpapi::protect(b"hello").expect("protects");
@@ -17372,6 +17383,9 @@ mod tests {
         assert_eq!(kept.rules().expect("rules decode").len(), 3);
     }
 
+    // Windows-only, like ticket35's DPAPI tests: set_fail_for_test forces
+    // the real DPAPI to refuse, which is the backend only there.
+    #[cfg(windows)]
     #[test]
     fn t48_dpapi_down_aborts_writes_without_side_effects() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
@@ -19052,6 +19066,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn t40_dpapi_down_migration_fails_loud_version_stays() {
         let dir = std::env::temp_dir().join(format!(
