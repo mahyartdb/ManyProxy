@@ -100,6 +100,10 @@ pub struct Tones {
     pub serving_text: [Color; 2],
     pub advisory_text: [Color; 2],
     pub failed_text: [Color; 2],
+    /// The failed text tone for the one surface that is the failed hue's own
+    /// tint over the paper (the refused-write banner): the on-paper tone
+    /// steps toward the ink until it clears the floor on that darker ground.
+    pub failed_text_on_tint: Color,
 }
 
 /// The tones for one mode.
@@ -139,6 +143,15 @@ pub fn tones(dark: bool) -> Tones {
         serving_text: pair(serving_text),
         advisory_text: pair(advisory_text),
         failed_text: pair(failed_text),
+        failed_text_on_tint: {
+            let (paper, ink) = if dark { DARK_SEED } else { LIGHT_SEED };
+            legible_on(
+                color(failed_text.0),
+                color(ink),
+                color(paper).mix(color(failed), 0.12),
+                4.5,
+            )
+        },
     }
 }
 
@@ -348,6 +361,12 @@ mod tests {
             // tone's on-paper variant is what they paint.
             let ratio = contrast(t.failed_text[0], t.panel);
             rows.push(("failed", mode, "panel", ratio, ratio >= 4.5));
+            // The shell's refused-write banner is the failed hue's tint over
+            // the paper, the kit's `danger.bg` (the hue at 12%), and its text
+            // is the tone derived for that ground.
+            let tint = paper.mix(t.failed_fill, 0.12);
+            let ratio = contrast(t.failed_text_on_tint, tint);
+            rows.push(("failed", mode, "danger tint", ratio, ratio >= 4.5));
         }
         rows
     }
@@ -363,8 +382,8 @@ mod tests {
         }
         assert_eq!(
             rows.len(),
-            14,
-            "three signals on two grounds, two modes, plus the failed tone on the panel"
+            16,
+            "three signals on two grounds, two modes, plus the failed tone on the panel and on its tint"
         );
     }
 

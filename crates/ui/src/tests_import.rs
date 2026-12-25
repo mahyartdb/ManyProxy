@@ -599,23 +599,35 @@ fn the_engine_line_on_the_first_run_plate() {
         tx.instant();
     });
     h.frame();
-    let line = element(&h.rt, "first-run-engine-line");
-    let words = line.text.clone().unwrap_or_default();
+    // A missing engine is the kit's danger callout: one banner that says
+    // what is missing and where ManyProxy looked, with the one action.
+    let banner = element(&h.rt, "first-run-engine");
+    assert_eq!(banner.role, "status", "{banner:?}");
+    assert_eq!(
+        banner.label.as_deref(),
+        Some("mihomo.exe not found beside the app"),
+        "the callout is named by its title, and by nothing else"
+    );
+    let said = texts_under(&h.rt, "first-run-engine").join(" ");
     assert!(
-        words.starts_with("mihomo.exe not found beside the app"),
-        "{words}"
+        said.contains("C:\\Tools\\ManyProxy\\"),
+        "the banner names the folder it looked in: {said}"
     );
-    assert!(words.contains("C:\\Tools\\ManyProxy\\"), "{words}");
+    // Each thing is said once: a reader hears the callout's name, then its
+    // title and its description, and the folder must not come round again.
     assert_eq!(
-        line.text_color,
-        Some(crate::palette::tones(true).failed_text[0]),
-        "in signal-stop: {:?}",
-        line.text_color
+        said.matches("ManyProxy looked in").count(),
+        1,
+        "the folder is named once: {said}"
     );
     assert_eq!(
-        line.text_color,
-        Some(crate::palette::tones(true).failed_text[0]),
-        "in signal-stop"
+        said.matches("mihomo.exe not found").count(),
+        1,
+        "the missing binary is named once: {said}"
+    );
+    assert!(
+        !said.contains("restart"),
+        "no restart is needed: the engine is looked for again on every poll. {said}"
     );
     let action = element(&h.rt, "first-run-open-folder");
     assert_eq!(action.label.as_deref(), Some("Open app folder"));

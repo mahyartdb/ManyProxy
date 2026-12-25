@@ -194,15 +194,25 @@ fn clear_health_confirm(kit: &Kit, layer: &mut Vec<El>) {
 /// its own: a second Close beside the first is two ways to say one thing.
 fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
     let order = *layout.order();
-    let mut rows = col().key("columns-rows").w_full().gap(2.0);
+    let mut rows = col().key("columns-rows").w_full();
     for (index, column) in order.iter().copied().enumerate() {
         let label = column.label();
         let visible = layout.is_visible(column);
         rows = rows.child(
             row()
                 .key(format!("columns-row-{}", column.id()))
+                // A named group, as the kit row's root was: the checkbox and
+                // the three verbs belong to one column.
+                .role("group")
+                .label(label)
                 .w_full()
-                .gap(4.0)
+                // The kit list row's pitch, at its Regular size. Missing kit
+                // feature: `row_metrics` is private, and `ListRow` hides its
+                // leading slot from assistive technology, and this row's
+                // leading control is its checkbox.
+                .min_h(kit.text_size(36.0))
+                .px(10.0)
+                .gap(10.0)
                 .center_y()
                 .child(
                     Checkbox::new(visible)
@@ -217,37 +227,51 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new(t!("dialog.columns.fit"))
-                        .control_size(ControlSize::Small)
-                        .on_press(move |app: &mut App| app.fit_column(column))
-                        .build(kit)
-                        .key(format!("columns-fit-{}", column.id())),
-                )
-                .child(
-                    IconButton::new(kit.glyph.chevron_up)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(tf!("dialog.columns.move-up", label = label))
-                        .disabled(index == 0)
-                        .on_press(move |app: &mut App| app.move_column(column, true))
-                        .build(kit)
-                        .key(format!("columns-up-{}", column.id())),
-                )
-                .child(
-                    IconButton::new(kit.glyph.chevron_down)
-                        .variant(IconButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .label(tf!("dialog.columns.move-down", label = label))
-                        .disabled(index + 1 == order.len())
-                        .on_press(move |app: &mut App| app.move_column(column, false))
-                        .build(kit)
-                        .key(format!("columns-down-{}", column.id())),
+                    row()
+                        .key(format!("columns-verbs-{}", column.id()))
+                        .gap(2.0)
+                        .child(
+                            Button::new(t!("dialog.columns.fit"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |app: &mut App| app.fit_column(column))
+                                .build(kit)
+                                .key(format!("columns-fit-{}", column.id())),
+                        )
+                        .child(
+                            IconButton::new(kit.glyph.chevron_up)
+                                .variant(IconButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .label(tf!("dialog.columns.move-up", label = label))
+                                .disabled(index == 0)
+                                .on_press(move |app: &mut App| app.move_column(column, true))
+                                .build(kit)
+                                .key(format!("columns-up-{}", column.id())),
+                        )
+                        .child(
+                            IconButton::new(kit.glyph.chevron_down)
+                                .variant(IconButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .label(tf!("dialog.columns.move-down", label = label))
+                                .disabled(index + 1 == order.len())
+                                .on_press(move |app: &mut App| app.move_column(column, false))
+                                .build(kit)
+                                .key(format!("columns-down-{}", column.id())),
+                        ),
                 ),
         );
+        if index + 1 < order.len() {
+            rows = rows.child(
+                Divider::horizontal()
+                    .build(kit)
+                    .key(format!("columns-divider-{}", column.id())),
+            );
+        }
     }
 
     let reset = |label: &'static str, key: &'static str, verb: fn(&mut ColumnLayout)| {
         Button::new(label)
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |app: &mut App| app.reset_columns(verb))
             .build(kit)
@@ -272,6 +296,11 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                     .pb(crate::forms::config::DIALOG_BODY_PADDING)
                     .child(rows)
                     .child(
+                        Divider::horizontal()
+                            .build(kit)
+                            .key("columns-resets-divider"),
+                    )
+                    .child(
                         row()
                             .key("columns-resets")
                             .w_full()
@@ -292,11 +321,18 @@ fn columns(layout: ColumnLayout, kit: &Kit, layer: &mut Vec<El>) {
                                 "columns-reset-visibility",
                                 ColumnLayout::reset_visibility,
                             ))
-                            .child(reset(
-                                t!("dialog.columns.reset-all"),
-                                "columns-reset-all",
-                                ColumnLayout::reset,
-                            )),
+                            // Outlined: it undoes all three at once, so it is
+                            // not a fourth sibling.
+                            .child(
+                                Button::new(t!("dialog.columns.reset-all"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|app: &mut App| {
+                                        app.reset_columns(ColumnLayout::reset)
+                                    })
+                                    .build(kit)
+                                    .key("columns-reset-all"),
+                            ),
                     ),
             ),
         kit,
@@ -504,6 +540,7 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .px(crate::forms::config::DIALOG_BODY_PADDING)
         .pb(crate::forms::config::DIALOG_BODY_PADDING)
         .gap(12.0)
+        .child(Divider::horizontal().build(kit).key("sub-footer-divider"))
         .child(crate::dialog::dialog_footer(
             kit,
             if editing {
@@ -1401,6 +1438,14 @@ fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         // `fit` panel sizes to it and the kit caps it at the window.
         .shrink()
         .min_h(0.0)
+        .pt(crate::dialog::SCROLL_FADE)
+        .pb(crate::dialog::SCROLL_FADE)
+        .clip_fade(
+            0.0,
+            crate::dialog::SCROLL_FADE,
+            0.0,
+            crate::dialog::SCROLL_FADE,
+        )
         .scroll(Default::default());
     let body = col()
         .key("rule-editor-body")
@@ -1411,6 +1456,7 @@ fn rule_editor(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .pb(crate::forms::config::DIALOG_BODY_PADDING)
         .gap(12.0)
         .child(body)
+        .child(Divider::horizontal().build(kit).key("rule-editor-divider"))
         .child(crate::forms::rules::footer(kit));
     dialog(
         Dialog::new(

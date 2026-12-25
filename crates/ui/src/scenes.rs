@@ -8,7 +8,7 @@ use manyproxy_core::{
 };
 use rune_kit::TableState;
 
-use crate::{App, Confirm};
+use crate::{tf, App, Confirm};
 
 pub type Scene = (&'static str, fn(&mut App));
 
@@ -674,13 +674,13 @@ fn scene_shell_minimum(app: &mut App) {
     scene_shell(app);
 }
 
-/// The shell with the engine-missing banner standing.
+/// The shell with the standing banner: the data folder refused a write.
 fn scene_shell_banner(app: &mut App) {
     scene_shell(app);
-    app.banner = Some(
-        "ManyProxy cannot start any config: mihomo.exe is not beside the app. ManyProxy looked in C:\\Tools\\ManyProxy\\ and never downloads an engine on its own."
-            .to_owned(),
-    );
+    app.banner = Some(tf!(
+        "notice.store.write-failed",
+        error = "attempt to write a readonly database"
+    ));
 }
 
 /// The table scene the contract's row anatomy describes: six rows on the

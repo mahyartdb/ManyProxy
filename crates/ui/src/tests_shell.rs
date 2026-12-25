@@ -133,6 +133,35 @@ fn the_engine_bar_rect_is_fixed_on_every_frame() {
     }
 }
 
+/// The banner's one line holds the whole sentence the slot carries, at the
+/// window's minimum and on the darkest read: a cut sentence drops its second
+/// half, which is the one that says what is not being saved.
+#[test]
+fn the_banner_holds_the_store_refusal_whole_at_the_minimum_window() {
+    let mut rt = runtime_at((WindowGeometry::MIN_WIDTH, WindowGeometry::MIN_HEIGHT));
+    seed_running(&mut rt);
+    let words = tf!(
+        "notice.store.write-failed",
+        error = "attempt to write a readonly database"
+    );
+    rt.update(|app, tx| {
+        app.banner = Some(words.clone());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let line = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains("/banner/") && e.text.is_some())
+        .expect("the banner's words");
+    assert_eq!(line.text.as_deref(), Some(words.as_str()));
+    assert!(
+        !line.text_cut,
+        "the refusal is cut at the minimum window: {:?}",
+        line.rect
+    );
+}
+
 #[test]
 fn the_table_keeps_five_rows_with_the_console_open() {
     let mut rt = runtime_at((1100.0, 640.0));
@@ -883,9 +912,16 @@ fn the_console_slide_and_the_banner_pass_the_motion_gate() {
         .max(1),
         AllowRow::new(
             "pop-in",
-            "main/banner/#0",
+            "banner/banner-icon",
             "banner",
-            "a banner lands at once, with no transition",
+            "the banner's mark lands at once, with no transition",
+        )
+        .max(1),
+        AllowRow::new(
+            "pop-in",
+            "main/banner/#",
+            "banner",
+            "the banner's words land at once, with no transition",
         )
         .max(1),
     ];

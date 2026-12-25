@@ -351,8 +351,15 @@ impl SubForm {
                 // at the window.
                 .shrink()
                 .min_h(0.0)
+                .pt(crate::dialog::SCROLL_FADE)
+                .clip_fade(
+                    0.0,
+                    crate::dialog::SCROLL_FADE,
+                    0.0,
+                    crate::dialog::SCROLL_FADE,
+                )
                 .scroll(Default::default())
-                .child(content),
+                .child(content.pb(crate::dialog::SCROLL_FADE)),
         )
     }
 }

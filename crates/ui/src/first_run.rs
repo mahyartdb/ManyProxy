@@ -11,8 +11,8 @@
 //! library has never had a config, and emptied, when the user deleted their
 //! last one. The fix differs, so the lesson shows only on the first.
 
-use rune::{col, row, text, Color, El, TextEdit, Tx};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
+use rune::{col, row, text, El, TextEdit, Tx};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea};
 
 use crate::palette;
 use crate::{t, tf, App, Engine};
@@ -112,12 +112,7 @@ impl App {
 /// promise or the hint.
 pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
     let dark = kit.dark;
-    let (engine_words, ready) = engine_line(&app.engine);
-    let engine_tone = if ready {
-        palette::tones(dark).serving_text[0]
-    } else {
-        palette::tones(dark).failed_text[0]
-    };
+    let (engine_words, _ready) = engine_line(&app.engine);
     let field = TextArea::new(&app.plate.edit)
         .label(t!("first-run.paste.label"))
         .placeholder("vless://\u{2026}")
@@ -235,48 +230,48 @@ pub fn plate(app: &App, kit: &'static Kit, lesson: bool) -> El {
                 .w_full()
                 .child(body),
         )
-        .child(engine(app, kit, &engine_words, engine_tone))
+        .child(engine(app, kit, &engine_words))
 }
 
 /// The engine line under the plate. A first run that cannot serve says so
 /// before the first import, and names the folder it looked in beside the one
 /// action that fixes it.
-fn engine(app: &App, kit: &'static Kit, words: &str, tone: Color) -> El {
+fn engine(app: &App, kit: &'static Kit, words: &str) -> El {
     let folder = match &app.engine {
         Engine::Missing { searched, .. } => Some(searched.clone()),
         Engine::Ready | Engine::Loading => None,
     };
-    let line = match &folder {
-        Some(folder) => tf!("first-run.engine.searched", words = words, folder = folder),
-        None => words.to_owned(),
+    let Some(folder) = folder else {
+        return row()
+            .key("first-run-engine")
+            .role("status")
+            .label(words.to_owned())
+            .max_w(PLATE_WIDTH)
+            .w_full()
+            .child(
+                text(words.to_owned())
+                    .key("first-run-engine-line")
+                    .font(kit.ty.small)
+                    .color(palette::tones(kit.dark).serving_text[0]),
+            );
     };
-    row()
-        .key("first-run-engine")
+    Callout::danger()
         .role("status")
-        .label(line.clone())
-        .max_w(PLATE_WIDTH)
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(line)
-                .key("first-run-engine-line")
-                .font(kit.ty.small)
-                .color(tone)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .children(folder.map(|folder| {
+        .title(words.to_owned())
+        .description(tf!("first-run.engine.folder", folder = folder))
+        .action(
             Button::new(t!("engine.open-folder"))
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .help(t!("engine.open-folder.help"))
                 .on_press(move |_app: &mut App, tx: &mut Tx| {
                     let _ = tx.open_path(std::path::Path::new(&folder));
                 })
                 .build(kit)
-                .key("first-run-open-folder")
-        }))
+                .key("first-run-open-folder"),
+        )
+        .build(kit)
+        .key("first-run-engine")
+        .max_w(PLATE_WIDTH)
+        .w_full()
 }

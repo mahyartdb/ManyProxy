@@ -72,6 +72,11 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - The subscriptions manager's `Auto-refresh` is one labelled row with the switch at its end; its label, help and switch were squeezed onto a single 16pt line. Each subscription reads as one row, and the routing-preset picker lists the global default and every preset with one indent.
 - A selected row's highlight no longer paints over the divider beside the inspector or the nav.
 - The README and the packaging page no longer say the app registers an autostart entry. No build has shipped one since the previous interface was removed.
+- A stable build is never offered a prerelease. The update check held a release back only when the feed said `prerelease: true` in exactly that form, so a feed that wrote the flag as a number, as a string or left it out had a `-rc` or `-beta` release offered as an update. A release is now held back when its own tag says it is a prerelease, whatever the feed's flag says.
+- The config dialog, the rule editor and the subscriptions manager fade their body into the rule above their buttons instead of cutting a line of text in half against them.
+- A first run without the engine says so in a red notice that names the folder ManyProxy looked in and carries `Open app folder`. It was a line of red text with the button beside it. The notice no longer tells you to restart: ManyProxy looks for the engine again on its own.
+- The banner that stands when the data folder refuses a write is a red strip with a warning mark. It was a line of red text on the plain background, and its text is now one step darker so it stays readable on the red.
+- The Columns sheet gives each column a full-height row with a rule between rows, and `Reset all` is outlined so it does not read as a fourth `Reset …` beside the three that each undo one thing.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects

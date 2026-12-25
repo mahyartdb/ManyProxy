@@ -13,6 +13,11 @@ use crate::forms::config::DIALOG_BODY_PADDING;
 use crate::t;
 use crate::tk;
 
+/// How far a scrolling dialog body fades at its top and bottom edges. The
+/// content is padded by the same amount, so its first and last items sit
+/// clear of the fade.
+pub(crate) const SCROLL_FADE: f32 = 12.0;
+
 /// The accessible name for a field: its label without the required mark, so a
 /// star is drawn and never spoken.
 pub fn accessible_label(label: &str) -> String {

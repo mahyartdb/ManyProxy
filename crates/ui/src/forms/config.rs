@@ -21,12 +21,13 @@ use manyproxy_core::{
 };
 use rune::{col, text, TextEdit, Tx};
 use rune_kit::{
-    Button, ButtonVariant, Collapsible, Combobox, ComboboxOption, ComboboxState, ControlSize, Kit,
+    Button, ButtonVariant, Collapsible, Combobox, ComboboxOption, ComboboxState, ControlSize,
+    Divider, Kit,
 };
 
 use crate::dialog::{
     accessible_label, dialog_field, dialog_footer, field_control, labelled_input,
-    labelled_masked_input, labelled_textarea, secret_state_caption, sheet_footer,
+    labelled_masked_input, labelled_textarea, secret_state_caption, sheet_footer, SCROLL_FADE,
 };
 use crate::t;
 use crate::tf;
@@ -1094,16 +1095,19 @@ impl ConfigForm {
                     .w_full()
                     .shrink()
                     .min_h(0.0)
-                    // Scrolled sections dissolve under the header instead of
-                    // drawing a half-cut line against it. The fade is 12pt
-                    // wide, so the content starts 12pt in: the first title
-                    // sits clear of it before anything has scrolled.
-                    .pt(12.0)
-                    .clip_fade(0.0, 12.0, 0.0, 0.0)
+                    // Padding equals the fade, so the first title and the last
+                    // field sit clear of it before anything has scrolled.
+                    .pt(SCROLL_FADE)
+                    .clip_fade(0.0, SCROLL_FADE, 0.0, SCROLL_FADE)
                     .scroll(Default::default())
-                    .child(body),
+                    .child(body.pb(SCROLL_FADE)),
             )
             .children(failure)
+            .child(
+                Divider::horizontal()
+                    .build(kit)
+                    .key("config-footer-divider"),
+            )
             .child(dialog_footer(
                 kit,
                 if self.baseline.is_some() {

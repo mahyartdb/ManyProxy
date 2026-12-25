@@ -4,7 +4,7 @@
 
 use manyproxy_core::Density;
 
-use rune::{col, el, row, text, Cx, El, Tx};
+use rune::{col, el, icon, row, text, Cx, El, Tx};
 use rune_kit::shell::{PaneMotion, PaneState, SidebarPeek, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
 
@@ -299,19 +299,30 @@ pub fn banner(app: &App, kit: &'static Kit) -> El {
     let Some(words) = &app.banner else {
         return el().key("banner").w_full().h(0.0).a11y_hidden();
     };
+    let tones = palette::tones(kit.dark);
     row()
         .key("banner")
         .role("status")
         .label(words.clone())
         .w_full()
         .h(BANNER)
-        .px(20.0)
+        .px(12.0)
+        .gap(8.0)
         .center_y()
+        // The kit's danger ground and mark: the banner is a warning, not debug text.
+        .fill(kit.c.danger.bg)
+        .child(
+            icon(kit.glyph.circle_x, 14.0)
+                .key("banner-icon")
+                .color(kit.c.danger.icon)
+                .a11y_hidden(),
+        )
         .child(
             text(words.clone())
                 .font(kit.ty.ui)
-                .color(palette::tones(kit.dark).failed_text[0])
+                .color(tones.failed_text_on_tint)
                 .truncate()
-                .shrink(),
+                .shrink()
+                .help(words.clone()),
         )
 }
