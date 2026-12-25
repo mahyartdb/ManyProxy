@@ -326,7 +326,7 @@ fn fuzz_core_import_and_preset_parsers() {
 #[test]
 fn fuzz_store_add_hostile_configs() {
     let hostiles = hostile();
-    let mut rng = Rng::new(0x0ddc0ffe);
+    let mut rng = Rng::new(0x0ddc_0ffe);
     let mut store = Store::open_in_memory().expect("in-memory store opens");
     let protocols = ["shadowsocks", "vless", "juicity", "", "bogus", "socks"];
     let valid_ss = r#"{"type":"shadowsocks","server":"203.0.113.7","server_port":8388,"method":"aes-128-gcm","password":"test"}"#;
