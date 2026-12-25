@@ -85,7 +85,7 @@ pub fn parse_release_feed(
         Ok(newest_tag_among(&candidates, allow_prerelease))
     } else {
         let feed = release_entry(&value).ok_or_else(|| MALFORMED.to_string())?;
-        if feed.prerelease && !allow_prerelease {
+        if release_is_prerelease(&feed) && !allow_prerelease {
             return Ok(None);
         }
         if parse_release_tag(&feed.tag_name).is_none() {

@@ -146,7 +146,21 @@ pub fn compare_release_to_running(tag_name: &str, running: &str) -> ReleaseCompa
 /// The running binary only sees prerelease tags when its own tag carries a
 /// prerelease suffix; `+build` metadata containing a dash does not count.
 pub fn running_is_prerelease(running: &str) -> bool {
-    parse_release_tag(running).is_some_and(|parsed| !parsed.idents.is_empty())
+    tag_is_prerelease(running)
+}
+
+/// Whether a release tag is a prerelease by what it says, whatever the feed's
+/// own flag claims: the tag is the authority and the flag a second opinion.
+pub fn tag_is_prerelease(tag: &str) -> bool {
+    parse_release_tag(tag).is_some_and(|parsed| !parsed.idents.is_empty())
+}
+
+/// A release a stable build must not be offered: the feed flags it, or its
+/// own tag says so. The tag is checked too because the flag is one optional,
+/// untyped field of a remote document, and a tag's `-rc.1` suffix is what
+/// semver actually means by a prerelease.
+pub fn release_is_prerelease(release: &FetchedRelease) -> bool {
+    release.prerelease || tag_is_prerelease(&release.tag_name)
 }
 
 pub fn newest_tag_among(
@@ -155,7 +169,7 @@ pub fn newest_tag_among(
 ) -> Option<FetchedRelease> {
     let mut best: Option<(ParsedTag, &FetchedRelease)> = None;
     for entry in entries {
-        if entry.prerelease && !allow_prerelease {
+        if release_is_prerelease(entry) && !allow_prerelease {
             continue;
         }
         let Some(parsed) = parse_release_tag(&entry.tag_name) else {
