@@ -76,10 +76,18 @@ jobs:
       # lines per file, and the artifact keeps the full text of every check. The
       # exit status goes to a file too, because a check that fails without an
       # `error` line (a killed cargo, a full disk) must still turn the job red.
-      # Capture `$?` via `|| rc=$?` because GitHub runs bash with `-eo pipefail`,
-      # which would exit before writing the status file.
+      #
+      # Every step below says `shell: bash` on purpose. GitHub's DEFAULT shell
+      # is `bash -e` with no `pipefail`, and in `cmd | tee log` that makes the
+      # pipeline's exit status tee's: `|| rc=$?` never fires, and the status
+      # file records 0 for a command that failed. The first Linux arm64 run
+      # wrote `0` beside a log of 390 failing tests this way. `shell: bash` is
+      # `--noprofile --norc -e -o pipefail {0}`, under which `rc` is the
+      # command's own exit, and `||` keeps `-e` from ending the step before the
+      # file is written.
       - name: Check manyproxy-core
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo check --locked -p manyproxy-core 2>&1 | tee check-core.log || rc=$?
@@ -87,6 +95,7 @@ jobs:
 
       - name: Check manyproxy-ui
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo check --locked -p manyproxy-ui 2>&1 | tee check-ui.log || rc=$?
@@ -94,6 +103,7 @@ jobs:
 
       - name: Check workspace
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo check --locked --workspace 2>&1 | tee check-workspace.log || rc=$?
@@ -104,6 +114,7 @@ jobs:
       # once the checks above say the workspace builds at all.
       - name: Format
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo fmt --check 2>&1 | tee gate-fmt.log || rc=$?
@@ -111,6 +122,7 @@ jobs:
 
       - name: Clippy
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee gate-clippy.log || rc=$?
@@ -121,6 +133,7 @@ jobs:
       # everything that differs on this OS.
       - name: Tests
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo nextest run --locked --workspace --profile ci 2>&1 | tee gate-test.log || rc=$?
@@ -129,6 +142,7 @@ jobs:
       # nextest does not run doctests, so they are measured on their own.
       - name: Doctests
         continue-on-error: true
+        shell: bash
         run: |
           rc=0
           cargo test --locked --workspace --doc 2>&1 | tee gate-doc.log || rc=$?
@@ -156,6 +170,8 @@ jobs:
                 continue
               fi
               errors=$(grep -c '^error' "$log" || true)
+              # A status file that is missing or unreadable is not a pass:
+              # the only honest reading is "not measured".
               status=$(cat "${log%.log}.status" 2>/dev/null || echo "?")
               if [ "$errors" -gt 0 ] || [ "$status" != 0 ]; then
                 echo "| $log | $errors | $status | RED |"
