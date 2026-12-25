@@ -22,6 +22,20 @@ pub const GROUP_TEST_POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub const GROUP_TEST_CONCURRENCY: usize = 10;
 pub const URL_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Whether a failed `read` on a socket whose read timeout was armed means
+/// that timeout expired. The platform mapping differs: Windows fails the
+/// expired read with `TimedOut`, Unix with `WouldBlock` (EAGAIN) — std
+/// documents this split for `TcpStream::set_read_timeout`. A `WouldBlock`
+/// without an armed timeout is a genuinely non-blocking socket and must not
+/// read as a deadline.
+fn read_hit_deadline(error: &std::io::Error, timeout_armed: bool) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => true,
+        std::io::ErrorKind::WouldBlock => timeout_armed,
+        _ => false,
+    }
+}
+
 /// Host of a test `url`, path/query trimmed. Empty when the URL has no host.
 pub fn probe_host_for(url: &str) -> String {
     split_http_url(url)
@@ -351,7 +365,9 @@ impl HealthProber for RealHealthProber {
                     }
                 }
                 Err(error) => {
-                    if error.kind() == std::io::ErrorKind::TimedOut {
+                    // The read timeout is always armed here (line 344 set
+                    // the remaining budget), so WouldBlock is its expiry.
+                    if read_hit_deadline(&error, true) {
                         return Err(format!(
                             "url test via {endpoint}: timed out waiting for response headers"
                         ));
@@ -1227,7 +1243,9 @@ fn fetch_clash_body(
                 }
             }
             Err(error) => {
-                if error.kind() == std::io::ErrorKind::TimedOut {
+                // Same as above: a read timeout is armed on every pass
+                // through this loop, so WouldBlock is its expiry.
+                if read_hit_deadline(&error, true) {
                     return Err(format!("clash poll {endpoint}: timed out reading response"));
                 }
                 return Err(format!("clash poll {endpoint}: read failed ({error})"));
