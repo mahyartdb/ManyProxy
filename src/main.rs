@@ -51,6 +51,15 @@ fn main() {
     // pixels at launch. Resource id 1 is build.rs's `1 ICON "assets/icon.ico"`.
     #[cfg(target_os = "windows")]
     rune::set_app_icon_resource(1);
+    // Elsewhere the icon is image bytes handed to Rune before the first
+    // window: the Dock and app switcher on macOS, the window's own on Linux.
+    // The PNG is the 256 px frame of the same ICO, so every platform shows
+    // one mark. A headless run sets nothing, and bytes the platform cannot
+    // read cost the icon, never the window: said on stderr, not panicked on.
+    #[cfg(not(target_os = "windows"))]
+    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/icon.png")) {
+        eprintln!("ManyProxy: window icon not set ({error})");
+    }
     manyproxy_ui::run();
 }
 

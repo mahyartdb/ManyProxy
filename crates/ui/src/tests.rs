@@ -2025,6 +2025,33 @@ fn exe_icon_asset_is_valid_ico() {
     );
 }
 
+/// Linux and macOS take the icon as image bytes (`main.rs`, `set_app_icon`)
+/// instead of a Windows resource, and that is the 256 px frame of the ICO as
+/// a PNG. Pinned as bytes of the ICO: a redrawn or replaced PNG would show a
+/// different mark on those platforms than Windows shows.
+#[test]
+fn window_icon_png_is_the_icos_largest_frame() {
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
+    let ico = std::fs::read(format!("{assets}/icon.ico")).expect("the ICO reads");
+    let png = std::fs::read(format!("{assets}/icon.png")).expect("the PNG reads");
+    assert_eq!(
+        &png[..8],
+        &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        "the file starts with the PNG signature"
+    );
+    // The ICO directory's first entry is the largest frame. A width or
+    // height byte of 0 means 256; the byte count and offset are little-endian.
+    assert_eq!(ico[6], 0, "first frame is 256 px wide");
+    let size = u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]]) as usize;
+    let offset = u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]) as usize;
+    assert_eq!(png.len(), size, "the PNG is exactly that frame");
+    assert_eq!(
+        &ico[offset..offset + size],
+        &png[..],
+        "the PNG is the ICO's own bytes, not a second copy of the mark"
+    );
+}
+
 #[path = "tests_batch.rs"]
 mod batch_tests;
 
