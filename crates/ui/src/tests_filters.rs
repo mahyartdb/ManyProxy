@@ -1199,9 +1199,21 @@ fn thousand_rows_render_filter_and_scroll() {
     assert!(h.rt.state.visible.first().map(String::as_str) == Some("cfg-0050"));
     assert!(h.rt.state.visible.last().map(String::as_str) == Some("cfg-1000"));
     let elapsed = started.elapsed();
+    // The budget guards against an accidental quadratic path, not against
+    // runner speed: the work takes ~1-2 s locally and the assertion is not
+    // what makes it pass. The arm64 Windows image is the slowest in the
+    // matrix by measurement (workspace on C:, Defender real-time on, no D:),
+    // and one run there measured 10.99 s against this 10 s budget while x64
+    // passed with room to spare, so the budget follows the runner's speed
+    // class rather than one number.
+    let budget = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        20
+    } else {
+        10
+    };
     assert!(
-        elapsed.as_secs() < 10,
-        "seed, paint and two queries over 1,000 rows ran in {elapsed:?}"
+        elapsed.as_secs() < budget,
+        "seed, paint and two queries over 1,000 rows ran in {elapsed:?} (budget {budget}s)"
     );
 
     // Clear back to all 1,000 rows, scroll the table to the bottom, and move
