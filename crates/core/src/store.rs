@@ -4712,6 +4712,14 @@ fn swap_tmp_over_live(tmp: &Path, db_path: &Path) -> std::io::Result<()> {
 
 impl Store {
     pub fn open_in_memory() -> Result<Self, StoreError> {
+        // Hermetic by the same promise as the connection: tests that open an
+        // in-memory store must not touch the OS keystore either, or every
+        // commit that seals a secret fails on a CI runner with no Secret
+        // Service (390 Linux test failures were this) and a developer's real
+        // keychain gets test entries. One line, at the one door every such
+        // test walks through.
+        #[cfg(any(test, feature = "test-support"))]
+        crate::keystore::install_test_keystore();
         Self::open_with_path(Connection::open_in_memory()?, None)
     }
 
