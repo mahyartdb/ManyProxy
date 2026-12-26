@@ -4313,6 +4313,15 @@ pub fn probe_bind_available_with(
         match std::net::TcpListener::bind(&socket) {
             Ok(listener) => return Ok(listener),
             Err(error) => {
+                // An address the OS has not assigned is not a port in use:
+                // macOS answers the whole 127/8 on Linux and Windows but
+                // binds only 127.0.0.1 unless each address is aliased, so
+                // say the address is the problem rather than the port.
+                if error.kind() == std::io::ErrorKind::AddrNotAvailable {
+                    return Err(format!(
+                        "{bind} is not an address this machine has (macOS binds only 127.0.0.1 unless others are aliased); choose 127.0.0.1, 0.0.0.0 or a LAN address"
+                    ));
+                }
                 last = format!("{socket} is already in use ({error})");
                 if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(10));

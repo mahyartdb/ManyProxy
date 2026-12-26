@@ -12760,7 +12760,12 @@ mod tests {
                 protocol: "trojan".to_string(),
                 params: "{\"type\":\"trojan\",\"server\":\"b.example.com\",\"server_port\":443,\"password\":\"pw\",\"sni\":\"b.example.com\"}".to_string().into(),
                 group: "travel".to_string(),
-                bind_ip: "127.0.0.2".to_string(),
+                // 127.0.0.1, not a wider loopback address: macOS binds only
+                // 127.0.0.1 on lo0 unless each address is aliased, so an
+                // auto-assign probe on 127.0.0.2 is refused there for the
+                // address, not the port. The LAN-bind confirm tests cover
+                // the wider addresses.
+                bind_ip: "127.0.0.1".to_string(),
                 port: "10821".to_string(),
             })
             .expect("seed works");
@@ -12779,7 +12784,7 @@ mod tests {
         assert_eq!(kept.protocol, "trojan", "protocol preserved");
         assert_eq!(kept.params, created.params, "params preserved");
         assert_eq!(kept.group, "travel", "group preserved");
-        assert_eq!(kept.bind_ip, "127.0.0.2", "bind preserved");
+        assert_eq!(kept.bind_ip, "127.0.0.1", "bind preserved");
         assert_eq!(kept.port, 10821, "untouched port preserved");
 
         let reauto = store
