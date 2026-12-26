@@ -236,6 +236,12 @@ impl Keystore for ProcessKeystore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert(id.to_owned(), secret.to_vec());
+        eprintln!(
+            "seam-store: thread={:?} id={id} len={} total={}",
+            std::thread::current().name().unwrap_or("?"),
+            secret.len(),
+            map.len()
+        );
         Ok(())
     }
 
@@ -243,7 +249,13 @@ impl Keystore for ProcessKeystore {
         let map = PROCESS_KEYSTORE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(map.get(id).cloned())
+        let hit = map.get(id).cloned();
+        eprintln!(
+            "seam-read: thread={:?} id={id} hit={}",
+            std::thread::current().name().unwrap_or("?"),
+            hit.is_some()
+        );
+        Ok(hit)
     }
 
     fn delete(&mut self, id: &str) -> Result<(), String> {
