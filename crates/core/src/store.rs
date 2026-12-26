@@ -5909,8 +5909,15 @@ impl Store {
         tx.commit()?;
         if removed > 0 {
             Self::forget_sealed(&sealed_params);
-            if let Some(synced) = sealed_synced {
-                Self::forget_sealed(&synced);
+            // Refresh's member writes share one sealed reference across
+            // params and synced_params; forgetting the identical string
+            // twice would burn a second CLI spawn per member (and on the
+            // real backends the second delete is an EntryMissing round
+            // trip), so a repeated value is skipped.
+            if sealed_synced.as_deref() != Some(sealed_params.as_str()) {
+                if let Some(synced) = sealed_synced {
+                    Self::forget_sealed(&synced);
+                }
             }
         }
         Ok(removed > 0)
@@ -11952,6 +11959,89 @@ mod tests {
             store.set_subscription_auto_refresh("no-such-id", false),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    /// The Windows CI gap: forget is a no-op on dpapi1, so neither guard
+    /// against deleting a shared entry can be caught by an outcome assert
+    /// here. The deletion recorder is the one platform-agnostic oracle:
+    /// release must forget a member's synced baseline only when the row's
+    /// params column does not name the same entry, because refresh's member
+    /// writes deliberately share one sealed reference across both columns.
+    #[test]
+    fn release_never_forgets_a_synced_entry_the_rows_params_still_names() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "travel");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("refresh works");
+        let baselines: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT synced_params FROM proxy_configs WHERE synced_params IS NOT NULL")
+                .expect("baseline query prepares");
+            let listed = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("baseline query runs");
+            listed
+                .collect::<Result<Vec<_>, _>>()
+                .expect("baselines read")
+        };
+        assert!(!baselines.is_empty(), "refresh wrote sync baselines");
+        let (released, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store.remove_subscription(&sub.id).expect("release works")
+        });
+        assert!(released, "released");
+        // The subscription's own URL is not named by any row and goes.
+        assert_eq!(forgotten.len(), 1, "only the url entry: {forgotten:?}");
+        for baseline in &baselines {
+            assert!(
+                !forgotten.contains(baseline),
+                "a released row's params still names this entry: {baseline}"
+            );
+        }
+        // And the rows still open: their params survive the release.
+        assert_eq!(store.list().expect("list works").len(), 2);
+    }
+
+    /// The update guard's oracle, same recorder: a user edit must not forget
+    /// an old params entry the row's sync baseline still names, or the next
+    /// refresh dies unsealing its own dedupe scan.
+    #[test]
+    fn an_edit_keeps_the_baseline_entry_the_row_still_names() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "travel");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("refresh works");
+        let row = store
+            .list()
+            .expect("list works")
+            .into_iter()
+            .find(|row| row.name == "one")
+            .expect("member one");
+        let baseline = raw_column(&store, "synced_params", &row.id);
+        let old_params = raw_column(&store, "params", &row.id);
+        let (updated, forgotten) = crate::keystore::record_deletes_for_test(|| {
+            store
+                .update(
+                    &row.id,
+                    ConfigPatch {
+                        name: Some("one-fixed".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .expect("edit works")
+        });
+        assert_eq!(updated.name, "one-fixed");
+        assert_eq!(
+            raw_column(&store, "synced_params", &row.id),
+            baseline,
+            "the baseline is the pre-edit body on purpose"
+        );
+        // The old params entry is the baseline's entry (refresh shares one
+        // reference across the two columns), and the row still names it.
+        assert_eq!(forgotten.len(), 0, "nothing was forgotten: {forgotten:?}");
+        assert_eq!(old_params, baseline, "the shared-reference shape");
     }
 
     #[test]
