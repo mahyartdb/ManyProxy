@@ -674,17 +674,26 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
 
 /// The narrowest Endpoint may be: the smallest width at which a loopback
 /// address with a five-digit port (`127.0.0.1:10801`) renders whole inside the
-/// chip in the kit's mono face at its default size. Measured by rendering: the
-/// text lays out 105.47pt wide, the kit pads a cell 8pt a side (`CELL_PAD`),
-/// and the chip pads 6pt a side (`px(6.0)`), totalling 133.47pt; 134 is the
-/// smallest whole point that clears it without truncation.
-pub const ENDPOINT_MIN: f32 = 134.0;
+/// chip in the kit's mono face at its default size. The width is *measured*,
+/// not fixed: the mono face advances differently per rasteriser (Windows
+/// measured the text at 105.47pt, which with 8pt cell padding and 6pt chip
+/// padding each side totals 133.47pt, so 134 cleared it there), and a floor
+/// from one platform's number ellipsises the address on another. Measuring
+/// the address at run time through the same `measure` the app lays out with
+/// keeps the floor correct wherever it runs, with headroom for the
+/// rasteriser's own rounding.
+pub fn endpoint_min() -> f32 {
+    let kit = crate::base_kit(true);
+    let text = endpoint_display("127.0.0.1", 10801);
+    let measured = rune::text::advance(&text, kit.ty.mono.features("'tnum' 1"));
+    (measured + 2.0 * CELL_PAD + 2.0 * 6.0 + 2.0).max(134.0)
+}
 
 /// The width `table_columns` declares for `column`: the user's, or the
 /// column's default, never under the floor the table gives it.
 pub fn declared_width(layout: &ColumnLayout, column: ColumnId) -> f32 {
     let min = if column == ColumnId::Endpoint {
-        ENDPOINT_MIN.max(column.min_width())
+        endpoint_min().max(column.min_width())
     } else {
         column.min_width()
     };
@@ -723,7 +732,7 @@ pub fn table_columns(layout: &ColumnLayout, name_width: f32) -> Vec<TableColumn>
         .filter(|column| layout.is_visible(**column))
         .map(|column| {
             let min = if *column == ColumnId::Endpoint {
-                ENDPOINT_MIN.max(column.min_width())
+                endpoint_min().max(column.min_width())
             } else {
                 column.min_width()
             };
@@ -1083,8 +1092,17 @@ mod tests {
             ColumnId::MAX_WIDTH
         );
         // A narrow table gives Name only what is left; a table with less
-        // room than the floor keeps the floor and scrolls.
-        assert_eq!(unset_name_width(&layout, 879.0, 480.0), 449.0);
+        // room than the floor keeps the floor and scrolls. The others' total
+        // is what `declared_width` measures now, so the expected remainder is
+        // derived from it rather than pinned to one platform's numbers.
+        let others: f32 = ColumnId::ALL
+            .iter()
+            .filter(|column| layout.is_visible(**column) && **column != ColumnId::Name)
+            .map(|column| declared_width(&layout, *column))
+            .sum();
+        let expected =
+            (879.0 - crate::mark::GUTTER - others - RESERVE_WIDTH).max(ColumnId::Name.min_width());
+        assert_eq!(unset_name_width(&layout, 879.0, 480.0), expected);
         assert_eq!(
             unset_name_width(&layout, 500.0, 480.0),
             ColumnId::Name.min_width()
