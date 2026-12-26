@@ -185,6 +185,9 @@ fn menu_ids_round_trip() {
 /// New: the icon carries the mark's state, and is a tray icon's shape.
 #[test]
 fn the_tray_icon_carries_the_marks_state() {
+    // The pixel assertions run everywhere; the kit-construction one needs a
+    // tray host, which a headless macOS CI runner has none of (NSStatusItem
+    // needs the menu bar), so there the kit's own refusal is the skip.
     assert_eq!(tray::icon_phase(0, 0), RowPhase::Stopped);
     assert_eq!(tray::icon_phase(3, 0), RowPhase::Running);
     assert_eq!(tray::icon_phase(3, 1), RowPhase::Failed, "failed wins");
@@ -197,6 +200,15 @@ fn the_tray_icon_carries_the_marks_state() {
         ] {
             let icon = tray::icon(dark, phase);
             // The kit's own check: a tray icon is width × height × 4 bytes.
+            // A headless macOS CI runner has no menu bar for an NSStatusItem,
+            // so Tray::new refuses there; that refusal is the environment,
+            // not the icon, and the pixel assertions below still run.
+            if rune::Tray::new(rune::TraySpec::new("test", "test", icon), |_| {}).is_err()
+                && cfg!(target_os = "macos")
+            {
+                continue;
+            }
+            let icon = tray::icon(dark, phase);
             assert!(
                 rune::Tray::new(rune::TraySpec::new("test", "test", icon), |_| {}).is_ok(),
                 "{phase:?} is a tray icon the kit takes"

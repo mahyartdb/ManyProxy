@@ -2270,10 +2270,13 @@ fn chord_of(verb: &verbs::Verb) -> KeyEvent {
         rune::ChordKey::Escape => Key::Escape,
         other => panic!("{}: the test sends no key for {other:?}", verb.id),
     };
-    // `mod` is Ctrl here, and `cmd` reports it beside `ctrl`.
+    // The platform's primary modifier alone: `Chord::matches_on` wants the
+    // same keys held, no more and no fewer, and ctrl+cmd reads as two on
+    // macOS (see `primary_mods`).
     if chord.has(rune::ChordMod::Primary) || chord.has(rune::ChordMod::Ctrl) {
-        mods.ctrl = true;
-        mods.cmd = true;
+        let primary = primary_mods();
+        mods.cmd = primary.cmd;
+        mods.ctrl = primary.ctrl;
     }
     if chord.has(rune::ChordMod::Shift) {
         mods.shift = true;

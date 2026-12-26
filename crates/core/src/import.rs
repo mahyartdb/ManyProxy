@@ -8281,22 +8281,26 @@ mod tests {
         let sub = body_store
             .add_subscription("Nightly", "https://example.com/sub.txt", "default", true)
             .expect("subscription adds");
-        let body_down = {
-            crate::dpapi::set_fail_for_test(true);
-            let down = body_store.refresh_with_body(&sub.id, T71_WG_CONF, 100);
-            crate::dpapi::set_fail_for_test(false);
-            down
-        };
-        let error = body_down.expect_err("DPAPI-down body refresh aborts");
-        assert!(
-            matches!(error, crate::store::StoreError::Crypto { .. }),
-            "distinct crypto variant, got {error:?}"
-        );
-        assert!(error.to_string().contains("dpapi"), "loud dpapi cause");
-        assert!(
-            body_store.list().expect("list works").is_empty(),
-            "aborted body refresh leaves no rows"
-        );
+        // DPAPI-down is a Windows contract (see the file half above).
+        #[cfg(windows)]
+        {
+            let body_down = {
+                crate::dpapi::set_fail_for_test(true);
+                let down = body_store.refresh_with_body(&sub.id, T71_WG_CONF, 100);
+                crate::dpapi::set_fail_for_test(false);
+                down
+            };
+            let error = body_down.expect_err("DPAPI-down body refresh aborts");
+            assert!(
+                matches!(error, crate::store::StoreError::Crypto { .. }),
+                "distinct crypto variant, got {error:?}"
+            );
+            assert!(error.to_string().contains("dpapi"), "loud dpapi cause");
+            assert!(
+                body_store.list().expect("list works").is_empty(),
+                "aborted body refresh leaves no rows"
+            );
+        }
 
         let outcome = body_store
             .refresh_with_body(&sub.id, T71_WG_CONF, 200)
