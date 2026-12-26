@@ -7051,12 +7051,23 @@ impl Store {
             params![rowid],
             |row| row.get(0),
         )?;
-        let member_synced: Vec<String> = {
+        let member_synced: Vec<(String, Option<String>)> = {
+            // The params column travels with the member: release keeps the
+            // row as adoptable, and refresh's add/update/adopt paths write
+            // ONE sealed reference into both params and synced_params. A
+            // released row's synced entry is therefore often its params
+            // entry too, and forgetting it here would leave params naming
+            // an entry no keystore holds - invisible on Windows, where the
+            // dpapi1 blob lives in the row and forget is a no-op, and a
+            // data-loss bug on keyring platforms. A synced value is only
+            // forgettable when the row's own params column does not name it.
             let mut stmt = self.conn.prepare(
-                "SELECT synced_params FROM proxy_configs
+                "SELECT synced_params, params FROM proxy_configs
                  WHERE subscription_id = ?1 AND synced_params IS NOT NULL",
             )?;
-            let listed = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+            let listed = stmt.query_map(params![id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
             listed.collect::<Result<Vec<_>, _>>()?
         };
         let tx = self.conn.transaction()?;
@@ -7072,8 +7083,10 @@ impl Store {
         tx.commit()?;
         if removed > 0 {
             Self::forget_sealed(&sealed_url);
-            for synced in member_synced {
-                Self::forget_sealed(&synced);
+            for (synced, params) in member_synced {
+                if Some(&synced) != params.as_ref() {
+                    Self::forget_sealed(&synced);
+                }
             }
         }
         Ok(removed > 0)

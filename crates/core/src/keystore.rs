@@ -236,12 +236,6 @@ impl Keystore for ProcessKeystore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert(id.to_owned(), secret.to_vec());
-        eprintln!(
-            "seam-store: thread={:?} id={id} len={} total={}",
-            std::thread::current().name().unwrap_or("?"),
-            secret.len(),
-            map.len()
-        );
         Ok(())
     }
 
@@ -249,13 +243,7 @@ impl Keystore for ProcessKeystore {
         let map = PROCESS_KEYSTORE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hit = map.get(id).cloned();
-        eprintln!(
-            "seam-read: thread={:?} id={id} hit={}",
-            std::thread::current().name().unwrap_or("?"),
-            hit.is_some()
-        );
-        Ok(hit)
+        Ok(map.get(id).cloned())
     }
 
     fn delete(&mut self, id: &str) -> Result<(), String> {
@@ -289,12 +277,17 @@ pub(crate) fn open_native(stored: &str) -> Result<Vec<u8>, SecretError> {
 
 /// Removes the keystore entry a stored value points at, when it points at
 /// one: a `dpapi1:` row carries its own blob and a foreign row names no
-/// entry here, so both are a no-op rather than an error.
+/// entry here, so both are a no-op rather than an error. A native marker
+/// with no reference after it names no entry either: nothing to delete is
+/// still nothing, on every platform.
 pub(crate) fn delete_native(stored: &str) -> Result<(), SecretError> {
-    let Some((marker, _)) = split_marker(stored) else {
+    let Some((marker, reference)) = split_marker(stored) else {
         return Ok(());
     };
     if marker != native_marker() || marker == crate::secret::MARKER {
+        return Ok(());
+    }
+    if reference.trim().is_empty() {
         return Ok(());
     }
     delete_via(stored, &mut *backend(marker))
