@@ -141,15 +141,7 @@ fn selection_click_modifiers() {
     // A Ctrl click toggles its row and leaves the rest alone. (The kit moves
     // the anchor to the toggled row; the old model kept it in place. See
     // `selection.rs`.)
-    click_with(
-        &mut h.rt,
-        &format!("row-{second}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{second}"), toggle_click_mods());
     assert_eq!(
         selected_rows(&h.rt),
         [first.clone(), second.clone()],
@@ -160,15 +152,7 @@ fn selection_click_modifiers() {
     for _ in 0..40 {
         h.frame();
     }
-    click_with(
-        &mut h.rt,
-        &format!("row-{second}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{second}"), toggle_click_mods());
     assert_eq!(
         selected_rows(&h.rt),
         std::slice::from_ref(&first),
@@ -187,15 +171,7 @@ fn header_and_blank_table_clicks_clear_selection() {
     let alpha = h.row("Alpha").id;
     let gamma = h.row("Gamma").id;
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
     assert_eq!(selected_rows(&h.rt).len(), 2);
 
     let (x, y) = header_centre(&h.rt, "name");
@@ -301,15 +277,7 @@ fn t44_ui_escape_clears_the_selection_only_without_dialog() {
     let alpha = h.row("Alpha").id;
     let gamma = h.row("Gamma").id;
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
     assert_eq!(selected_rows(&h.rt).len(), 2);
 
     press(&mut h.rt, Key::Escape);
@@ -359,24 +327,8 @@ fn batch_actions_snapshot_selection() {
     let (alpha, gamma, delta) = (h.row("Alpha").id, h.row("Gamma").id, h.row("Delta").id);
     let beta = h.row("Beta").id;
     click_with(&mut h.rt, &format!("row-{gamma}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{alpha}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{delta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{alpha}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{delta}"), toggle_click_mods());
     assert_eq!(selected_rows(&h.rt).len(), 3);
 
     // The bar springs in as the controls row swaps; click it at rest.
@@ -471,24 +423,8 @@ fn start_selected_is_additive_and_bulk_start_skips_the_occupied_row() {
     assert!(h.worker.engine.is_running(&gamma));
     let gamma_fence = h.rt.state.fence.get(&gamma).copied().unwrap_or(0);
 
-    click_with(
-        &mut h.rt,
-        &format!("row-{alpha}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{delta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{alpha}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{delta}"), toggle_click_mods());
     assert_eq!(selected_rows(&h.rt).len(), 3);
     // The bar springs in as the controls row swaps; click it at rest.
     settle(&mut h.rt, 120);
@@ -558,15 +494,7 @@ fn batch_bar_swaps_into_the_same_slot_without_moving_the_table() {
         .iter()
         .all(|e| e.key.as_deref() != Some("batch-bar")));
 
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
     // The grid springs to its new height as the controls row swaps; read it at rest.
     settle(&mut h.rt, 120);
     let two_row_table = grid_rect(&h.rt);
@@ -726,24 +654,8 @@ fn a_batch_with_a_lan_row_asks_first_and_cancel_starts_nothing() {
     h.load();
     let (alpha, beta, gamma) = (h.row("Alpha").id, h.row("Beta").id, h.row("Gamma").id);
     click_with(&mut h.rt, &format!("row-{gamma}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{alpha}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{beta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{alpha}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{beta}"), toggle_click_mods());
     settle(&mut h.rt, 120);
     h.click("batch-start");
     assert!(
@@ -792,24 +704,8 @@ fn show_failures_filters_to_the_last_batch_failed_ids() {
     h.load();
     let (alpha, gamma, delta) = (h.row("Alpha").id, h.row("Gamma").id, h.row("Delta").id);
     click_with(&mut h.rt, &format!("row-{gamma}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{alpha}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{delta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{alpha}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{delta}"), toggle_click_mods());
     // The bar springs in as the controls row swaps; click it at rest.
     settle(&mut h.rt, 120);
     h.click("batch-start");
@@ -870,15 +766,7 @@ fn bug07_bulk_delete_keeps_rows_whose_stop_failed() {
 
     // Two selected rows: the bar's Delete confirms, then sends one job.
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
     settle(&mut h.rt, 120);
     h.click("batch-delete");
     h.click("delete-confirm-delete");
@@ -976,24 +864,8 @@ fn bug04_bulk_stop_counts_only_real_stops_and_keeps_flag() {
     h.frame();
 
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{delta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{delta}"), toggle_click_mods());
     settle(&mut h.rt, 120);
     assert!(
         selected_rows(&h.rt).contains(&alpha)

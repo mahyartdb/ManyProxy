@@ -56,11 +56,7 @@ fn type_text(rt: &mut Runtime<App>, text: &str) {
 fn ctrl(key: Key) -> KeyEvent {
     KeyEvent {
         key,
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -283,11 +279,7 @@ fn switching_scope_clears_the_selection() {
     click_with(
         &mut h.rt,
         &format!("row-{}", rows[1].id),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        toggle_click_mods(),
     );
     assert_eq!(selected_rows(&h.rt).len(), 2);
     let groups = h.rt.state.groups.clone();
@@ -555,15 +547,7 @@ fn batch_bar_restores_filter_values() {
     let first = h.rt.state.visible[0].clone();
     let second = h.rt.state.visible[1].clone();
     click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{second}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{second}"), toggle_click_mods());
     assert!(
         h.rt.elements()
             .iter()
@@ -590,24 +574,8 @@ fn the_batch_bar_reports_the_failure_list() {
     h.load();
     let (alpha, gamma, delta) = (h.row("Alpha").id, h.row("Gamma").id, h.row("Delta").id);
     click_with(&mut h.rt, &format!("row-{gamma}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{alpha}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    click_with(
-        &mut h.rt,
-        &format!("row-{delta}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{alpha}"), toggle_click_mods());
+    click_with(&mut h.rt, &format!("row-{delta}"), toggle_click_mods());
     settle(&mut h.rt, 120);
     h.click("batch-start");
     h.run_jobs();
@@ -734,15 +702,7 @@ fn delete_confirms_naming_the_count_and_the_rows() {
     h.load();
     let (alpha, gamma) = (h.row("Alpha"), h.row("Gamma"));
     click_with(&mut h.rt, &format!("row-{}", alpha.id), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{}", gamma.id),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{}", gamma.id), toggle_click_mods());
     settle(&mut h.rt, 120);
     h.click("batch-delete");
     let dialog =
@@ -787,15 +747,7 @@ fn a_bulk_delete_confirm_names_at_most_three() {
         .collect();
     click_with(&mut h.rt, &format!("row-{}", rows[0]), Mods::default());
     for id in &rows[1..] {
-        click_with(
-            &mut h.rt,
-            &format!("row-{id}"),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                ..Mods::default()
-            },
-        );
+        click_with(&mut h.rt, &format!("row-{id}"), toggle_click_mods());
         settle(&mut h.rt, 120);
     }
     h.click("batch-delete");
@@ -819,15 +771,7 @@ fn a_bulk_delete_confirm_names_at_most_three() {
     // Two rows: both named, as the short-set contract holds.
     let (alpha, gamma) = (rows[0].clone(), rows[2].clone());
     click_with(&mut h.rt, &format!("row-{alpha}"), Mods::default());
-    click_with(
-        &mut h.rt,
-        &format!("row-{gamma}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{gamma}"), toggle_click_mods());
     settle(&mut h.rt, 120);
     h.click("batch-delete");
     let dialog =

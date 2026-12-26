@@ -111,33 +111,21 @@ fn probes(id: &str, latencies: &[u64]) -> Vec<HealthHistoryEntry> {
 fn ctrl_i() -> KeyEvent {
     KeyEvent {
         key: Key::Command('i'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
 fn ctrl_backtick() -> KeyEvent {
     KeyEvent {
         key: Key::Command('`'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
 fn ctrl_digit(digit: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(digit),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -890,15 +878,7 @@ fn the_aggregate_lists_only_the_fields_that_vary() {
     );
 
     click_with(&mut rt, "row-1", Mods::default());
-    click_with(
-        &mut rt,
-        "row-3",
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut rt, "row-3", toggle_click_mods());
     assert!(built(&rt, "aggregate-protocol"));
     assert!(!built(&rt, "aggregate-group"), "both rows are in work");
 }

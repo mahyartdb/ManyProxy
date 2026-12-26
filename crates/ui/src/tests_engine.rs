@@ -19,11 +19,7 @@ use shell_tests::{ctrl_backtick, element, rect, runtime_at};
 fn ctrl_digit(digit: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(digit),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -1104,15 +1100,7 @@ fn console_logs_selected_scope_uses_the_whole_selection() {
         ];
     });
     click_with(&mut rt, "row-1", Mods::default());
-    click_with(
-        &mut rt,
-        "row-2",
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut rt, "row-2", toggle_click_mods());
     rt.update(|app, _| app.set_console_scope(ConsoleScope::Selected));
     rt.frame(1.0 / 60.0);
     let lines = rt.state.console_log_lines();
@@ -1145,15 +1133,7 @@ fn console_connections_selected_scope_uses_the_whole_selection() {
         ];
     });
     click_with(&mut rt, "row-1", Mods::default());
-    click_with(
-        &mut rt,
-        "row-2",
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut rt, "row-2", toggle_click_mods());
     rt.update(|app, _| app.set_console_scope(ConsoleScope::Selected));
     rt.frame(1.0 / 60.0);
     assert!(built(&rt, "console-connections"));
@@ -1208,15 +1188,7 @@ fn console_traffic_scope_totals_and_runtime_lines() {
     }
 
     click_with(&mut rt, "row-1", Mods::default());
-    click_with(
-        &mut rt,
-        "row-2",
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut rt, "row-2", toggle_click_mods());
     rt.update(|app, _| app.set_console_scope(ConsoleScope::Selected));
     rt.frame(1.0 / 60.0);
     assert_eq!(text_of(&rt, "console-traffic-rx"), "Session RX: 2.9 KB");

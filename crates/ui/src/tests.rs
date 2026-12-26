@@ -184,6 +184,38 @@ impl Harness {
     }
 }
 
+/// The primary modifier held, as a real keyboard holds it for a `mod+key`
+/// chord: `cmd` alone on macOS, `ctrl` alone elsewhere. Sending both read as
+/// two modifiers on macOS — `held()` maps `cmd` to the primary bit and `ctrl`
+/// stays itself, and `Chord::matches_on` wants the same keys held, no more
+/// and no fewer — so every `Ctrl+K`-style test failed only there.
+fn primary_mods() -> Mods {
+    primary_mods_with(false, false)
+}
+
+fn primary_mods_with(shift: bool, alt: bool) -> Mods {
+    let mac = cfg!(target_os = "macos");
+    Mods {
+        cmd: mac,
+        ctrl: !mac,
+        shift,
+        alt,
+        ..Mods::default()
+    }
+}
+
+/// The click that toggles a table row. The kit's table toggles on `mods.cmd`
+/// alone (`apply_row_click`), with no platform folding, so a test click
+/// carries `cmd` on every OS: on macOS that is what a user presses, and
+/// elsewhere it is the kit's synthetic toggle. `primary_mods` here would
+/// replace the selection instead of extending it.
+fn toggle_click_mods() -> Mods {
+    Mods {
+        cmd: true,
+        ..Mods::default()
+    }
+}
+
 fn row_texts(rt: &Runtime<App>, key: &str) -> Vec<String> {
     rt.elements()
         .into_iter()

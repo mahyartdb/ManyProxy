@@ -343,11 +343,7 @@ fn a_right_click_opens_the_full_menu_and_keeps_a_multi_selection() {
     h.load();
     let rows = h.rt.state.rows.clone();
     let (first, second, third) = (rows[0].id.clone(), rows[2].id.clone(), rows[3].id.clone());
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
     click_with(&mut h.rt, &format!("row-{third}"), ctrl);
     assert_eq!(selected_rows(&h.rt), [first.clone(), third.clone()]);
@@ -460,11 +456,7 @@ fn multi_select_context_menu_acts_on_the_selection() {
     h.load();
     let rows = h.rt.state.rows.clone();
     let (first, second, third) = (rows[0].id.clone(), rows[1].id.clone(), rows[2].id.clone());
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
     click_with(&mut h.rt, &format!("row-{second}"), ctrl);
     click_with(&mut h.rt, &format!("row-{third}"), ctrl);
@@ -1189,11 +1181,7 @@ fn a_ctrl_click_moves_the_anchor() {
     h.load();
     let rows = h.rt.state.rows.clone();
     let (first, second, third) = (rows[0].id.clone(), rows[2].id.clone(), rows[3].id.clone());
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     let shift = Mods {
         shift: true,
         ..Mods::default()
@@ -1219,11 +1207,7 @@ fn deleting_a_selected_row_clears_the_set() {
     h.load();
     let rows = h.rt.state.rows.clone();
     let (first, second) = (rows[0].id.clone(), rows[2].id.clone());
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
     click_with(&mut h.rt, &format!("row-{second}"), ctrl);
     assert_eq!(selected_rows(&h.rt).len(), 2);
@@ -1264,11 +1248,7 @@ fn the_batch_bar_and_grid_rects_are_equal_on_every_frame() {
     h.load();
     let rows = h.rt.state.rows.clone();
     let (first, second) = (rows[0].id.clone(), rows[2].id.clone());
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{first}"), Mods::default());
     settle(&mut h.rt, 120);
     let rest = (grid_rect(&h.rt), controls_rect(&h.rt));

@@ -12,11 +12,7 @@ use dialog_tests::built;
 fn ctrl_i() -> KeyEvent {
     KeyEvent {
         key: Key::Command('i'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -24,11 +20,7 @@ fn ctrl_i() -> KeyEvent {
 pub(super) fn ctrl_backtick() -> KeyEvent {
     KeyEvent {
         key: Key::Command('`'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -641,15 +633,7 @@ fn exactly_one_element_is_filled_with_the_accent() {
         app.cursor_moved();
     });
     rt.frame(1.0 / 60.0);
-    batch_tests::click_with(
-        &mut rt,
-        "row-2",
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    batch_tests::click_with(&mut rt, "row-2", toggle_click_mods());
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }

@@ -973,11 +973,7 @@ fn focus_and_paste(rt: &mut Runtime<App>, key: &str, text: &str) {
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent {
         key: Key::Command('a'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     });
     rt.frame(1.0 / 60.0);
     if text.is_empty() {
@@ -1356,11 +1352,7 @@ fn fuzz_random_user_gestures_keep_state_valid() {
                         _ => Key::Text((*rng.pick(&texts)).to_owned()),
                     };
                     let mods = match rng.below(5) {
-                        0 => Mods {
-                            ctrl: true,
-                            cmd: true,
-                            ..Mods::default()
-                        },
+                        0 => primary_mods(),
                         1 => Mods {
                             shift: true,
                             ..Mods::default()

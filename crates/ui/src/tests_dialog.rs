@@ -107,12 +107,7 @@ fn click(rt: &mut Runtime<App>, key: &str) {
 fn press_key(rt: &mut Runtime<App>, key: Key, shift: bool) {
     rt.key(KeyEvent {
         key,
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            shift,
-            ..Mods::default()
-        },
+        mods: primary_mods_with(shift, false),
     });
     rt.frame(1.0 / 60.0);
 }
@@ -811,11 +806,7 @@ fn destructive_confirms_gate_on_named_affirmative() {
         "it sends the delete at once"
     );
 
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{amsterdam}"), ctrl);
     settle(&mut h.rt, 120);
     assert_eq!(h.rt.state.selected_ids().len(), 2, "two rows are the set");
@@ -945,11 +936,7 @@ fn a_collision_names_its_row_while_the_field_has_focus() {
     );
     h.rt.key(KeyEvent {
         key: Key::Command('a'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     });
     for ch in "10802".chars() {
         h.rt.key(KeyEvent {
@@ -1025,11 +1012,7 @@ fn a_confirm_opens_on_cancel() {
     // And the destructive confirm: Cancel again, never Delete. Two rows make
     // a set, and a set confirms.
     h.click("lan-confirm-cancel");
-    let ctrl = Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
-    };
+    let ctrl = toggle_click_mods();
     click_with(&mut h.rt, &format!("row-{tokyo}"), ctrl);
     settle(&mut h.rt, 120);
     h.click("batch-delete");
@@ -1591,11 +1574,7 @@ fn a_failed_commit_keeps_the_dialog_open_with_the_error_on_its_field() {
     h.frame();
     h.rt.key(KeyEvent {
         key: Key::Command('a'),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     });
     for ch in "80".chars() {
         h.rt.key(KeyEvent {
@@ -1973,15 +1952,7 @@ fn add_opens_from_the_band_and_ctrl_n_and_a_landed_commit_closes_the_dialog() {
     // Two rows were pre-selected; the reply leaves neither of them selected.
     click_with(&mut h.rt, &format!("row-{tokyo}"), Mods::default());
     let amsterdam = row_id(&h, "Amsterdam edge");
-    click_with(
-        &mut h.rt,
-        &format!("row-{amsterdam}"),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
+    click_with(&mut h.rt, &format!("row-{amsterdam}"), toggle_click_mods());
     assert_eq!(
         selected_rows(&h.rt).len(),
         2,

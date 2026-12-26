@@ -102,11 +102,7 @@ fn escape(rt: &mut Runtime<App>) {
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(c),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
+        mods: primary_mods(),
     }
 }
 
@@ -114,12 +110,7 @@ fn ctrl(c: char) -> KeyEvent {
 fn ctrl_shift(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(c),
-        mods: Mods {
-            ctrl: true,
-            cmd: true,
-            shift: true,
-            ..Mods::default()
-        },
+        mods: primary_mods_with(true, false),
     }
 }
 
