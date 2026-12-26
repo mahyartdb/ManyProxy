@@ -193,15 +193,17 @@ fn backend(marker: &str) -> Box<dyn Keystore> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+static TEST_KEYSTORE_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "test-support"))]
 fn test_keystore_installed() -> bool {
-    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+    TEST_KEYSTORE_INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn mark_test_keystore_installed() {
-    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    TEST_KEYSTORE_INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(any(test, feature = "test-support"))]
