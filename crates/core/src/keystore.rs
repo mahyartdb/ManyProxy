@@ -198,12 +198,12 @@ static TEST_KEYSTORE_INSTALLED: std::sync::atomic::AtomicBool =
 
 #[cfg(any(test, feature = "test-support"))]
 fn test_keystore_installed() -> bool {
-    TEST_KEYSTORE_INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+    TEST_KEYSTORE_INSTALLED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn mark_test_keystore_installed() {
-    TEST_KEYSTORE_INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    TEST_KEYSTORE_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -465,6 +465,18 @@ mod tests {
             let stored = format!("{marker}{}", crate::keystore::encode_id_for_test("id-1"));
             let error = Secret::open(&stored).expect_err(&format!("{marker} must be refused here"));
             let shown = error.to_string();
+            if marker == MARKER {
+                // The dispatch runs the DPAPI arm on the marker alone, so off
+                // Windows a dpapi1: row meets DPAPI's loud stub before any
+                // foreign refusal could: that stub is the refusal, and it
+                // names Windows as the system that opens the row.
+                assert!(shown.contains("dpapi"), "says what it is: {shown}");
+                assert!(
+                    shown.contains("Windows"),
+                    "names the one system that opens it ({home}): {shown}"
+                );
+                continue;
+            }
             assert!(shown.contains("sealed for"), "says what it is: {shown}");
             assert!(
                 shown.contains(home),
@@ -505,8 +517,11 @@ mod tests {
             let shown = foreign.expect_err("QUJD is not a DPAPI blob").to_string();
             assert!(shown.contains("dpapi"), "the dpapi arm ran: {shown}");
         } else {
-            let shown = foreign.expect_err("foreign").to_string();
-            assert!(shown.contains("Windows (DPAPI)"), "got {shown}");
+            // The dispatch runs the DPAPI arm on the marker alone, whatever
+            // the OS: on another platform DPAPI is its loud stub, whose
+            // message is the proof the arm ran rather than a foreign refusal.
+            let shown = foreign.expect_err("QUJD is not a DPAPI blob").to_string();
+            assert!(shown.contains("dpapi"), "the dpapi arm ran: {shown}");
         }
         for marker in [KEYCHAIN_MARKER, SECRETS_MARKER] {
             let error = dispatch_open(marker, "!!!").expect_err("a bad reference always fails");
@@ -536,7 +551,12 @@ mod tests {
             for (reference, needle) in [
                 ("!!!", "not valid base64"),
                 ("", "reference is empty"),
-                ("QUJD", "cannot be named by"),
+                // Base64 for a tab character: decodes cleanly, and a control
+                // byte is one an entry can never be named by on any platform.
+                // ("QUJD" decodes to "ABC", which is a valid id where the
+                // native marker routes to the keystore, so its cause depends
+                // on whether this OS's marker is the dpapi1 one.)
+                ("CQ==", "cannot be named by"),
                 ("////", "not valid utf-8"),
             ] {
                 let error = dispatch_open(marker, reference)
