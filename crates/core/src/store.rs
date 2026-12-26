@@ -5813,6 +5813,20 @@ impl Store {
             params![current.rowid()],
             |row| row.get(0),
         )?;
+        // The sync baseline keeps the pre-edit body on purpose - it is how a
+        // user fix survives the next refresh - so after this write the row's
+        // synced_params still names `replaced`. Refresh's member writes share
+        // one sealed reference across params and synced_params, so the old
+        // entry is forgotten only when the surviving column names something
+        // else; forgetting it outright left the baseline dangling and the
+        // next refresh died unsealing it (invisible on Windows, where the
+        // dpapi1 blob lives in the row and forget is a no-op).
+        let synced_kept: Option<String> = self.conn.query_row(
+            "SELECT synced_params FROM proxy_configs WHERE id = ?1",
+            params![current.rowid()],
+            |row| row.get::<_, Option<String>>(0),
+        )?;
+        let same_reference = synced_kept.as_deref() == Some(replaced.as_str());
         self.conn.execute(
             "UPDATE proxy_configs
              SET name = ?1, protocol = ?2, params = ?3, grp = ?4, bind_ip = ?5, port = ?6,
@@ -5829,7 +5843,9 @@ impl Store {
                 current.rowid(),
             ],
         )?;
-        Self::forget_sealed(&replaced);
+        if !same_reference {
+            Self::forget_sealed(&replaced);
+        }
         self.get(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
