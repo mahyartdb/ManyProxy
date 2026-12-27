@@ -41,6 +41,12 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7
     "x11",
     "wayland-csd-frame",
     "wayland-csd-title",
+    # Linux StatusNotifierItem tray (org.kde.StatusNotifierItem over D-Bus):
+    # Rune's Linux tray backend needs this feature; without it Tray::new
+    # reports "no system tray on this platform" and closing the window
+    # quits instead of hiding to the tray. A machine with no session bus
+    # gets the same honest refusal through tray_missing.
+    "dbus",
     "metal-backend",
     "wgsl-compiler",
     "metal-wgsl-compiler",

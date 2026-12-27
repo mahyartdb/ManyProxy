@@ -22,6 +22,7 @@ installer, no administrator rights, no writes outside the folder.
 | Linux, x64 (glibc 2.39+) | `manyproxy-v<tag>-linux-amd64.tar.gz` | Gated: see below |
 | Linux, arm64 (glibc 2.39+) | `manyproxy-v<tag>-linux-arm64.tar.gz` | Gated: see below |
 | macOS 15+, Apple silicon | `manyproxy-v<tag>-macos-arm64.tar.gz` | Gated: see below |
+| macOS 15+, Intel | `manyproxy-v<tag>-macos-amd64.tar.gz` | Gated: see below |
 
 **Gated** means a target's archive exists on a release only when that
 release's full gate - format, lint, and the whole test suite - passed on that
@@ -31,7 +32,12 @@ A red row never holds back another: the Windows x64 release always ships on
 its own gate. If your platform's archive is missing from a release, that row
 was red for it; the notes say so.
 
-Not built: Windows on 32-bit x86, macOS on Intel, and Linux on musl (Alpine).
+Not built: Windows on 32-bit x86, and Linux on musl (Alpine). A musl build
+would have to be cross-compiled and shipped unexecuted: Rune needs dynamic
+`dlopen` for its keyboard libraries, which on musl requires dynamic linking
+against `/lib/ld-musl-x86_64.so.1`, a loader GitHub's glibc runners do not
+have. Since a gated row here means the whole suite passed on that OS and CPU,
+we do not publish a musl archive that no machine in our CI has ever run.
 The Linux builds are made on Ubuntu 24.04 and need its glibc, 2.39, or a newer
 one; they do not run on an older distribution.
 
@@ -66,9 +72,16 @@ xattr -dr com.apple.quarantine manyproxy-v<tag>-macos-arm64
 
 A download made with `curl` or `wget` is not marked and needs no such step.
 
-On Linux there is no tray icon in this build, so closing the window quits
-ManyProxy instead of hiding it; the confirm that names running rows still
-appears first. Run `./manyproxy` from the folder.
+On Linux, closing the window hides to the notification area when the
+desktop has a StatusNotifier host and a session D-Bus (GNOME with the
+AppIndicator extension, KDE Plasma, XFCE, COSMIC, Hyprland with a bar
+that supports StatusNotifier). ManyProxy needs `libxkbcommon0` and
+`libwayland-client0` installed, and sealing secrets at rest needs a
+running Secret Service daemon plus `secret-tool` (`libsecret-tools` on
+Debian/Ubuntu): without them a config with credentials cannot be saved or
+started. Where no tray host is available, ManyProxy says so and closing
+falls back to a confirm naming running rows instead of hiding an
+unreachable window. Run `./manyproxy` from the folder.
 
 The beta has no code-signing story. Each target publishes its own
 `SHA256SUMS-<target>.txt` (`SHA256SUMS.txt` for Windows x64), and releases
