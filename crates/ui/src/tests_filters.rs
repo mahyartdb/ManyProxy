@@ -1144,19 +1144,16 @@ fn thousand_rows_render_filter_and_scroll() {
     assert!(h.rt.state.visible.last().map(String::as_str) == Some("cfg-1000"));
     let elapsed = started.elapsed();
     // The budget guards against an accidental quadratic path, not against
-    // runner speed: the work takes ~1-2 s locally and the assertion is not
-    // what makes it pass. Hosted runners measured 10.99 s on Windows arm64
-    // (workspace on C:, Defender on) and 12.8 s on Linux x64 against this
-    // 10 s budget, while local runs pass with room to spare, so the budget
-    // follows the runner's speed class rather than one number.
-    let budget = if cfg!(target_arch = "aarch64") || cfg!(target_os = "linux") {
-        20
-    } else {
-        10
-    };
+    // machine speed or load: the functional asserts above carry the real
+    // protection, and a quadratic filter at 1,000 rows means minutes, not
+    // seconds. Measured overruns of the original 10 s: an arm64 Windows
+    // runner (Defender on, workspace on C:), a Linux runner, and a local
+    // Windows box with the whole suite running beside it - all at 10.9-12.8 s
+    // with no algorithm change. 20 s still trips long before a quadratic
+    // path could.
     assert!(
-        elapsed.as_secs() < budget,
-        "seed, paint and two queries over 1,000 rows ran in {elapsed:?} (budget {budget}s)"
+        elapsed.as_secs() < 20,
+        "seed, paint and two queries over 1,000 rows ran in {elapsed:?} (budget 20s)"
     );
 
     // Clear back to all 1,000 rows, scroll the table to the bottom, and move
