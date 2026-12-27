@@ -9,7 +9,7 @@ members = ["crates/core", "crates/ui"]
 default-members = [".", "crates/core", "crates/ui"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 
 [dependencies]
 manyproxy-core = { path = "crates/core" }

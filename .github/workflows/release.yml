@@ -394,17 +394,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $zip = "amd64-assets/manyproxy-v$env:VER-windows-amd64.zip"
+          $beta = if ($env:TAG -match "-") { "BETA (pre-release) " } else { "" }
           $prereleaseFlag = @()
           if ($env:TAG -match "-") { $prereleaseFlag += "--prerelease" }
           $notes = @"
-          ManyProxy $env:TAG — portable windows-amd64 bundle.
+          ManyProxy $env:TAG — ${beta}portable desktop bundles for Windows, Linux and macOS.
 
-          - Unzip anywhere; ``manyproxy.exe`` + the mihomo engine sit beside it; no installer, no admin needed (loopback defaults).
-          - Also in the ZIP: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the license texts under ``licenses/`` (``GPL-3.0.txt`` for the engine, plus the bundled font and SVG notices).
-          - Sidecar pin shipped as-is: mihomo $env:MIHOMO_VERSION (MetaCubeX/mihomo).
-          - Every target is gated: fmt → clippy → test run in this workflow BEFORE the release build, on the OS and CPU that target ships for. A red gate publishes nothing for that target; the per-target lines at the end of these notes say which rows were green.
+          - Beta: this is a pre-release. Binaries are unsigned and not notarized; Windows SmartScreen, macOS Gatekeeper and antivirus heuristics may warn on first launch. Verify the download with ``SHA256SUMS*.txt`` and ``gh attestation verify <archive> --repo mahyartdb/ManyProxy``.
+          - Six targets: Windows x64 / ARM (``.zip``), Linux x64 / ARM64 and macOS Intel / Apple silicon (``.tar.gz``). Unpack anywhere; ``manyproxy[.exe]`` + the mihomo engine sit beside it; no installer, no admin needed (loopback defaults). On macOS, see the README's quarantine step; on Linux, see its runtime-library and secret-tool requirements.
+          - Also in every archive: ``README.md``, ``THIRD-PARTY-NOTICES.md``, and the license texts under ``licenses/`` (``GPL-3.0.txt`` for the engine, plus the bundled font and SVG notices).
+          - Sidecar pin shipped as-is: mihomo $env:MIHOMO_VERSION (MetaCubeX/mihomo), digest-verified before extraction.
+          - Every target is gated: fmt → clippy → tests → doctests run in this workflow BEFORE the release build, on the OS and CPU that target ships for. A red gate publishes nothing for that target; the per-target lines at the end of these notes say which rows were green.
           - Signed attestations: build provenance and an SPDX SBOM attestation for each archive are signed by GitHub Actions (Sigstore). Verify with ``gh attestation verify <archive> --repo mahyartdb/ManyProxy``.
-          - ``SHA256SUMS*.txt`` covers every published file of its target — the archive, both binaries, the SBOM, and both attestation bundles (this build has no code-signing story; hashes are the honesty floor).
+          - ``SHA256SUMS*.txt`` covers every published file of its target — the archive, both binaries, the SBOM, and both attestation bundles (the beta has no code-signing story; hashes and attestations are the honesty floor).
           - No update check: this build reads no release feed and never downloads or replaces executables. Updating = replacing the folder by hand. Data lives in ``data\`` beside the exe; deleting the folder uninstalls cleanly.
           "@
           Set-Content -Path "release-notes.md" -Value $notes -Encoding utf8NoBOM
