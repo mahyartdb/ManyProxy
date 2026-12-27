@@ -25,6 +25,7 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - CI and the live mihomo proofs now run on every push to `integration` as well as `master`.
 - Releases carry Linux and macOS builds as gated targets: Linux on x64 and arm64, and macOS on Apple silicon. Each is a `.tar.gz` holding the same files as the Windows ZIP, and it appears on a release only when the format check, the lint, the whole test suite and the doctests passed on that OS and CPU, and the engine verified there. The release notes end with one line per gated target saying whether its build was green and published or red and absent. A red target never holds back another, and the Windows x64 release always ships on its own. Linux on musl, 32-bit Windows and Intel macOS are not built. On macOS the two binaries are unsigned, so the first launch needs the quarantine mark removed; the README gives the one command.
 - Windows on ARM is supported. It had been called a draft while its release row was green in three rehearsals and its ZIP shipped in three releases.
+- Linux on x64 and ARM64 and macOS on Apple silicon have gated release rows: each builds a `.tar.gz` with the two binaries executable, and it appears on a release only when the format check, the lint, the whole test suite and the doctests passed on that OS and CPU and the pinned engine verified there. The release notes end with one line per gated target saying whether it was green and published or red and absent; a red target never holds back another. Linux on musl, 32-bit Windows, and Intel macOS are not built.
 
 ### Changed
 
@@ -83,6 +84,10 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - SECURITY.md told users to verify a download's build attestation, and gave a command that answered 404 for every release published so far. Attestations were added to the release workflow the day after v0.2.1 was cut, so no tagged release has carried one yet. The page now says which releases carry them and that v0.2.1 carries hashes only.
 - The README, the packaging page, the notices and the pins file describe the targets that are actually built: the engine's Linux and macOS assets are one gzipped executable each, not archives, and each committed pin equals the `digest` GitHub records for its asset.
 - A dormant About text claimed Settings has an autostart entry and session restore. No autostart ships.
+- On Linux and macOS, releasing a subscription no longer destroys the secret its surviving rows still hold, and editing a subscription member no longer breaks the next refresh. Both platforms store a member's params by reference in the OS keystore; the store deleted that reference when a row was released or edited while the row's own settings still named it. Windows was unaffected because its DPAPI blob lives inside the row.
+- Health tests on Linux now name the deadline as the cause instead of a read failure: Unix reports an expired socket read as `WouldBlock`, the platform mapping of a read timeout.
+- Choosing an address this machine does not have (on macOS, any loopback address other than `127.0.0.1` unless aliased) now says the address is unassigned instead of claiming every port in the range is in use.
+- The window shows ManyProxy's icon on Linux and macOS too, from the 256 px frame of the same ICO Windows uses.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects
