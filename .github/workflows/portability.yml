@@ -41,7 +41,7 @@ jobs:
       matrix:
         # The same images the release rows build on, so a measurement here
         # describes the runner a release will meet.
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
         with:

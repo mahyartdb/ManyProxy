@@ -30,6 +30,7 @@ Five targets, one layout. Windows is a ZIP; Linux and macOS are `.tar.gz`.
 | `linux-amd64` | `ubuntu-24.04` | `.tar.gz` | `SHA256SUMS-linux-amd64.txt` |
 | `linux-arm64` | `ubuntu-24.04-arm` | `.tar.gz` | `SHA256SUMS-linux-arm64.txt` |
 | `macos-arm64` | `macos-15` | `.tar.gz` | `SHA256SUMS-macos-arm64.txt` |
+| `macos-amd64` | `macos-15-intel` | `.tar.gz` | `SHA256SUMS-macos-amd64.txt` |
 
 ```
 manyproxy-v<version>-<target>.zip | .tar.gz
@@ -65,7 +66,7 @@ links are part of what a user downloads, and they should move only when this
 page's table does.
 
 The `windows-amd64` row is primary. It creates the GitHub release. The other
-four are gated rows in the `unix` and `windows-arm64` jobs: each stands alone
+five are gated rows in the `unix` and `windows-arm64` jobs: each stands alone
 (`fail-fast: false`), publishes through its own leg of `publish-extra` only
 when its build job left an artifact, and a red row ships nothing for its
 target. `release-body` then states each extra row's result from the release's

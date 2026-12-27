@@ -7,9 +7,8 @@
 # GitHub records a `digest` on every release asset, and each pin below equals
 # it, so a new pin can be corroborated before it is committed; the workflow
 # enforces only the committed pin. See PACKAGING.md, section 5.
-# Five of the six lines are read by the release rows in
-# .github/workflows/release.yml. The darwin-amd64 line is pinned for a macOS
-# Intel row that does not exist yet; no workflow reads it.
+# Six of the seven lines are read by the release rows in
+# .github/workflows/release.yml.
 #
 # Format: <lowercase hex sha256>  <filename>
 cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79  mihomo-windows-amd64-compatible-v1.19.34.zip

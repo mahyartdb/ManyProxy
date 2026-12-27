@@ -36,9 +36,9 @@ name: release
 # so, while every green row and the windows-amd64 release are unaffected.
 # They are `.tar.gz`, not `.zip`, because a ZIP made portably drops the
 # executable bit the two binaries need; a tarball keeps it and is still one
-# folder to move. macOS is arm64 only: the pinned darwin asset is an arm64
-# Mach-O, and it is built and gated on an arm64 runner. The engine's `.gz`
-# assets are a bare gzipped executable each (checked against the pinned
+# folder to move. macOS ships for Apple silicon and Intel (x64), each built
+# and gated on its own runner. The engine's `.gz` assets are a bare gzipped
+# executable each (checked against the pinned
 # bytes), not archives.
 
 on:
@@ -75,6 +75,7 @@ env:
   MIHOMO_LINUX_AMD64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz"
   MIHOMO_LINUX_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-arm64-v1.19.34.gz"
   MIHOMO_MACOS_ARM64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz"
+  MIHOMO_MACOS_AMD64_URL: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-amd64-compatible-v1.19.34.gz"
 
 jobs:
   # A tag can point at a commit whose advisory database has since changed, so
@@ -647,6 +648,10 @@ jobs:
             runner: macos-15
             engine: mihomo-darwin-arm64-v1.19.34.gz
             engine_url: MIHOMO_MACOS_ARM64_URL
+          - row: macos-amd64
+            runner: macos-15-intel
+            engine: mihomo-darwin-amd64-compatible-v1.19.34.gz
+            engine_url: MIHOMO_MACOS_AMD64_URL
     steps:
       - uses: actions/checkout@v7
         with:
@@ -899,6 +904,10 @@ jobs:
             ext: tar.gz
             bin_ext: ''
             build: unix
+          - row: macos-amd64
+            ext: tar.gz
+            bin_ext: ''
+            build: unix
     steps:
       - name: Resolve release tag names
         shell: bash
@@ -1099,7 +1108,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p verify
-          rows="windows-amd64 windows-arm64 linux-amd64 linux-arm64 macos-arm64"
+          rows="windows-amd64 windows-arm64 linux-amd64 linux-arm64 macos-arm64 macos-amd64"
           for row in $rows; do
             case "$row" in
               windows-*) ext=zip ;;
@@ -1144,15 +1153,16 @@ jobs:
             exit 1
           fi
           # Idempotency: a re-run must not append the gate lines twice.
-          grep -vE '^- (windows-arm64|linux-amd64|linux-arm64|macos-arm64) row:' body-pre.md > body-pre.tmp || true
+          grep -vE '^- (windows-arm64|linux-amd64|linux-arm64|macos-arm64|macos-amd64) row:' body-pre.md > body-pre.tmp || true
           {
             cat body-pre.tmp
-            for row in windows-arm64 linux-amd64 linux-arm64 macos-arm64; do
+            for row in windows-arm64 linux-amd64 linux-arm64 macos-arm64 macos-amd64; do
               case "$row" in
                 windows-arm64) runner="windows-11-arm" ;;
                 linux-amd64) runner="ubuntu-24.04" ;;
                 linux-arm64) runner="ubuntu-24.04-arm" ;;
                 macos-arm64) runner="macos-15" ;;
+                macos-amd64) runner="macos-15-intel" ;;
               esac
               if on_release "$row"; then
                 printf '%s\n' "- $row row: **gate green** (fmt → clippy → test, un-skipped, on the $runner runner) and the archive is published with the pinned engine — mihomo $MIHOMO_VERSION, verified against the committed pin. Hashes: SHA256SUMS-$row.txt."

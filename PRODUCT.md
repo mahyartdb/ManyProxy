@@ -4,7 +4,7 @@
 
 ## Platform
 
-desktop (Windows 10/11 64-bit and Windows 11 on ARM; gated Linux x64/arm64 and macOS Apple-silicon release rows that ship only when the full gate is green on that OS — Rune app (anomalyco/rune, pinned rev) - outside the web/ios/android/adaptive schema, so no mobile or web native references apply)
+desktop (Windows 10/11 64-bit and Windows 11 on ARM; gated Linux x64/arm64 and macOS Apple-silicon/Intel release rows that ship only when the full gate is green on that OS - Rune app (anomalyco/rune, pinned rev) - outside the web/ios/android/adaptive schema, so no mobile or web native references apply)
 
 ## Users
 
@@ -54,7 +54,7 @@ Parked candidates, each needs its own decision before work starts: a language pi
 
 Parked with a written decision (B10): a signed in-app update download. An honest version is a detached Ed25519 signature over the artifact with the public key compiled in, verified before the published hash, refusing a tampered file with the signer's fingerprint in the message, and rotating keys without a new binary. It cannot land as written: it overturns two ratified rules on this page — "no auto-update replacing binaries" and "Installers. ZIP only" — and the rotation requirement forces a user-visible trust root that does not exist yet (a data-folder trusted-keys file, a Settings row for it, and a refuse-an-unknown-signer flow), which is a policy decision, not a dependency choice. Reviving it needs the owner to overturn those two rules and ratify the trust root first; the shape to build is recorded here so the analysis is not lost. No update check ships: this build has no release-feed client, and the version shows in the Settings footer and nowhere else.
 
-Future epics live as outlines on the GitHub tracker and need a grilling session each: #5 (a user-owned single Go core from the ThroneCore lineage; its packing half is settled, since one mihomo engine now ships instead of three sidecars) and #6 (the linux/macOS port). For #6 two halves now exist: the keyring backends (`keystore.rs`) are written, and the release workflow carries gated Linux x64/arm64 and macOS arm64 rows that publish only when the full gate is green on that OS. Still ungrilled and open in #6: the Linux tray (this build has none, since Rune's `dbus` feature is off), per-OS autostart, a macOS `.app` bundle versus the bare folder, and a macOS Intel row (its engine pin is committed, no row reads it).
+Future epics live as outlines on the GitHub tracker and need a grilling session each: #5 (a user-owned single Go core from the ThroneCore lineage; its packing half is settled, since one mihomo engine now ships instead of three sidecars) and #6 (the linux/macOS port). For #6 the keyring backends, the Linux StatusNotifier tray, and gated release rows for Linux x64/arm64 and macOS arm64/Intel are landed and green on the full cross-platform gate. Still ungrilled and open in #6: per-OS autostart and a macOS `.app` bundle versus the bare folder; a Linux musl row is deliberately not built because Rune's dynamic `dlopen` needs a musl loader no GitHub runner has, so the asset could never pass the gate on the OS it ships for.
 
 ## Brand Commitments
 
