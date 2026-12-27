@@ -18075,6 +18075,10 @@ mod tests {
             )
             .expect("v4 ddl works");
 
+            // This fixture bypasses every Store door: a raw v4 connection is
+            // built by hand, so the hermetic keystore is installed here
+            // explicitly instead of riding on an open.
+            crate::keystore::install_test_keystore();
             let sealed = crate::secret::Secret::new(
                 r#"{"server":"198.51.100.9","server_port":8388,"method":"aes-128-gcm","password":"p"}"#,
             )
