@@ -1163,9 +1163,9 @@ fn form_failure(failure: &FormError, kit: &'static Kit) -> rune::El {
         let words = words.clone();
         block = block.child(
             Button::new(if failure.revealed {
-                "Hide what mihomo said"
+                t!("toast.hide-engine")
             } else {
-                "Show what mihomo said"
+                t!("toast.show-engine")
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)

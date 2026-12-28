@@ -503,9 +503,9 @@ impl Toasts {
                 toast = toast.action(
                     kit,
                     if self.is_revealed(id) {
-                        "Hide what mihomo said"
+                        t!("toast.hide-engine")
                     } else {
-                        "Show what mihomo said"
+                        t!("toast.show-engine")
                     },
                     false,
                     move |app: &mut crate::App, _| app.toggle_toast_engine_words(id),

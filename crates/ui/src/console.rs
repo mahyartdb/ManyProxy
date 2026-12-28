@@ -381,11 +381,11 @@ impl App {
             // One reason per empty state. A frozen snapshot may be empty while
             // new lines stream in, so "No log lines yet." would be a lie.
             let words = if self.console_paused() {
-                "No lines in the paused view. Resume to see new lines."
+                t!("console.empty-logs-paused")
             } else if self.console_level.is_some() {
-                "No lines at this level."
+                t!("console.empty-logs-level")
             } else {
-                "No log lines yet."
+                t!("console.empty-logs")
             };
             return col()
                 .key("console-logs")
@@ -469,7 +469,7 @@ impl App {
             let key = conn_copy_key(&conn.core, &conn.id);
             let (name, bind, protocol) = conn_exit_of(&self.rows, conn.row_id.as_deref());
             let dest = if conn.dest.is_empty() {
-                "(no destination)".to_owned()
+                t!("console.no-destination").to_owned()
             } else {
                 redact_secrets(&conn.dest)
             };
