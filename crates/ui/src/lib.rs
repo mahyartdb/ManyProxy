@@ -3373,9 +3373,9 @@ impl App {
     /// there may wear the one accent fill: the modal's own primary is the
     /// primary on screen.
     ///
-    /// shortcut: the import preview and the subscription manager are modals
-    /// too and are not listed here; widen when their one-accent case is
-    /// tested.
+    /// shortcut removed: import preview and subscription manager are modals
+    /// too and now count, so the shell's primary never keeps the accent under
+    /// them. See `chord_blocked` for the same set plus the chord gate.
     pub fn modal_open(&self) -> bool {
         self.editor.is_some()
             || self.confirm.is_some()
@@ -3383,6 +3383,8 @@ impl App {
             || self.presets_open
             || self.attaching.is_some()
             || self.moving.is_some()
+            || self.preview.is_some()
+            || self.subscriptions_open
     }
 
     /// Whether a key the app binds must be left alone: a modal is open and

@@ -163,7 +163,13 @@ pub fn sidebar_with_fold(app: &App, fold: NavFold, kit: &'static Kit) -> El {
                     .depth(1)
                     .detail(count.to_string())
                     .selected(selected)
-                    .on_select(|app: &mut App, _| app.set_scope(LibraryScope::Ungrouped))
+                    .on_select(|app: &mut App, _| {
+                        if app.scope == LibraryScope::Ungrouped {
+                            app.set_scope(LibraryScope::All);
+                        } else {
+                            app.set_scope(LibraryScope::Ungrouped);
+                        }
+                    })
                     .build(kit)
                     .key("nav-ungrouped"),
                 selected,
