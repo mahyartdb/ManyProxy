@@ -89,6 +89,11 @@ All notable changes to ManyProxy are recorded here. The format follows Keep a Ch
 - Health tests on Linux now name the deadline as the cause instead of a read failure: Unix reports an expired socket read as `WouldBlock`, the platform mapping of a read timeout.
 - Choosing an address this machine does not have (on macOS, any loopback address other than `127.0.0.1` unless aliased) now says the address is unassigned instead of claiming every port in the range is in use.
 - The window shows ManyProxy's icon on Linux and macOS too, from the 256 px frame of the same ICO Windows uses.
+- Error toasts now close on their own after eight seconds (hovering pauses them), so repeated failures no longer stack up; repeated refreshes replace the standing toast instead of adding another.
+- The table's Group cell, caption and inspector aggregate show `Ungrouped` for the reserved default group instead of the stored `default`. New-config and subscription drafts start blank with an `Ungrouped` placeholder, and a blank field saves as the default group.
+- The engine bar's serving dot is muted at zero serving instead of a green light; the search field's clear button appears only when there is text to clear; a subscription that has never refreshed no longer reads "refreshed never refreshed".
+- The shell's Start/Stop drops the accent while the import preview or subscription manager is open, so one primary stays on screen; clicking the active `Ungrouped` nav row returns to `All`, matching the named groups and sources.
+- Console empty states and the "what mihomo said" toggle buttons now come from the translation catalogue instead of fixed English strings.
 ## [0.2.1] - 2026-11-22
 
 The bug hunt closes recovery, async-completion, and status-reporting defects
