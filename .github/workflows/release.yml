@@ -1147,7 +1147,9 @@ jobs:
               *) ext=tar.gz ;;
             esac
             names=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
-            grep -qx "manyproxy-v$VER-$1.$ext" <<< "$names" && grep -qx "SHA256SUMS-$1.txt" <<< "$names"
+            sums="SHA256SUMS-$1.txt"
+            [ "$1" = "windows-amd64" ] && sums="SHA256SUMS.txt"
+            grep -qx "manyproxy-v$VER-$1.$ext" <<< "$names" && grep -qx "$sums" <<< "$names"
           }
           gh release view "$TAG" --repo "$REPO" --json body --jq .body > body-pre.md
           if [ -z "$(tr -d '[:space:]' < body-pre.md)" ]; then
@@ -1155,19 +1157,22 @@ jobs:
             exit 1
           fi
           # Idempotency: a re-run must not append the gate lines twice.
-          grep -vE '^- (windows-arm64|linux-amd64|linux-arm64|macos-arm64|macos-amd64) row:' body-pre.md > body-pre.tmp || true
+          grep -vE '^- (windows-amd64|windows-arm64|linux-amd64|linux-arm64|macos-arm64|macos-amd64) row:' body-pre.md > body-pre.tmp || true
           {
             cat body-pre.tmp
-            for row in windows-arm64 linux-amd64 linux-arm64 macos-arm64 macos-amd64; do
+            for row in windows-amd64 windows-arm64 linux-amd64 linux-arm64 macos-arm64 macos-amd64; do
               case "$row" in
+                windows-amd64) runner="windows-latest" ;;
                 windows-arm64) runner="windows-11-arm" ;;
                 linux-amd64) runner="ubuntu-24.04" ;;
                 linux-arm64) runner="ubuntu-24.04-arm" ;;
                 macos-arm64) runner="macos-15" ;;
                 macos-amd64) runner="macos-15-intel" ;;
               esac
+              sums="SHA256SUMS-$row.txt"
+              [ "$row" = "windows-amd64" ] && sums="SHA256SUMS.txt"
               if on_release "$row"; then
-                printf '%s\n' "- $row row: **gate green** (fmt → clippy → test, un-skipped, on the $runner runner) and the archive is published with the pinned engine — mihomo $MIHOMO_VERSION, verified against the committed pin. Hashes: SHA256SUMS-$row.txt."
+                printf '%s\n' "- $row row: **gate green** (fmt → clippy → test, un-skipped, on the $runner runner) and the archive is published with the pinned engine — mihomo $MIHOMO_VERSION, verified against the committed pin. Hashes: $sums."
               else
                 printf '%s\n' "- $row row: **gate red** (the full fmt → clippy → test gate on the $runner runner did not pass, or the pinned engine failed verification there) — no $row archive is published for $TAG and every other row is unaffected."
               fi
