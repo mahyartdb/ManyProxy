@@ -218,7 +218,11 @@ pub fn bar(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
                     el().key("dot")
                         .size(6.0, 6.0)
                         .radius(2.0)
-                        .fill(palette::serving_fill(kit))
+                        .fill(if serving > 0 {
+                            palette::serving_fill(kit)
+                        } else {
+                            kit.c.icon_muted
+                        })
                         .a11y_hidden(),
                 )
                 .child(count)

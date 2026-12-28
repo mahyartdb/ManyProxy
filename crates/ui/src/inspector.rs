@@ -196,7 +196,7 @@ fn varying_fields(app: &App, rows: &[ProxyConfig]) -> Vec<(String, Key, String)>
     add(
         "aggregate-group",
         tk!("inspector.field.group"),
-        values(&|row| row.group.clone()),
+        values(&|row| crate::columns::group_display(&row.group).into_owned()),
     );
     add(
         "aggregate-upstream",

@@ -163,7 +163,7 @@ pub fn cell_for_density(
         ColumnId::Upstream => with_column_rule(upstream_cell(facts.upstream, kit), kit),
         ColumnId::Traffic => with_column_rule(traffic_cell(facts.traffic, facts.serving, kit), kit),
         ColumnId::Group => with_column_rule(
-            text(row.group.as_str())
+            text(group_display(&row.group).into_owned())
                 .font(kit.ty.text_small)
                 .color(kit.c.text_base)
                 .truncate()
@@ -333,7 +333,7 @@ impl Fold {
         }
         let mut parts = Vec::with_capacity(3);
         if self.group && !row.group.trim().is_empty() {
-            parts.push(Cow::Borrowed(row.group.as_str()));
+            parts.push(group_display(&row.group));
         }
         if self.protocol {
             parts.push(Cow::Borrowed(row.protocol.as_str()));
@@ -657,6 +657,17 @@ pub fn upstreams(rows: &[ProxyConfig]) -> HashMap<String, String> {
         .collect()
 }
 
+/// The group name as the user reads it: the reserved default group wears
+/// the nav's `Ungrouped`, never the stored sentinel. The glossary reserves
+/// `Ungrouped` and keeps `default` out of user-facing copy.
+pub(crate) fn group_display(group: &str) -> Cow<'_, str> {
+    if group == manyproxy_core::DEFAULT_GROUP {
+        Cow::Borrowed(t!("nav.ungrouped"))
+    } else {
+        Cow::Borrowed(group)
+    }
+}
+
 /// How wide `row`'s cell in `column` lays out, in points, in the face and
 /// features the kit's table paints cells with. Fit reads this; the frame loop
 /// never does.
@@ -669,7 +680,7 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
             kit.ty.body_medium,
             vec![
                 Cow::Borrowed(row.name.as_str()),
-                Cow::Borrowed(row.group.as_str()),
+                group_display(&row.group),
                 Cow::Borrowed(row.protocol.as_str()),
             ],
         ),
@@ -690,7 +701,7 @@ pub fn measure(row: &ProxyConfig, column: ColumnId, kit: &'static Kit) -> f32 {
             kit.ty.mono.features("'tnum' 1"),
             vec![Cow::Borrowed("TX 999.9 MB \u{b7} RX 999.9 MB")],
         ),
-        ColumnId::Group => (kit.ty.text_small, vec![Cow::Borrowed(row.group.as_str())]),
+        ColumnId::Group => (kit.ty.text_small, vec![group_display(&row.group)]),
         ColumnId::Protocol => unreachable!(),
     };
     lines

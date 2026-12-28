@@ -176,6 +176,34 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
 
     let status = status_text(app, kit);
     let has_filter = has_active_filters(app);
+    // The kit draws its clear button unconditionally; a dead × on an empty
+    // field reads as a control that does nothing. The app adds it only when
+    // there is text to clear. Missing kit feature: `clear_button()` gated on
+    // the field's text.
+    let mut search_field = TextInput::new(&app.search_edit)
+        .placeholder(t!("filter.search.placeholder"))
+        .label(t!("filter.search.label"))
+        .leading_icon(kit.glyph.search)
+        // 200pt at rest, shrinking to 140pt inside the narrowest legal table (360pt, the inspector at 420).
+        .width(Some(200.0))
+        .height(28.0)
+        .on_edit(|app: &mut App| &mut app.search_edit)
+        .on_change(|app: &mut App, _| app.search_changed())
+        .on_submit(|app: &mut App, _| app.search_changed())
+        // The kit's clear button only raises `on_action` and never
+        // touches the field's text, so the field's owner empties it.
+        .on_action(|app: &mut App, _| {
+            app.search_edit = rune::TextEdit::default();
+            app.search_changed();
+        });
+    if !app.search_edit.text.is_empty() {
+        search_field = search_field.clear_button();
+    }
+    let search_field = search_field
+        .build(kit)
+        .min_w(140.0)
+        .shrink()
+        .key("filter-search");
     let mut bar = row_el()
         .key("controls")
         .w_full()
@@ -183,29 +211,7 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         .px(20.0)
         .gap(8.0)
         .center_y()
-        .child(
-            TextInput::new(&app.search_edit)
-                .placeholder(t!("filter.search.placeholder"))
-                .label(t!("filter.search.label"))
-                .leading_icon(kit.glyph.search)
-                .clear_button()
-                // 200pt at rest, shrinking to 140pt inside the narrowest legal table (360pt, the inspector at 420).
-                .width(Some(200.0))
-                .height(28.0)
-                .on_edit(|app: &mut App| &mut app.search_edit)
-                .on_change(|app: &mut App, _| app.search_changed())
-                .on_submit(|app: &mut App, _| app.search_changed())
-                // The kit's clear button only raises `on_action` and never
-                // touches the field's text, so the field's owner empties it.
-                .on_action(|app: &mut App, _| {
-                    app.search_edit = rune::TextEdit::default();
-                    app.search_changed();
-                })
-                .build(kit)
-                .min_w(140.0)
-                .shrink()
-                .key("filter-search"),
-        )
+        .child(search_field)
         .child(status_menu)
         .child(protocol_menu)
         .child(filter_menu)

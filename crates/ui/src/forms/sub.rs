@@ -85,7 +85,7 @@ impl SubForm {
         SubForm {
             label: TextEdit::new(""),
             url: TextEdit::new(""),
-            group: TextEdit::new(DEFAULT_GROUP),
+            group: TextEdit::new(""),
             auto_refresh: true,
             interval_secs: DEFAULT_AUTO_REFRESH_SECS,
             baseline: None,
@@ -99,7 +99,11 @@ impl SubForm {
         SubForm {
             label: TextEdit::new(sub.label.clone()),
             url: TextEdit::new(sub.url.expose()),
-            group: TextEdit::new(sub.group.clone()),
+            group: TextEdit::new(if sub.group == DEFAULT_GROUP {
+                String::new()
+            } else {
+                sub.group.clone()
+            }),
             auto_refresh: sub.auto_refresh,
             interval_secs: sub.interval_secs,
             baseline: Some(sub.clone()),
@@ -258,7 +262,7 @@ impl SubForm {
                 field_control(
                     "sub-group",
                     labelled_input(t!("form.config.group.label"), &self.group)
-                        .placeholder(DEFAULT_GROUP)
+                        .placeholder(t!("nav.ungrouped"))
                         .on_edit(|app: &mut crate::App| &mut app.sub_form.group)
                         .on_change(|app: &mut crate::App, _| app.sub_form.touch())
                         .build(kit),
@@ -396,10 +400,11 @@ fn sources(app: &crate::App, kit: &'static Kit, editing: Option<&str>) -> El {
             .filter(|row| row.subscription_id.as_deref() == Some(sub.id.as_str()))
             .count();
         let freshness = match (app.now, sub.last_refresh_at) {
-            (Some(now), last) => tf!(
+            (Some(now), Some(last)) => tf!(
                 "form.sub.freshness.when",
-                when = manyproxy_core::format_last_refresh(last, now)
+                when = manyproxy_core::format_last_refresh(Some(last), now)
             ),
+            (Some(_), None) => t!("form.sub.freshness.never").to_owned(),
             (None, Some(_)) => t!("form.sub.freshness.yes").to_owned(),
             (None, None) => t!("form.sub.freshness.never").to_owned(),
         };
@@ -640,7 +645,8 @@ mod tests {
             form.interval_secs, DEFAULT_AUTO_REFRESH_SECS,
             "interval defaults daily"
         );
-        assert_eq!(form.group.text, DEFAULT_GROUP);
+        assert_eq!(form.group.text, "");
+        assert_eq!(form.effective_group(), DEFAULT_GROUP);
         assert!(form.baseline.is_none(), "a blank draft adds");
         assert_eq!(
             interval_index(form.interval_secs),

@@ -191,7 +191,7 @@ impl ConfigForm {
         let params = protocol_params_template(DEFAULT_PROTOCOL);
         ConfigForm {
             name: TextEdit::new(""),
-            group: TextEdit::new(DEFAULT_GROUP),
+            group: TextEdit::new(""),
             protocol: DEFAULT_PROTOCOL.to_owned(),
             protocol_locked: false,
             picker: ComboboxState::default(),
@@ -225,7 +225,11 @@ impl ConfigForm {
             .unwrap_or(&[]);
         ConfigForm {
             name: TextEdit::new(config.name.clone()),
-            group: TextEdit::new(config.group.clone()),
+            group: TextEdit::new(if config.group == DEFAULT_GROUP {
+                String::new()
+            } else {
+                config.group.clone()
+            }),
             protocol: config.protocol.clone(),
             protocol_locked: true,
             picker: ComboboxState::default(),
@@ -518,11 +522,16 @@ impl ConfigForm {
 
     /// The draft as a new row.
     pub fn as_new(&self) -> NewConfig {
+        let group = self.group.text.trim();
         NewConfig {
             name: self.name.text.trim().to_owned(),
             protocol: self.protocol_text(),
             params: Secret::new(self.effective_params()),
-            group: self.group.text.trim().to_owned(),
+            group: if group.is_empty() {
+                DEFAULT_GROUP.to_owned()
+            } else {
+                group.to_owned()
+            },
             bind_ip: self.bind.text.trim().to_owned(),
             port: self.port.text.trim().to_owned(),
         }
@@ -811,7 +820,7 @@ impl ConfigForm {
                 field_control(
                     "config-group",
                     labelled_input(t!("form.config.group.label"), &self.group)
-                        .placeholder(DEFAULT_GROUP)
+                        .placeholder(t!("nav.ungrouped"))
                         .on_edit(|app: &mut crate::App| &mut app.form.group)
                         .on_change(|app: &mut crate::App, _| app.form.touch("group"))
                         .build(kit),
