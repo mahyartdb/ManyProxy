@@ -140,6 +140,14 @@ folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
    `http://www.gstatic.com/generate_204` (change it in Settings > Network).
    Results stay on the row (`87ms` / `dead`).
 
+**Configs and groups**: a *config* is one proxy row with its own endpoint.
+A *group* is a label you organise configs by (`work`, `personal`, …) - it is
+not a proxy itself and never serves. Set a new config's group in the Add
+dialog's Identity section, rename groups by editing their members' Group
+field, and click a group in the left nav to see only its rows (click it
+again to return to All). Every config belongs to exactly one group; rows
+without one sit under `Ungrouped`.
+
 Closing the window hides it to the tray by default and keeps every endpoint
 serving; change that in Settings. If the tray is unavailable, closing falls
 back to a confirm that names every running row. The tray icon offers

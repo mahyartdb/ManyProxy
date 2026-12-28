@@ -130,6 +130,25 @@ pub struct RowFacts<'a> {
 /// verdict and history; Upstream is `RowPhase::upstream_host_port`, or a
 /// chain's exit hop; Traffic is the row's stored totals, empty on a stopped
 /// row; Endpoint collapses to a single 24pt line in compact density.
+/// The vertical hairline between body cells, drawn inside each cell at its
+/// right edge: the header's rule runs between header cells (`TableStyle.rule`
+/// is the header's own), and until the body carried the same mark the grid
+/// read as floating headers over unbounded text. The rule is the cell's last
+/// device column, so header and body rules land on the same x. The reserve
+/// column never calls this: its actions end the row, and a rule after them
+/// would sit against the window's own edge.
+fn with_column_rule(inner: El, kit: &'static Kit) -> Cell {
+    Cell::el(
+        row()
+            .key("cell-rule")
+            .w_full()
+            .h_full()
+            .border_sides([0.0, 1.0, 0.0, 0.0], palette::tones(kit.dark).hairline)
+            .center_y()
+            .child(inner),
+    )
+}
+
 pub fn cell_for_density(
     row: &ProxyConfig,
     column: ColumnId,
@@ -138,13 +157,21 @@ pub fn cell_for_density(
     facts: RowFacts<'_>,
 ) -> Cell {
     match column {
-        ColumnId::Name => Cell::el(nameplate(row, kit, facts.fold, facts.via)),
-        ColumnId::Endpoint => Cell::el(chip(row, kit, density)),
-        ColumnId::Health => Cell::el(health_cell(facts.health, facts.history, kit)),
-        ColumnId::Upstream => Cell::el(upstream_cell(facts.upstream, kit)),
-        ColumnId::Traffic => Cell::el(traffic_cell(facts.traffic, facts.serving, kit)),
-        ColumnId::Group => Cell::text(row.group.as_str()),
-        ColumnId::Protocol => Cell::el(protocol_cell(row, kit)),
+        ColumnId::Name => with_column_rule(nameplate(row, kit, facts.fold, facts.via), kit),
+        ColumnId::Endpoint => with_column_rule(chip(row, kit, density), kit),
+        ColumnId::Health => with_column_rule(health_cell(facts.health, facts.history, kit), kit),
+        ColumnId::Upstream => with_column_rule(upstream_cell(facts.upstream, kit), kit),
+        ColumnId::Traffic => with_column_rule(traffic_cell(facts.traffic, facts.serving, kit), kit),
+        ColumnId::Group => with_column_rule(
+            text(row.group.as_str())
+                .font(kit.ty.text_small)
+                .color(kit.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+            kit,
+        ),
+        ColumnId::Protocol => with_column_rule(protocol_cell(row, kit), kit),
     }
 }
 

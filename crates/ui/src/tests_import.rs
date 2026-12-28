@@ -762,8 +762,8 @@ fn a_refresh_preserves_renames_and_avoids_duplicates() {
     );
     assert_eq!(
         h.rt.state.toasts.len(),
-        toasts_before + 1,
-        "the second refresh is one more story, said once"
+        toasts_before,
+        "the second refresh replaces the first's toast: same story, one toast"
     );
     let words = toast_words(&h.rt);
     assert!(words.contains("\"Free plan\" refreshed"), "{words}");
@@ -1246,8 +1246,9 @@ fn refresh_unknown_subscription_warns_without_fetch() {
         Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
         None => panic!("the gone source is named: no notice"),
     };
-    assert!(
-        words.contains("no longer in the library"),
+    // The status line is the whole headline; the cause rides the toast.
+    assert_eq!(
+        words, "\"no-such-sub\" did not refresh",
         "the notice says what happened: {words}"
     );
     assert!(
@@ -1378,9 +1379,13 @@ fn background_refresh_deleted_sub_is_silent() {
         Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
         None => panic!("the dead body is said: no notice"),
     };
+    // The status line is the whole headline; the full cause rides the
+    // toast beside it, where the 240pt slot would only truncate it.
+    assert_eq!(words, "\"1\" did not refresh", "the live message: {words}");
     assert!(
-        words.contains("no longer in the library"),
-        "the live message: {words}"
+        toast_words(&h.rt).contains("no longer in the library"),
+        "the toast carries the cause: {}",
+        toast_words(&h.rt)
     );
     // Nothing was applied: no member rows appeared, and the store is whole.
     assert!(

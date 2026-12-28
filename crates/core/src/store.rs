@@ -537,7 +537,7 @@ pub fn subscription_fetch_policy_resolved(
     }
     if resolved.iter().any(|ip| is_internal_ip(*ip)) {
         return SubscriptionFetchPolicy::Block {
-            reason: "subscription resolves to an internal host (loopback/private/link-local are never fetched; import local files manually)",
+            reason: "subscription resolves to a private or loopback address (the host's DNS returned an internal IP — often a VPN's proxy DNS; ManyProxy never fetches internal addresses; turn off fake-IP DNS or import the file manually)",
         };
     }
     base

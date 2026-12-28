@@ -1418,18 +1418,26 @@ pub(super) fn toast_words(rt: &Runtime<App>) -> String {
 /// New: the engine's own words sit behind a button, never in the headline.
 #[test]
 fn the_engine_words_are_behind_a_button() {
-    // A real Start the engine refuses, through the worker and the reply.
+    // The DNS-failure wording, built directly: a live Start's refusal rides a
+    // real DNS resolve (`validate_egress_resolution`), which this machine's
+    // VPN resolver answers for every name, so the failure is injected at the
+    // table instead of left to the network. The mount-and-render path is the
+    // same one a refused Start takes (app.toast -> poll_toasts).
     let mut h = harness();
     let row = h.row("Tokyo edge");
-    click_with(&mut h.rt, &format!("row-{}", row.id), Mods::default());
-    click_with(&mut h.rt, "start-stop", Mods::default());
-    h.run_jobs();
-    h.frame();
+    let refused = manyproxy_core::EngineError::DnsFailure {
+        name: row.name.clone(),
+        server: "tokyo-edge.example.invalid".to_owned(),
+    };
+    h.rt.update(|app, _| {
+        app.toast(start_failure(&row, &refused, None));
+    });
     h.frame();
     assert!(
         h.rt.state.toasts.len() == 1,
-        "a refusal speaks once: {}",
-        h.rt.state.toasts.len()
+        "a refusal speaks once: {} (notice={:?})",
+        h.rt.state.toasts.len(),
+        h.rt.state.notice
     );
     let spec = h.rt.state.toasts.entries()[0].options.clone();
     assert_three_sentences_and_a_button(&spec);
@@ -3524,19 +3532,11 @@ fn k5_timed_toasts_dismiss_on_their_clock() {
         "the error toast outlives it"
     );
 
-    // An error stays until it is read: no clock closes it on its own.
-    clock.advance(60.0);
-    assert_eq!(clock.len(), 1, "an unread error stays");
-
-    // The pointer rests on it, which reads it, then leaves: its reading
-    // clock runs and closes it.
-    clock.hover().leave();
-    clock.advance(8.4);
-    assert_eq!(
-        clock.len(),
-        0,
-        "~8s after it was read, the error toast goes"
-    );
+    // An error's own clock runs from the moment it shows: a failure the user
+    // never hovers still leaves the screen, so two clicks on Refresh cannot
+    // stack unread failures in the corner.
+    clock.advance(4.0);
+    assert_eq!(clock.len(), 0, "~8s after it showed, the error goes");
 }
 
 /// Old `tests/toasts.rs`: a delete is immediate and Undo puts the row back.
@@ -3740,9 +3740,11 @@ fn k5_hover_pauses_toast_expiry_and_leaving_resumes() {
 }
 
 /// Old `tests/toasts.rs`: an error's reading time is bounded, so a forgotten
-/// hover cannot wedge the corner.
+/// The hover pause still buys reading time: an error's own 8s clock runs
+/// from the moment it shows, but resting the pointer on it pauses the clock,
+/// so it can be read at leisure; leaving lets the rest of the clock run.
 #[test]
-fn k5_error_hover_still_hits_its_hard_cap() {
+fn k5_error_hover_pauses_its_clock_until_left() {
     let mut clock = Clock::new();
     clock.show(ToastSpec::error("Hover trap"));
     clock.hover();
@@ -3750,14 +3752,15 @@ fn k5_error_hover_still_hits_its_hard_cap() {
     assert_eq!(
         clock.len(),
         1,
-        "hover buys reading time inside the hard cap"
+        "hover pauses the error's clock: it waits while being read"
     );
 
-    clock.advance(1.5);
+    clock.leave();
+    clock.advance(8.4);
     assert_eq!(
         clock.len(),
         0,
-        "a forgotten hover cannot leave an error toast wedged in the corner"
+        "after the pointer leaves, the rest of the clock runs and closes it"
     );
 }
 

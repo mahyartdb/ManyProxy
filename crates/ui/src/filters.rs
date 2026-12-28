@@ -215,11 +215,12 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
             text(words.clone())
                 .key("status-line")
                 .role("status")
-                .label(words)
+                .label(words.clone())
                 .font(kit.ty.ui)
                 .color(color)
                 .truncate()
                 .shrink()
+                .help(words)
                 .min_w(0.0)
                 .max_w(240.0),
         );

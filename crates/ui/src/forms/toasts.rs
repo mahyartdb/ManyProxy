@@ -43,7 +43,8 @@ pub const MAX_ACTIONS: usize = 2;
 pub enum ToastKind {
     /// Something happened. Times out.
     Success,
-    /// Something did not happen. Stays until it is read, then times out.
+    /// Something did not happen. Times out too, with a longer reading window;
+    /// hover pauses it, with a hard cap so it never sits on screen forever.
     Error,
     /// Advice that is not a failure. Times out.
     Warning,
@@ -159,10 +160,12 @@ impl ToastSpec {
     }
 
     /// The seconds this toast's clock starts with, or `None` to stay until it
-    /// is dismissed. An error stays until it is read.
+    /// is dismissed. An error gets the longer reading clock immediately: it
+    /// closes on its own even if the pointer never touches it, so two clicks
+    /// on Refresh cannot leave a stack of failures sitting on screen.
     fn secs(&self) -> Option<f64> {
         self.secs.or(match self.kind {
-            ToastKind::Error => None,
+            ToastKind::Error => Some(ERROR_SECS),
             _ => Some(SUCCESS_SECS),
         })
     }
@@ -277,7 +280,9 @@ impl Toasts {
             .map(|placement| placement.visible)
     }
 
-    /// Whether one toast has been read, and so is on its clock.
+    /// Whether one toast has been read (its close clock armed by a hover),
+    /// kept for callers that ask; with errors on their own clock this is
+    /// only the hover-pause state the stack itself tracks.
     pub fn is_read(&self, id: u64) -> bool {
         self.hard_cap.contains_key(&id)
     }

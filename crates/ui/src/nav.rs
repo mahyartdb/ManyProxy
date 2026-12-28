@@ -139,7 +139,16 @@ pub fn sidebar_with_fold(app: &App, fold: NavFold, kit: &'static Kit) -> El {
                     .depth(1)
                     .detail(count.to_string())
                     .selected(selected)
-                    .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
+                    .on_select(move |app: &mut App, _| {
+                        // Clicking the active scope again returns to All, the
+                        // same way a browser tab or a filter chip toggles off:
+                        // a scope is a lens, not a one-way door.
+                        if app.scope == scope {
+                            app.set_scope(LibraryScope::All);
+                        } else {
+                            app.set_scope(scope.clone());
+                        }
+                    })
                     .build(kit)
                     .key(format!("nav-group-{group_index}")),
                 selected,
@@ -200,7 +209,13 @@ pub fn sidebar_with_fold(app: &App, fold: NavFold, kit: &'static Kit) -> El {
                         kit,
                     ))
                     .selected(selected)
-                    .on_select(move |app: &mut App, _| app.set_scope(scope.clone()))
+                    .on_select(move |app: &mut App, _| {
+                        if app.scope == scope {
+                            app.set_scope(LibraryScope::All);
+                        } else {
+                            app.set_scope(scope.clone());
+                        }
+                    })
                     .build(kit)
                     .key(format!("nav-source-{index}")),
                 selected,
@@ -267,9 +282,16 @@ pub(crate) fn freshness_dot(failed: bool, refreshed: bool, kit: &'static Kit) ->
         .a11y_hidden()
 }
 
-/// A source's freshness as the nav reads it, from the store's two facts.
+/// A source's freshness as the nav reads it: a red mark only when the last
+/// refresh failed. A green "fine" dot on every source was noise - failure is
+/// the only state that needs a dot here, and the strip under the selected
+/// source already says when it last refreshed and its quota.
 pub(crate) fn source_freshness(sub: &Subscription, kit: &'static Kit) -> El {
-    freshness_dot(sub.last_error.is_some(), sub.last_refresh_at.is_some(), kit)
+    if sub.last_error.is_some() {
+        freshness_dot(true, true, kit)
+    } else {
+        el().key("freshness-dot").size(0.0, 0.0).a11y_hidden()
+    }
 }
 
 /// The strip under a source scope: its label and freshness, the rows it holds,

@@ -123,6 +123,7 @@ pub fn table_style(density: Density, kit: &Kit) -> TableStyle {
 }
 
 /// A message for the status line, and how it should read.
+#[derive(Debug)]
 enum Notice {
     Info(String),
     Error(String),
@@ -5038,21 +5039,35 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 app.load();
                 let results = std::mem::take(&mut app.refresh_results);
                 let words = forms::sub::refresh_words(&results);
-                app.notice = Some(if words.failed {
-                    Notice::Error(words.words.clone())
+                // The status line is a single 240pt slot: give it the whole
+                // headline ("roasters" did not refresh), not the full cause
+                // that only fits in the toast beside it. Truncating a long
+                // reason mid-word at the top right was a clipping bug.
+                let status_words = if words.failed {
+                    words
+                        .words
+                        .split_once(": ")
+                        .map_or(words.words.clone(), |(head, _)| head.to_owned())
                 } else {
-                    Notice::Info(words.words.clone())
+                    words.words.clone()
+                };
+                app.notice = Some(if words.failed {
+                    Notice::Error(status_words)
+                } else {
+                    Notice::Info(status_words)
                 });
                 let spec = if words.failed {
-                    ToastSpec::error(words.words).action(
-                        "toast-show-subscriptions",
-                        "Show subscriptions",
-                        forms::ToastRun::Open {
-                            surface: "subscriptions",
-                        },
-                    )
+                    ToastSpec::error(words.words)
+                        .key("sub-refresh-error")
+                        .action(
+                            "toast-show-subscriptions",
+                            "Show subscriptions",
+                            forms::ToastRun::Open {
+                                surface: "subscriptions",
+                            },
+                        )
                 } else {
-                    ToastSpec::success(words.words)
+                    ToastSpec::success(words.words).key("sub-refresh-ok")
                 };
                 app.toast(spec);
             }
