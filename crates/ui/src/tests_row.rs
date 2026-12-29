@@ -7,7 +7,9 @@ use rune::{col, Key, Mods, Runtime};
 use rune_kit::SortDir;
 
 use super::*;
-use batch_tests::{click_at, click_with, focused_row, grid_rect, hold, press, selected_rows};
+use batch_tests::{
+    click_at, click_with, focused_row, grid_rect, hold, press, row_point, selected_rows,
+};
 use dialog_tests::{built, texts_under};
 
 /// The table scene's six rows, on the harness, loaded as the worker would.
@@ -1254,7 +1256,7 @@ fn the_batch_bar_and_grid_rects_are_equal_on_every_frame() {
     let rest = (grid_rect(&h.rt), controls_rect(&h.rt));
     // Select a second row with the pointer, then read both rects on every
     // frame of the swap: the grid keeps its rect while the bar springs in.
-    let (x, y) = h.rt.find(&format!("row-{second}")).unwrap();
+    let (x, y) = row_point(&h.rt, &format!("row-{second}"));
     hold(&mut h.rt, ctrl);
     h.rt.pointer_down(x, y);
     h.rt.pointer_up(x, y);
@@ -1278,7 +1280,7 @@ fn the_batch_bar_and_grid_rects_are_equal_on_every_frame() {
     assert!(saw_bar, "the bar did come in");
     assert_eq!(status_text(&h.rt), "2 selected");
     // And back out: one click, read on every frame again.
-    let (x, y) = h.rt.find(&format!("row-{first}")).unwrap();
+    let (x, y) = row_point(&h.rt, &format!("row-{first}"));
     h.rt.pointer_down(x, y);
     h.rt.pointer_up(x, y);
     for frame in 0..90 {
@@ -1332,15 +1334,23 @@ fn move_to_group_moves_that_row() {
         "the picker moves that row"
     );
 
-    // Choose "personal": the job carries the row and the group, and the
-    // picker stays open until the reply.
-    h.click("move-group-to-personal");
+    // Choose "personal": the job carries the row and the group's record id,
+    // and the picker stays open until the reply.
+    let personal =
+        h.rt.state
+            .groups
+            .iter()
+            .find(|group| group.name == "personal")
+            .expect("the personal record")
+            .id
+            .clone();
+    h.click(&format!("move-group-to-{personal}"));
     let job = h.jobs.try_recv().expect("the choice sends one job");
     let Job::MoveToGroup { id, group } = job else {
         panic!("the choice is a MoveToGroup job");
     };
     assert_eq!(id, amsterdam);
-    assert_eq!(group, "personal");
+    assert_eq!(group, personal);
 
     // The reply lands: the table row shows the new group, and the store
     // holds it.
@@ -1387,6 +1397,14 @@ fn moving_to_the_row_s_own_group_changes_nothing() {
     let rows = h.rt.state.rows.clone();
     let london = rows[2].id.clone();
     assert_eq!(rows[2].group, "work");
+    let work =
+        h.rt.state
+            .groups
+            .iter()
+            .find(|group| group.name == "work")
+            .expect("the work record")
+            .id
+            .clone();
 
     h.rt.update(|app, _| app.open_move(&london));
     h.frame();
@@ -1401,19 +1419,19 @@ fn moving_to_the_row_s_own_group_changes_nothing() {
     let here = texts_under(&h.rt, "move-group-here").join(" ");
     assert_eq!(here, "here", "the row's own group is marked, not offered");
     assert!(
-        h.rt.elements()
-            .iter()
-            .all(|e| e.key.as_deref() != Some("move-group-to-work") || e.exiting),
+        h.rt.elements().iter().all(|e| e.key.as_deref()
+            != Some(format!("move-group-to-{work}").as_str())
+            || e.exiting),
         "the own group takes no Move button"
     );
 
     // Driving the verb by hand: the store writes nothing, the row stays, and
     // nothing is said.
-    h.rt.update(|app, _| app.move_to_group("work"));
+    h.rt.update(|app, _| app.move_to_group(&work));
     assert!(h.jobs.try_recv().is_err(), "the own group sends no job");
     h.deliver(vec![Job::MoveToGroup {
         id: london.clone(),
-        group: "work".to_owned(),
+        group: work,
     }]);
     let Some(Ok(store)) = h.worker.library.as_ref() else {
         panic!("the library is open");

@@ -4,7 +4,7 @@
 //! Belongs: the centred plate, its paste field, the two ways in beside it,
 //! the engine line under it, and the line that reports what a paste became.
 //! Not here: the import itself (`crate::forms::import` decides, the worker
-//! writes), the subscription manager (`crate::forms::sub`), or the table the
+//! writes), the group manager (`crate::forms::sub`), or the table the
 //! plate gives way to (`crate::shell`).
 //!
 //! Three empties, three surfaces. This is two of them: first run, when the

@@ -706,10 +706,11 @@ mod tests {
             protocol: "vless".to_string(),
             params: Secret::new("{}"),
             group: String::new(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }

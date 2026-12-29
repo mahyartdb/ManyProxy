@@ -1,22 +1,26 @@
-//! The shell: the kit's `SplitView` with the main column in it, over the
-//! engine bar. The window is a column, so the bar's rect is
-//! `[0, H-40, W, 40]` on every frame and the shell takes everything above.
+//! The shell: the kit's `SplitView` with the main column in it, under the
+//! window's own title bar and over the engine bar. The window is a column,
+//! so the bar's rect is `[0, H-40, W, 40]` on every frame and the shell takes
+//! everything above.
 
-use manyproxy_core::Density;
+use manyproxy_core::{Density, LibraryScope};
 
 use rune::{col, el, icon, row, text, Cx, El, Tx};
-use rune_kit::shell::{PaneMotion, PaneState, SidebarPeek, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, Kit, SplitPane};
+use rune_kit::shell::{
+    PaneMotion, PaneState, SidebarPeek, SplitView, TabBreak, TabItem, TabItemStatus,
+    TabOrientation, TabStrip, WindowTitlebar,
+};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SplitPane};
 
 use crate::batch;
+use crate::t;
 use crate::{engine_bar, filters, inspector, nav, palette, selection, table_style, App};
-use crate::{t, tf};
 use nav::NavSelection;
 
 /// The slot that holds the filter row or the batch bar.
 pub const SLOT: f32 = 36.0;
 
-/// A standing banner's height, between the band and the slot.
+/// A standing banner's height, under the title bar and above the slot.
 pub const BANNER: f32 = 36.0;
 
 /// The narrowest the console gets and the widest it grows.
@@ -45,10 +49,12 @@ pub fn console_height(span: f32, ratio: f32) -> f32 {
     ((span - 1.0).max(0.0) * (1.0 - ratio)).clamp(CONSOLE_MIN, CONSOLE_MAX)
 }
 
-/// The window: the shell, then the engine bar. `root` wraps both so the
-/// dialogs paint above. Files dropped anywhere on it are an import: the
-/// one place that takes them, so a drop on the nav or the bar is not lost.
+/// The window: the title bar, the shell, then the engine bar. `root` wraps
+/// both so the dialogs paint above. Files dropped anywhere on it are an
+/// import: the one place that takes them, so a drop on the nav or the bar is
+/// not lost.
 pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    let caption = caption(app, cx, kit, overlays);
     let shell = shell(app, cx, kit, overlays);
     col()
         .key("window")
@@ -57,44 +63,135 @@ pub fn window(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec
         .on_drop_files(|app: &mut App, files, tx| {
             app.intake(crate::forms::import::Intake::files(files.to_vec()), tx);
         })
+        .child(caption)
         .child(shell.grow(1.0).min_h(0.0))
         .child(engine_bar::bar(app, kit, overlays).h(engine_bar::HEIGHT))
 }
 
-/// The band: the filtered count in the leading slot, only while a filter or
-/// a search narrows the view (an unfiltered `N of N` says nothing), and
-/// trailing controls grouped into primary action, config actions (`Import`,
-/// `Add`), a divider, and workspace tools (`Columns`, `Palette`).
-fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
+/// One tab in the title bar: a scope, or `Settings` after the divider.
+struct Tab {
+    id: String,
+    title: String,
+    icon: &'static rune::Icon,
+    status: Option<TabItemStatus>,
+}
+
+/// Every scope as a tab: `All configs`, each group by name with its refresh
+/// state, and `Ungrouped` when it holds rows.
+fn scope_tabs(app: &App) -> Vec<Tab> {
+    let mut tabs = vec![Tab {
+        id: "all".into(),
+        title: t!("nav.all").to_owned(),
+        icon: &nav::nav_rows::CONFIGS_ICON,
+        status: None,
+    }];
+    for (group, _) in app.nav_groups() {
+        let status = if app.refreshing.contains(&group.id) {
+            Some(TabItemStatus::Busy)
+        } else if group.last_error.is_some() {
+            Some(TabItemStatus::Failed)
+        } else {
+            None
+        };
+        tabs.push(Tab {
+            id: group.id.clone(),
+            title: group.name.clone(),
+            icon: nav::nav_rows::group_icon(false, group.url.is_some()),
+            status,
+        });
+    }
+    if app.ungrouped_count().is_some() {
+        tabs.push(Tab {
+            id: "ungrouped".into(),
+            title: t!("nav.ungrouped").to_owned(),
+            icon: &nav::nav_rows::UNGROUPED_ICON,
+            status: None,
+        });
+    }
+    tabs
+}
+
+/// The id of the tab that reads as active.
+fn active_id(app: &App) -> String {
+    if app.nav == NavSelection::Destination(nav::Destination::Settings) {
+        return "settings".into();
+    }
+    match &app.scope {
+        LibraryScope::All => "all".into(),
+        LibraryScope::Ungrouped => "ungrouped".into(),
+        LibraryScope::Group(id) => id.clone(),
+    }
+}
+
+/// A tab press selects its scope; the active tab stays selected, as a browser
+/// tab does.
+fn select(app: &mut App, id: &str, tx: &mut Tx) {
+    match id {
+        "settings" => app.open_settings(crate::settings::Section::Appearance, "appearance", tx),
+        "all" => app.set_scope(LibraryScope::All),
+        "ungrouped" => app.set_scope(LibraryScope::Ungrouped),
+        id => app.set_scope(LibraryScope::Group(id.to_owned())),
+    }
+}
+
+fn tab_item(tab: Tab) -> TabItem<'static, App> {
+    TabItem::new(tab.id, tab.title)
+        .icon(tab.icon)
+        .status(tab.status)
+        .closable(false)
+}
+
+/// The strip: the scope tabs, a divider, then `Settings`.
+fn strip(app: &App, cx: &mut Cx<App>, kit: &'static Kit) -> El {
+    let active = active_id(app);
+    let tabs = scope_tabs(app);
+    let scope_count = tabs.len();
+    let mut items: Vec<TabItem<'static, App>> = tabs.into_iter().map(tab_item).collect();
+    items.push(tab_item(Tab {
+        id: "settings".into(),
+        title: t!("nav.settings").to_owned(),
+        icon: &nav::nav_rows::GEAR_ICON,
+        status: None,
+    }));
+    TabStrip::new("top-tabs", TabOrientation::Horizontal)
+        .tabs(items)
+        .breaks([TabBreak::new(
+            "tabs-divider",
+            scope_count,
+            el().key("tab-divider")
+                .w(1.0)
+                .h(16.0)
+                .fill(kit.c.border_base)
+                .a11y_hidden(),
+            1.0,
+        )])
+        .active(Some(active.as_str()))
+        .viewport_width(cx.layout_size("top-tabs").map(|z| z[0]))
+        .on_select(select)
+        .tab_min_width(28.0)
+        .tab_max_width(200.0)
+        .intrinsic_widths(true)
+        .label(t!("nav.scopes"))
+        .build(kit)
+}
+
+/// The actions that stood in the old band, now at the caption's trailing end:
+/// primary Start/Stop, Import and Add, a divider, Columns and the palette, a
+/// divider, then Routing presets and the Groups sidebar toggle.
+fn actions(app: &App, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let show_primary = !app.load_failed && !app.rows.is_empty() && app.table.selected_len() < 2;
-    let mut bar = Toolbar::new();
-    if filters::has_active_filters(app)
-        && matches!(&app.nav, NavSelection::Scope(scope) if scope == &app.scope)
-    {
-        bar = bar.leading(
-            text(tf!(
-                "filter.count",
-                shown = app.visible.len(),
-                total = app.scope_total()
-            ))
-            .key("filter-count")
-            .role("status")
-            .font(kit.ty.mono.features("'tnum' 1"))
-            .color(kit.c.text_muted)
-            .truncate(),
-        );
-    }
+    let mut row = row().key("titlebar-actions").gap(2.0).center_y();
     if show_primary {
-        bar = bar.trailing(filters::primary_button(app, kit));
+        row = row.child(filters::primary_button(app, kit));
     }
-    bar.trailing(
+    row.child(
         Button::new(t!("band.import"))
             .variant(ButtonVariant::Ghost)
             .on_press(|app: &mut App, tx: &mut Tx| app.browse_for_import(tx))
             .build(kit)
             .key("import-action"),
     )
-    .trailing(
+    .child(
         Button::new(t!("band.add"))
             .variant(ButtonVariant::Ghost)
             .on_press(|app: &mut App, tx: &mut Tx| {
@@ -103,7 +200,7 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
             .build(kit)
             .key("add-action"),
     )
-    .trailing(
+    .child(
         el().key("band-divider")
             .w(1.0)
             .h(16.0)
@@ -111,7 +208,7 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
             .fill(kit.c.border_base)
             .a11y_hidden(),
     )
-    .trailing(
+    .child(
         Button::new(t!("band.columns"))
             .variant(ButtonVariant::Ghost)
             .expanded(app.sheet)
@@ -119,32 +216,77 @@ fn band(app: &App, kit: &'static Kit, palette: El) -> Toolbar {
             .build(kit)
             .key("columns-action"),
     )
-    .trailing(palette)
+    .child(crate::commands::palette(app, kit, overlays))
+    .child(
+        el().key("band-divider-2")
+            .w(1.0)
+            .h(16.0)
+            .mx(4.0)
+            .fill(kit.c.border_base)
+            .a11y_hidden(),
+    )
+    .child(
+        IconButton::new(&nav::nav_rows::SLIDERS_ICON)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(t!("nav.presets"))
+            .on_press(|app: &mut App, tx: &mut Tx| {
+                app.nav = NavSelection::Destination(nav::Destination::Presets);
+                app.open_presets(tx);
+            })
+            .build(kit)
+            .key("nav-presets"),
+    )
+    .child(
+        IconButton::new(&rune_kit::shell::SIDEBAR)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(t!("nav.groups.toggle"))
+            .on_press(|app: &mut App| app.nav_pane.set_open(!app.nav_pane.is_open()))
+            .build(kit)
+            .expanded(app.nav_pane.is_open())
+            .key("groups-toggle"),
+    )
 }
 
-/// The `SplitView`: nav, band, main column, inspector. The panes are the
-/// user's: nothing here opens, closes or resizes them.
+/// The caption: the scope tabs in the middle, the actions trailing, on the
+/// panel colour so it reads as chrome and the table as paper.
+fn caption(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
+    WindowTitlebar::from_insets(cx.chrome_insets())
+        .key("titlebar")
+        .fill(palette::tones(kit.dark).panel)
+        .trailing_padding(8.0)
+        .tabs(strip(app, cx, kit))
+        .trailing(actions(app, kit, overlays))
+        .build(kit)
+        // Rune's modal stack ranks same-window modals by paint order, falling
+        // back to raw recycled slot indices when that order is empty; a paint
+        // order that differs from tree order keeps the real one computed so
+        // stacked dialogs stay in tree order.
+        .paint_order(1)
+}
+
+/// The `SplitView`: groups sidebar, main column, inspector. The panes are
+/// the user's: nothing here opens, closes or resizes them.
 pub fn shell(app: &App, cx: &mut Cx<App>, kit: &'static Kit, overlays: &mut Vec<El>) -> El {
     let nav_state = app.nav_pane;
     let inspector_state = app.inspector;
-    // The kit's shell ground and toolbar band are its deep background. The
-    // contract's chrome bands, the title band and the nav beside it, are the
-    // panel colour; the main pane's paper is `main`'s own column.
+    // The kit's shell ground is its deep background. The contract's chrome
+    // bands, the title bar and the nav beside it, are the panel colour; the
+    // main pane's paper is `main`'s own column.
     let panel = palette::tones(kit.dark).panel;
     SplitView::new(main(app, kit, overlays))
         .sidebar(
             &nav_state,
             |s: &mut App| &mut s.nav_pane,
-            nav::sidebar_with_fold(app, app.nav_fold, kit),
+            nav::groups_sidebar(app, kit),
         )
         .inspector(
             &inspector_state,
             |s: &mut App| &mut s.inspector,
             inspector::inspector(app, kit, overlays),
         )
-        .toolbar(band(app, kit, crate::commands::palette(app, kit, overlays)))
+        .titlebar(false)
+        .hide_sidebar_toggle()
         .background(Some(panel))
-        .sidebar_toggle(SidebarToggle::new().in_header())
         .flat_main(true)
         .frame_inset(0.0)
         .pane_motion(

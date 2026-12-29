@@ -5,10 +5,22 @@ use super::*;
 use batch_tests::{click_with, focused_row, press, selected_rows};
 use dialog_tests::built;
 use manyproxy_core::{
-    FilterQuery, LatencyBucket, LatencyFacet, LibraryScope, PortPredicate, Secret, StatusFacet,
-    Subscription,
+    FilterQuery, Group, LatencyBucket, LatencyFacet, LibraryScope, PortPredicate, Secret,
+    StatusFacet,
 };
 use rune::Key;
+
+/// The id of the group record named `name`, as the store loaded it.
+fn group_id(h: &Harness, name: &str) -> String {
+    h.rt.state
+        .groups
+        .iter()
+        .find(|group| group.name == name)
+        .expect("the group record")
+        .id
+        .clone()
+}
+
 fn row_count(rt: &Runtime<App>) -> usize {
     rt.elements()
         .into_iter()
@@ -32,12 +44,13 @@ fn nav_detail(rt: &Runtime<App>, key: &str) -> String {
     let row = rt
         .elements()
         .into_iter()
-        .find(|e| e.role == "listitem" && e.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("{key} is in the nav"));
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is in the groups sidebar"));
     rt.elements()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("detail") && e.path.starts_with(&row.path))
-        .and_then(|e| e.text)
+        .filter(|e| e.path.starts_with(&row.path) && e.path != row.path)
+        .filter_map(|e| e.text)
+        .find(|text| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or_default()
 }
 
@@ -79,7 +92,8 @@ fn fifty() -> Vec<ProxyConfig> {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 12000 + i as u16,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         })
@@ -189,7 +203,8 @@ fn w1_search_never_matches_credentials() {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -241,19 +256,20 @@ fn w1_library_fifty_rows_paint_and_filter() {
 fn nav_counts_are_scope_totals_and_ignore_the_filter() {
     let mut h = Harness::new(library());
     h.load();
-    assert_eq!(nav_detail(&h.rt, "nav-all"), "4");
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    let personal = groups
-        .iter()
-        .position(|(name, _)| name == "personal")
-        .unwrap();
+    h.rt.update(|app, _| app.nav_pane.set_open(true));
+    h.frame();
+    let work = group_id(&h, "work");
+    let personal = group_id(&h, "personal");
     assert_eq!(
-        nav_detail(&h.rt, &format!("nav-group-{work}")),
+        nav_detail(&h.rt, &App::nav_group_key(&work)),
         "2",
         "work's count is its scope total"
     );
-    assert_eq!(nav_detail(&h.rt, &format!("nav-group-{personal}")), "2");
+    assert_eq!(nav_detail(&h.rt, &App::nav_group_key(&personal)), "2");
+    assert!(
+        !built(&h.rt, "t-ungrouped"),
+        "no ungrouped tab while every row has a group"
+    );
 
     h.rt.update(|app, _| {
         app.query.set_search("Alpha");
@@ -263,11 +279,11 @@ fn nav_counts_are_scope_totals_and_ignore_the_filter() {
     h.frame();
     assert_eq!(filter_count(&h.rt), "1 of 4");
     assert_eq!(
-        nav_detail(&h.rt, "nav-all"),
-        "4",
-        "the nav count does not move with a search"
+        nav_detail(&h.rt, &App::nav_group_key(&work)),
+        "2",
+        "the sidebar count does not move with a search"
     );
-    assert_eq!(nav_detail(&h.rt, &format!("nav-group-{work}")), "2");
+    assert_eq!(nav_detail(&h.rt, &App::nav_group_key(&personal)), "2");
 }
 
 #[test]
@@ -282,9 +298,8 @@ fn switching_scope_clears_the_selection() {
         toggle_click_mods(),
     );
     assert_eq!(selected_rows(&h.rt).len(), 2);
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    h.click(&format!("t-{work}"));
     assert_eq!(
         selected_rows(&h.rt),
         Vec::<String>::new(),
@@ -304,9 +319,8 @@ fn scope_change_clears_selection_anchor_and_focus() {
     let rows = h.rt.state.rows.clone();
     click_with(&mut h.rt, &format!("row-{}", rows[0].id), Mods::default());
     assert!(focused_row(&h.rt).is_some());
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    h.click(&format!("t-{work}"));
     assert_eq!(selected_rows(&h.rt), Vec::<String>::new());
     assert_eq!(h.rt.state.focus(), None, "the focus clears too");
     assert!(focused_row(&h.rt).is_none(), "and the tree agrees");
@@ -322,22 +336,22 @@ fn scope_change_keeps_search_status_and_protocol() {
         app.query.protocols.insert("vless".to_owned());
         app.sync();
     });
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    settle(&mut h.rt, 60);
+    h.click(&format!("t-{work}"));
     let query = &h.rt.state.query;
     assert_eq!(query.search, "Configuration", "the search survives");
     assert!(query.statuses.contains(&StatusFacet::Running));
     assert!(query.protocols.contains("vless"));
-    assert_eq!(h.rt.state.scope, LibraryScope::Group("work".to_owned()));
+    assert_eq!(h.rt.state.scope, LibraryScope::Group(work.clone()));
 }
 
 #[test]
 fn filter_row_counts_inside_the_scope() {
     let mut h = seeded(fifty());
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    settle(&mut h.rt, 60);
+    h.click(&format!("t-{work}"));
     assert!(
         !built(&h.rt, "filter-count"),
         "a scope alone is not a filter: M is the group's total, unsaid"
@@ -367,9 +381,9 @@ fn n_of_m_is_the_true_count() {
     assert_eq!(filter_count(&h.rt), "0 of 50", "no row is running");
     h.rt.update(|app, _| app.toggle_status(StatusFacet::Running));
     h.frame();
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    settle(&mut h.rt, 60);
+    h.click(&format!("t-{work}"));
     assert_eq!(
         filter_count(&h.rt),
         "3 of 16",
@@ -447,9 +461,9 @@ fn a_status_facet_filters_by_phase() {
 #[test]
 fn clear_empties_every_facet_and_leaves_the_scope() {
     let mut h = seeded(fifty());
-    let groups = h.rt.state.groups.clone();
-    let work = groups.iter().position(|(name, _)| name == "work").unwrap();
-    h.click(&format!("nav-group-{work}"));
+    let work = group_id(&h, "work");
+    settle(&mut h.rt, 60);
+    h.click(&format!("t-{work}"));
     h.rt.update(|app, _| {
         app.query = FilterQuery::default();
         app.query.set_search("Configuration");
@@ -479,7 +493,7 @@ fn clear_empties_every_facet_and_leaves_the_scope() {
     assert!(h.rt.state.search_edit.text.is_empty());
     assert_eq!(
         h.rt.state.scope,
-        LibraryScope::Group("work".to_owned()),
+        LibraryScope::Group(work),
         "Clear leaves the scope"
     );
     assert!(
@@ -593,88 +607,72 @@ fn the_batch_bar_reports_the_failure_list() {
 }
 
 #[test]
-fn source_strip_shows_freshness_counts_quota_and_traffic() {
+fn linked_group_row_shows_count_and_actions() {
     let mut h = seeded(fifty());
     h.rt.update(|app, _| {
-        app.subscriptions = vec![subscription("a", "Feed A", "work")];
-        app.rows[0].subscription_id = Some("a".to_owned());
-        app.rows[1].subscription_id = Some("a".to_owned());
-        app.traffic.insert(app.rows[0].id.clone(), (1024, 2048));
-        app.traffic.insert(app.rows[1].id.clone(), (1024, 2048));
+        app.groups = vec![linked_group("a", "Feed A")];
+        app.group_counts = vec![("a".to_owned(), "Feed A".to_owned(), 2)];
+        app.rows[0].group_id = Some("a".to_owned());
+        app.rows[1].group_id = Some("a".to_owned());
+        app.nav_pane.set_open(true);
         app.sync();
     });
     h.frame();
-    h.click("nav-source-0");
-    let text = |key: &str| {
-        h.rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .and_then(|e| e.text)
-            .unwrap_or_default()
-    };
-    assert!(text("source-freshness").contains("Feed A"));
-    let counts = text("source-counts");
-    assert!(counts.contains("2 configs"), "{counts}");
-    // The quota moved to its own Progress bar: its header label carries the
-    // numbers, as the kit's Progress renders them.
-    let quota_label =
-        h.rt.elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("label") && e.path.contains("/source-quota/"))
-            .filter_map(|e| e.text)
-            .collect::<Vec<_>>();
+    let texts = row_texts(&h.rt, &App::nav_group_key("a"));
+    assert!(texts.iter().any(|t| t == "Feed A"), "{texts:?}");
     assert!(
-        quota_label.iter().any(|t| t.contains("1.0 KB / 2.0 KB")),
-        "the quota bar labels used / total: {quota_label:?}"
+        texts.iter().any(|t| t == "2"),
+        "the row carries the group's count: {texts:?}"
     );
-    assert!(text("source-traffic").contains("4.0 KB"));
-    for key in ["source-refresh", "source-manage"] {
+    for key in ["group-refresh-a", "group-edit-a"] {
         assert!(
             h.rt.elements()
                 .iter()
                 .any(|e| e.key.as_deref() == Some(key)),
-            "{key} is in the strip"
+            "{key} is in the sidebar row"
         );
     }
 }
 
 #[test]
-fn nav_source_refresh_refreshes_that_source_only() {
+fn nav_group_refresh_refreshes_that_group_only() {
     let mut h = seeded(fifty());
-    let subs = vec![
-        subscription("a", "Feed A", "work"),
-        subscription("b", "Feed B", "personal"),
-    ];
     h.rt.update(|app, _| {
-        app.subscriptions = subs;
-        app.rows[0].subscription_id = Some("a".to_owned());
-        app.rows[1].subscription_id = Some("b".to_owned());
+        app.groups = vec![linked_group("a", "Feed A"), linked_group("b", "Feed B")];
+        app.group_counts = vec![
+            ("a".to_owned(), "Feed A".to_owned(), 1),
+            ("b".to_owned(), "Feed B".to_owned(), 1),
+        ];
+        app.rows[0].group_id = Some("a".to_owned());
+        app.rows[1].group_id = Some("b".to_owned());
+        app.nav_pane.set_open(true);
         app.sync();
     });
     h.frame();
-    h.click("nav-source-0");
-    h.click("source-refresh");
+    settle(&mut h.rt, 120);
+    // Opening the sidebar is itself a pane change: its save lands first.
+    while h.jobs.try_recv().is_ok() {}
+    h.click("group-refresh-a");
     let job = h.jobs.try_recv().expect("Refresh sent one job");
     match job {
         Job::RefreshSources { ids } => assert_eq!(ids, ["a".to_owned()]),
         _ => panic!("Refresh sent another job"),
     }
-    assert!(h.jobs.try_recv().is_err(), "and no second source");
+    assert!(h.jobs.try_recv().is_err(), "and no second group");
 }
 
 #[test]
-fn update_current_scope_refreshes_the_scoped_source_or_group() {
+fn update_current_scope_refreshes_the_scoped_group() {
     let mut h = seeded(fifty());
-    let subs = vec![
-        subscription("a", "Feed A", "work"),
-        subscription("b", "Feed B", "personal"),
-        subscription("c", "Feed C", "work"),
-    ];
     h.rt.update(|app, _| {
-        app.subscriptions = subs;
+        app.groups = vec![
+            linked_group("a", "Feed A"),
+            linked_group("b", "Feed B"),
+            linked_group("c", "Feed C"),
+        ];
         app.sync();
     });
-    h.rt.update(|app, _| app.set_scope(LibraryScope::Group("work".to_owned())));
+    h.rt.update(|app, _| app.set_scope(LibraryScope::Group("a".to_owned())));
     // Ctrl+R is the verb table's `Refresh the scope`; the chord is sent with
     // its modifier held, as the table matches chords.
     h.rt.key(ctrl(Key::Command('r')));
@@ -682,17 +680,17 @@ fn update_current_scope_refreshes_the_scoped_source_or_group() {
     let job = h.jobs.try_recv().expect("Ctrl+R sent a refresh");
     match job {
         Job::RefreshSources { ids } => {
-            assert_eq!(ids, ["a".to_owned(), "c".to_owned()], "only the group")
+            assert_eq!(ids, ["a".to_owned()], "only the scoped group")
         }
         _ => panic!("Ctrl+R sent another job"),
     }
 
-    h.rt.update(|app, _| app.set_scope(LibraryScope::Source("b".to_owned())));
+    h.rt.update(|app, _| app.set_scope(LibraryScope::Group("b".to_owned())));
     h.rt.update(|app, _| app.refresh_scope());
-    let job = h.jobs.try_recv().expect("the source scope refreshes");
+    let job = h.jobs.try_recv().expect("the group scope refreshes");
     match job {
         Job::RefreshSources { ids } => assert_eq!(ids, ["b".to_owned()]),
-        _ => panic!("the source scope sent another job"),
+        _ => panic!("the group scope sent another job"),
     }
 }
 
@@ -996,7 +994,8 @@ fn t77_sort_composes_with_facets_and_port_filter() {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -1104,7 +1103,8 @@ fn thousand_rows_render_filter_and_scroll() {
             } else {
                 20000 + i as u16
             },
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         })
@@ -1226,14 +1226,11 @@ fn b16_search_no_matches_keeps_its_copy_while_a_refresh_is_in_flight() {
         "the no-match surface is up"
     );
 
-    // Two sources are in flight; the first reply lands while the batch is
+    // Two groups are refreshing; the first reply lands while the batch is
     // still running, and the second reply triggers the final reload.
-    let subs = vec![
-        subscription("a", "Feed A", "work"),
-        subscription("b", "Feed B", "work"),
-    ];
+    let groups = vec![linked_group("a", "Feed A"), linked_group("b", "Feed B")];
     h.rt.update(|app, _| {
-        app.subscriptions = subs;
+        app.groups = groups;
         app.refreshing.insert("a".to_owned());
         app.refreshing.insert("b".to_owned());
         app.sync();
@@ -1269,14 +1266,14 @@ fn b16_search_no_matches_keeps_its_copy_while_a_refresh_is_in_flight() {
         );
     };
 
-    // First reply: source "b" is still in flight.
+    // First reply: group "b" is still in flight.
     h.rt.update_if(|app, tx| {
         apply(
             app,
             tx,
             Msg::Refreshed {
                 id: "a".to_owned(),
-                label: "Feed A".to_owned(),
+                name: "Feed A".to_owned(),
                 error: None,
                 outcome: Some(forms::sub::RefreshSummary::default()),
             },
@@ -1293,7 +1290,7 @@ fn b16_search_no_matches_keeps_its_copy_while_a_refresh_is_in_flight() {
             tx,
             Msg::Refreshed {
                 id: "b".to_owned(),
-                label: "Feed B".to_owned(),
+                name: "Feed B".to_owned(),
                 error: None,
                 outcome: Some(forms::sub::RefreshSummary::default()),
             },
@@ -1307,12 +1304,12 @@ fn b16_search_no_matches_keeps_its_copy_while_a_refresh_is_in_flight() {
     );
 }
 
-fn subscription(id: &str, label: &str, group: &str) -> Subscription {
-    Subscription {
+/// A linked group record, the way the store hands one back.
+fn linked_group(id: &str, name: &str) -> Group {
+    Group {
         id: id.to_owned(),
-        label: label.to_owned(),
-        url: Secret::default(),
-        group: group.to_owned(),
+        name: name.to_owned(),
+        url: Some(Secret::new(format!("https://{id}.example.com/sub.txt"))),
         auto_refresh: false,
         last_refresh_at: Some(1_000),
         last_error: None,

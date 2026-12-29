@@ -8,8 +8,8 @@
 use manyproxy_core::preset::{GLOBAL_PRESET_BYPASS_LAN_ID, GLOBAL_PRESET_PROXY_ALL_ID};
 use manyproxy_core::{
     chain_nodes_of, failure_label, format_bytes, format_last_refresh, is_chain_protocol,
-    proxy_urls, requires_lan_confirm, row_source, upstream_host_port, url_test_sparkline,
-    HealthCause, HealthHistoryEntry, ProxyConfig, RowHealth, RowState, Subscription,
+    proxy_urls, requires_lan_confirm, row_source, upstream_host_port, url_test_sparkline, Group,
+    HealthCause, HealthHistoryEntry, ProxyConfig, RowHealth, RowState,
 };
 use rune::time::LocalTime;
 use rune::{col, el, row, text, El, Shape, Tx};
@@ -888,46 +888,48 @@ fn log_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> Option<El>
     ))
 }
 
-/// The source: `Manual`, or the subscription with its last refresh and a
-/// Refresh.
+/// The source: the owning group's name, with the link's last refresh and a
+/// Refresh when the group holds a link.
 fn source_section(app: &App, config: &ProxyConfig, kit: &'static Kit) -> El {
-    let sub = config
-        .subscription_id
+    let group = config
+        .group_id
         .as_deref()
-        .and_then(|id| app.subscriptions.iter().find(|sub| sub.id == id));
+        .and_then(|id| app.groups.iter().find(|group| group.id == id));
     let mut body = col().key("source-body").w_full().gap(4.0).child(
         text(source_label(app, config))
             .key("source-label")
             .font(kit.ty.ui)
             .color(kit.c.text_base),
     );
-    if let Some(sub) = sub {
-        body = body
-            .child(
-                text(match app.now {
-                    Some(now) => tf!(
-                        "inspector.source.last-refresh",
-                        when = format_last_refresh(sub.last_refresh_at, now)
-                    ),
-                    // No reply has carried the worker's clock yet, so there
-                    // is no relative figure to state.
-                    None => t!("inspector.source.last-refresh.unknown").to_owned(),
-                })
-                .key("source-refresh-at")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-            )
-            .child(
-                Button::new(t!("nav.source.refresh"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press({
-                        let id = sub.id.clone();
-                        move |app: &mut App| app.refresh_source(&id)
+    if let Some(group) = group {
+        if group.url.is_some() {
+            body = body
+                .child(
+                    text(match app.now {
+                        Some(now) => tf!(
+                            "inspector.source.last-refresh",
+                            when = format_last_refresh(group.last_refresh_at, now)
+                        ),
+                        // No reply has carried the worker's clock yet, so there
+                        // is no relative figure to state.
+                        None => t!("inspector.source.last-refresh.unknown").to_owned(),
                     })
-                    .build(kit)
-                    .key("source-refresh"),
-            );
+                    .key("source-refresh-at")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+                )
+                .child(
+                    Button::new(t!("nav.group.refresh"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press({
+                            let id = group.id.clone();
+                            move |app: &mut App| app.refresh_group(&id)
+                        })
+                        .build(kit)
+                        .key("source-refresh"),
+                );
+        }
     }
     section(
         "inspector-source",
@@ -1009,12 +1011,12 @@ fn field(label: &str, value: String, key: &str, kit: &Kit) -> El {
 }
 
 fn source_label(app: &App, config: &ProxyConfig) -> String {
-    let labels: std::collections::HashMap<String, String> = app
-        .subscriptions
+    let names: std::collections::HashMap<String, String> = app
+        .groups
         .iter()
-        .map(|sub: &Subscription| (sub.id.clone(), sub.label.clone()))
+        .map(|group: &Group| (group.id.clone(), group.name.clone()))
         .collect();
-    row_source(config, &labels)
+    row_source(config, &names)
 }
 
 fn preset_name(app: &App, config: &ProxyConfig) -> String {

@@ -46,10 +46,27 @@ pub(super) fn hold(rt: &mut Runtime<App>, mods: Mods) {
     rt.frame(1.0 / 60.0);
 }
 
+/// Where a click on `key` lands: a row's leading cell, so the press selects
+/// the row instead of hitting a control inside it (the endpoint chip).
+pub(super) fn row_point(rt: &Runtime<App>, key: &str) -> (f32, f32) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not built"));
+    if key.starts_with("row-") && !key.contains('/') {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or([0.0; 4]);
+        (rect[0] + 100.0, y)
+    } else {
+        (x, y)
+    }
+}
+
 /// A click on `key` with `mods` held.
 pub(super) fn click_with(rt: &mut Runtime<App>, key: &str, mods: Mods) {
     hold(rt, mods);
-    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not built"));
+    let (x, y) = row_point(rt, key);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);

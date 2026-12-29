@@ -1,5 +1,5 @@
 //! The SQLite store: schema, queries, sealed secrets and the data dir.
-//! Belongs: every row/subscription/settings read and write plus their error types.
+//! Belongs: every row/group/settings read and write plus their error types.
 //! Not here: UI state, engine processes, dialog strings.
 use crate::library::{ColumnLayout, Density, LatencyFacet};
 use crate::protocol::Protocol;
@@ -497,12 +497,12 @@ fn subscription_url_parts(trimmed: &str) -> Option<(&'static str, &str)> {
 
 pub fn subscription_fetch_policy(url: &str) -> SubscriptionFetchPolicy {
     const HTTP_WARN: &str =
-        "subscription uses plaintext http (tokens in the URL leak in plaintext; prefer https)";
+        "group uses plaintext http (tokens in the URL leak in plaintext; prefer https)";
     const INTERNAL_BLOCK: &str =
-        "subscription targets an internal host (loopback/private/link-local are never fetched; import local files manually)";
+        "group targets an internal host (loopback/private/link-local are never fetched; import local files manually)";
     let Some((scheme, host)) = subscription_url_parts(url.trim()) else {
         return SubscriptionFetchPolicy::Block {
-            reason: "subscription url must use http(s)",
+            reason: "group url must use http(s)",
         };
     };
     if is_internal_host(host) {
@@ -532,12 +532,12 @@ pub fn subscription_fetch_policy_resolved(
     }
     if resolved.is_empty() {
         return SubscriptionFetchPolicy::Block {
-            reason: "subscription host does not resolve (refusing to fetch blind)",
+            reason: "group host does not resolve (refusing to fetch blind)",
         };
     }
     if resolved.iter().any(|ip| is_internal_ip(*ip)) {
         return SubscriptionFetchPolicy::Block {
-            reason: "subscription resolves to a private or loopback address (the host's DNS returned an internal IP — often a VPN's proxy DNS; ManyProxy never fetches internal addresses; turn off fake-IP DNS or import the file manually)",
+            reason: "group resolves to a private or loopback address (the host's DNS returned an internal IP — often a VPN's proxy DNS; ManyProxy never fetches internal addresses; turn off fake-IP DNS or import the file manually)",
         };
     }
     base
@@ -655,12 +655,19 @@ pub struct ProxyConfig {
     pub protocol: String,
 
     pub params: Secret,
+    /// The group's name as the row was filed under it. `groups.name` is the
+    /// truth once a group record exists; this copy keeps a row readable when
+    /// its group was deleted.
     pub group: String,
     pub enabled: bool,
     pub bind_ip: String,
     pub port: u16,
 
-    pub subscription_id: Option<String>,
+    /// The group record this row sits in. `None` is the reserved Ungrouped.
+    pub group_id: Option<String>,
+    /// Set when the group's link brought this row: a refresh may replace or
+    /// remove it. A row added by hand beside a feed stays `false` untouched.
+    pub owned: bool,
 
     pub identity_key: Option<String>,
 
@@ -694,7 +701,8 @@ struct RawRemoveRow {
     sealed_synced: Option<String>,
     protocol: String,
     identity_key: Option<String>,
-    subscription_id: Option<String>,
+    group_id: Option<String>,
+    owned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,7 +768,7 @@ impl From<rusqlite::Error> for StoreError {
 /// decide whether an export is ingestible instead of deep-failing inside
 /// restore. The format stays explicit-confirm JSON.
 pub const LIBRARY_EXPORT_SCHEMA: &str = "manyproxy-library";
-pub const LIBRARY_SCHEMA_VERSION: i64 = 1;
+pub const LIBRARY_SCHEMA_VERSION: i64 = 2;
 
 const LIBRARY_ENVELOPE_KEYS: [&str; 4] = ["schema", "schema_version", "created", "checksum"];
 
@@ -892,7 +900,7 @@ fn negotiate_library_envelope(
 
 pub fn export_payload_full(
     configs: &[ProxyConfig],
-    subscriptions: &[Subscription],
+    groups: &[Group],
     tombstones: &[(String, String)],
 ) -> String {
     let mut outbounds: Vec<serde_json::Value> = Vec::with_capacity(configs.len());
@@ -917,37 +925,38 @@ pub fn export_payload_full(
                 "bind_ip": config.bind_ip,
                 "port": config.port,
                 "enabled": config.enabled,
-                "subscription_id": config.subscription_id,
+                "group_id": config.group_id,
+                "owned": config.owned,
                 "identity_key": config.identity_key,
             })
         })
         .collect();
-    let subs: Vec<serde_json::Value> = subscriptions
+    let groups_out: Vec<serde_json::Value> = groups
         .iter()
-        .map(|sub| {
-            let failures: serde_json::Value = serde_json::from_str(&encode_failures(&sub.failures))
-                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+        .map(|group| {
+            let failures: serde_json::Value =
+                serde_json::from_str(&encode_failures(&group.failures))
+                    .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
             serde_json::json!({
-                "id": sub.id,
-                "label": sub.label,
-                "url": sub.url,
-                "group": sub.group,
-                "auto_refresh": sub.auto_refresh,
-                "last_refresh_at": sub.last_refresh_at,
-                "last_error": sub.last_error,
+                "id": group.id,
+                "name": group.name,
+                "url": group.url,
+                "auto_refresh": group.auto_refresh,
+                "last_refresh_at": group.last_refresh_at,
+                "last_error": group.last_error,
                 "failures": failures,
-                "interval_secs": sub.interval_secs,
-                "quota_used": sub.quota_used,
-                "quota_total": sub.quota_total,
-                "quota_expire": sub.quota_expire,
+                "interval_secs": group.interval_secs,
+                "quota_used": group.quota_used,
+                "quota_total": group.quota_total,
+                "quota_expire": group.quota_expire,
             })
         })
         .collect();
     let tombs: Vec<serde_json::Value> = tombstones
         .iter()
-        .map(|(subscription_id, identity_key)| {
+        .map(|(group_id, identity_key)| {
             serde_json::json!({
-                "subscription_id": subscription_id,
+                "group_id": group_id,
                 "identity_key": identity_key,
             })
         })
@@ -955,7 +964,7 @@ pub fn export_payload_full(
     let payload = serde_json::json!({
         "outbounds": outbounds,
         "library": library,
-        "subscriptions": subs,
+        "groups": groups_out,
         "tombstones": tombs,
     });
     seal_library_export(&payload)
@@ -983,10 +992,9 @@ fn map_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HealthSnapshot>
     })
 }
 
-/// T-19: per-group opt-in for auto-clear-unavailable. Groups are free-text
-/// field values (no groups table) and rename_group remaps them, so the flags
-/// live in one JSON meta map keyed by normalized group name and
-/// rename_group migrates its keys.
+/// T-19: per-group opt-in for auto-clear-unavailable. The flags live in one
+/// JSON meta map keyed by normalized group name and `rename_group` remaps
+/// them, so the key follows the record, never the other way round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoClearGroupConfig {
     pub enabled: bool,
@@ -1332,10 +1340,10 @@ impl LibrarySort {
 
 /// T-22: the one clause both the export warning and the restore confirm carry.
 pub const RESTORE_REQUIRES_CLAUSE: &str =
-    "Restore requires a matching ManyProxy export (schema manyproxy-library, version 1).";
+    "Restore requires a matching ManyProxy export (schema manyproxy-library, version 1 or later).";
 
 pub fn export_warning_text() -> &'static str {
-    "Export carries private keys, tokens, and passwords in plaintext. Anyone with this file can use your proxies — store it somewhere safe. Restore requires a matching ManyProxy export (schema manyproxy-library, version 1)."
+    "Export carries private keys, tokens, and passwords in plaintext. Anyone with this file can use your proxies — store it somewhere safe. Restore requires a matching ManyProxy export (schema manyproxy-library, version 1 or later)."
 }
 
 pub fn export_confirm_description() -> &'static str {
@@ -1378,7 +1386,8 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyConfig> {
         enabled: enabled != 0,
         bind_ip: row.get(6)?,
         port: port as u16,
-        subscription_id: row.get(8)?,
+        group_id: row.get(8)?,
+        owned: row.get::<_, i64>(11)? != 0,
         identity_key: row.get(9)?,
         preset_id: row.get(10)?,
     })
@@ -3834,22 +3843,21 @@ fn validate_protocol_params(
     Some((canonical, Secret::new(params_text)))
 }
 
+/// A named folder of configs. Without a `url` it is a manual group the user
+/// fills by hand; with one, the link refreshes the configs it brought
+/// (`owned`), never the ones added beside them. One group holds at most one
+/// link, so two feeds are always two groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Subscription {
+pub struct Group {
     pub id: String,
-    pub label: String,
-    pub url: Secret,
-    pub group: String,
+    pub name: String,
+    /// Sealed. `None` for a manual group.
+    pub url: Option<Secret>,
     pub auto_refresh: bool,
-
     pub last_refresh_at: Option<i64>,
-
     pub last_error: Option<String>,
-
     pub failures: Vec<crate::import::ImportFailure>,
-
     pub interval_secs: i64,
-
     pub quota_used: Option<i64>,
     pub quota_total: Option<i64>,
     pub quota_expire: Option<i64>,
@@ -3880,7 +3888,7 @@ pub struct RefreshOutcome {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupRenameOutcome {
     pub rows: usize,
-    pub subscriptions: usize,
+    pub groups: usize,
 }
 
 pub const DEFAULT_AUTO_REFRESH_SECS: i64 = 86_400;
@@ -3892,18 +3900,18 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn due_for_refresh(subscription: &Subscription, now: i64, interval_secs: i64) -> bool {
-    if !subscription.auto_refresh {
+pub fn due_for_refresh(group: &Group, now: i64, interval_secs: i64) -> bool {
+    if !group.auto_refresh || group.url.is_none() {
         return false;
     }
-    match subscription.last_refresh_at {
+    match group.last_refresh_at {
         None => true,
         Some(last) => interval_secs <= 0 || now.saturating_sub(last) >= interval_secs,
     }
 }
 
-pub fn due_for_refresh_for(subscription: &Subscription, now: i64) -> bool {
-    due_for_refresh(subscription, now, subscription.interval_secs)
+pub fn due_for_refresh_for(group: &Group, now: i64) -> bool {
+    due_for_refresh(group, now, group.interval_secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3969,41 +3977,42 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionQuota> {
     })
 }
 
-fn map_subscription_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Subscription> {
+fn map_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
     let id: i64 = row.get(0)?;
-    let auto_refresh: i64 = row.get(4)?;
-    let failures_raw: Option<String> = row.get(7)?;
+    let auto_refresh: i64 = row.get(3)?;
+    let failures_raw: Option<String> = row.get(6)?;
 
-    let interval_secs: Option<i64> = row.get(8).ok();
+    let interval_secs: Option<i64> = row.get(7).ok();
 
-    let quota_used: Option<i64> = row.get(9).ok().flatten();
-    let quota_total: Option<i64> = row.get(10).ok().flatten();
-    let quota_expire: Option<i64> = row.get(11).ok().flatten();
-    Ok(Subscription {
+    let quota_used: Option<i64> = row.get(8).ok().flatten();
+    let quota_total: Option<i64> = row.get(9).ok().flatten();
+    let quota_expire: Option<i64> = row.get(10).ok().flatten();
+    Ok(Group {
         id: id.to_string(),
-        label: row.get(1)?,
+        name: row.get(1)?,
 
         url: {
-            let stored: String = row.get(2)?;
-            if crate::secret::is_sealed(&stored) {
-                crate::secret::Secret::open(&stored).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            error.to_string(),
-                        )),
-                    )
-                })?
-            } else {
-                Secret::new(stored)
+            let stored: Option<String> = row.get(2)?;
+            match stored {
+                None => None,
+                Some(stored) if crate::secret::is_sealed(&stored) => {
+                    Some(crate::secret::Secret::open(&stored).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                error.to_string(),
+                            )),
+                        )
+                    })?)
+                }
+                Some(plain) => Some(Secret::new(plain)),
             }
         },
-        group: row.get(3)?,
         auto_refresh: auto_refresh != 0,
-        last_refresh_at: row.get(5)?,
-        last_error: row.get(6)?,
+        last_refresh_at: row.get(4)?,
+        last_error: row.get(5)?,
         failures: decode_failures(failures_raw),
         interval_secs: interval_secs.unwrap_or(DEFAULT_AUTO_REFRESH_SECS),
         quota_used,
@@ -4234,7 +4243,7 @@ fn rotation_core_from_identity_key(key: &str) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestoreOutcome {
     pub configs: usize,
-    pub subscriptions: usize,
+    pub groups: usize,
     pub tombstones: usize,
     pub presets: usize,
 }
@@ -4527,7 +4536,7 @@ impl PaneLayout {
 
     pub const DEFAULT: PaneLayout = PaneLayout {
         nav_width: Self::NAV_WIDTH_DEFAULT,
-        nav_open: true,
+        nav_open: false,
         inspector_width: Self::INSPECTOR_WIDTH_DEFAULT,
         inspector_open: false,
         console_open: false,
@@ -4726,7 +4735,7 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub fn break_schema_for_test(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(
-            "DROP TABLE proxy_configs; DROP TABLE subscriptions; DROP TABLE route_presets;",
+            "DROP TABLE proxy_configs; DROP TABLE groups; DROP TABLE route_presets;",
         )?;
         Ok(())
     }
@@ -5100,7 +5109,7 @@ impl Store {
         Ok(())
     }
 
-    const SCHEMA_VERSION: i64 = 8;
+    const SCHEMA_VERSION: i64 = 9;
 
     /// The meta key the v8 migration writes when it removed stored rows of the
     /// two retired kinds, so the UI can tell the user once.
@@ -5142,7 +5151,7 @@ impl Store {
     fn read_raw_for_remove(&self, rowid: i64) -> Result<Option<RawRemoveRow>, StoreError> {
         self.conn
             .query_row(
-                "SELECT params, protocol, identity_key, subscription_id, synced_params
+                "SELECT params, protocol, identity_key, group_id, owned, synced_params
                  FROM proxy_configs WHERE id = ?1",
                 params![rowid],
                 |row| {
@@ -5150,8 +5159,9 @@ impl Store {
                         sealed_params: row.get(0)?,
                         protocol: row.get(1)?,
                         identity_key: row.get(2)?,
-                        subscription_id: row.get(3)?,
-                        sealed_synced: row.get(4)?,
+                        group_id: row.get(3)?,
+                        owned: row.get::<_, i64>(4)? != 0,
+                        sealed_synced: row.get(5)?,
                     })
                 },
             )
@@ -5228,6 +5238,11 @@ impl Store {
             )));
         }
 
+        // A file older than v9 still carries `subscriptions` and
+        // `subscription_tombstones`; the v9 migration below renames the
+        // latter and drops the former. The tombstone table is therefore never
+        // created here: a fresh library gets it after the migrations, and an
+        // old one gets it by rename, so the two paths land on one schema.
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS proxy_configs (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5238,32 +5253,25 @@ impl Store {
                enabled INTEGER NOT NULL DEFAULT 0,
                bind_ip TEXT NOT NULL DEFAULT '127.0.0.1',
                port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-               subscription_id TEXT,
                identity_key TEXT,
                adoptable INTEGER NOT NULL DEFAULT 0,
                synced_params TEXT,
-                sort_order INTEGER NOT NULL DEFAULT 0
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                group_id TEXT,
+                owned INTEGER NOT NULL DEFAULT 0
              ) STRICT;
-             CREATE TABLE IF NOT EXISTS subscriptions (
+             CREATE TABLE IF NOT EXISTS groups (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
-               label TEXT NOT NULL,
-               url TEXT NOT NULL,
-               grp TEXT NOT NULL DEFAULT 'default',
+               name TEXT NOT NULL UNIQUE,
+               url TEXT,
                auto_refresh INTEGER NOT NULL DEFAULT 1,
                last_refresh_at INTEGER,
                last_error TEXT,
                failures TEXT NOT NULL DEFAULT '[]',
                interval_secs INTEGER NOT NULL DEFAULT 86400,
-                quota_used INTEGER,
-                quota_total INTEGER,
-                quota_expire INTEGER
-             ) STRICT;
-             CREATE TABLE IF NOT EXISTS subscription_tombstones (
-               subscription_id TEXT NOT NULL,
-               identity_key TEXT NOT NULL,
-               subscription_url TEXT,
-               rotation_core TEXT,
-               PRIMARY KEY (subscription_id, identity_key)
+               quota_used INTEGER,
+               quota_total INTEGER,
+               quota_expire INTEGER
              ) STRICT;
              CREATE TABLE IF NOT EXISTS health_snapshots (
                config_id TEXT PRIMARY KEY,
@@ -5308,11 +5316,13 @@ impl Store {
 
         self.ensure_column("proxy_configs", "preset_id", "TEXT")?;
 
-        for (column, ddl) in [("subscription_id", "TEXT"), ("identity_key", "TEXT")] {
+        for (column, ddl) in [
+            ("identity_key", "TEXT"),
+            ("group_id", "TEXT"),
+            ("owned", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
             self.ensure_column("proxy_configs", column, ddl)?;
         }
-
-        self.ensure_column("subscriptions", "failures", "TEXT NOT NULL DEFAULT '[]'")?;
 
         self.ensure_column("proxy_configs", "adoptable", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("proxy_configs", "synced_params", "TEXT")?;
@@ -5326,89 +5336,45 @@ impl Store {
                 .execute("UPDATE proxy_configs SET sort_order = id", [])?;
         }
 
-        self.ensure_column(
-            "subscriptions",
-            "interval_secs",
-            "INTEGER NOT NULL DEFAULT 86400",
-        )?;
         self.ensure_column("route_presets", "description", "TEXT")?;
         self.ensure_column("route_presets", "is_builtin", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("route_presets", "last_used_at", "INTEGER")?;
         self.ensure_column("route_presets", "locked", "INTEGER NOT NULL DEFAULT 0")?;
-        self.ensure_column("subscription_tombstones", "subscription_url", "TEXT")?;
-        self.ensure_column("subscription_tombstones", "rotation_core", "TEXT")?;
 
-        for (column, ddl) in [
-            ("quota_used", "INTEGER"),
-            ("quota_total", "INTEGER"),
-            ("quota_expire", "INTEGER"),
-        ] {
-            self.ensure_column("subscriptions", column, ddl)?;
+        // A fresh file carries `user_version` 0 without ever having held the
+        // pre-v9 tables, so the feed-era migrations key on the table, not
+        // the stamp: no `subscriptions` means there is nothing to migrate.
+        let pre_v9 = version < 9 && Self::table_exists(&self.conn, "subscriptions")?;
+        if pre_v9 {
+            // The v9 migration copies these columns into `groups`, so a file
+            // that stopped at an older schema gets them before the copy.
+            self.ensure_column("subscriptions", "failures", "TEXT NOT NULL DEFAULT '[]'")?;
+            self.ensure_column(
+                "subscriptions",
+                "interval_secs",
+                "INTEGER NOT NULL DEFAULT 86400",
+            )?;
+            for (column, ddl) in [
+                ("quota_used", "INTEGER"),
+                ("quota_total", "INTEGER"),
+                ("quota_expire", "INTEGER"),
+            ] {
+                self.ensure_column("subscriptions", column, ddl)?;
+            }
+            self.ensure_column("subscription_tombstones", "subscription_url", "TEXT")?;
+            self.ensure_column("subscription_tombstones", "rotation_core", "TEXT")?;
+            self.ensure_column("proxy_configs", "subscription_id", "TEXT")?;
         }
 
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_proxy_configs_enabled
                ON proxy_configs(enabled);
-             CREATE INDEX IF NOT EXISTS idx_proxy_configs_subscription
-               ON proxy_configs(subscription_id);
-             CREATE INDEX IF NOT EXISTS idx_proxy_configs_identity
-               ON proxy_configs(subscription_id, identity_key);
              CREATE INDEX IF NOT EXISTS idx_route_presets_name
                ON route_presets(name);
              CREATE INDEX IF NOT EXISTS idx_health_history_config_at
-               ON health_history(config_id, at);
-             CREATE INDEX IF NOT EXISTS idx_tombstones_url
-               ON subscription_tombstones(subscription_url, identity_key);
-             CREATE INDEX IF NOT EXISTS idx_tombstones_core
-               ON subscription_tombstones(subscription_url, rotation_core);",
+               ON health_history(config_id, at);",
         )?;
 
-        {
-            let rows: Vec<(String, String)> = {
-                let mut stmt = self.conn.prepare(
-                    "SELECT subscription_id, identity_key FROM subscription_tombstones
-                     WHERE subscription_url IS NULL",
-                )?;
-                let mapped =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                let mut out = Vec::new();
-                for row in mapped {
-                    out.push(row?);
-                }
-                out
-            };
-            for (sub_id, key) in rows {
-                let stored: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT url FROM subscriptions WHERE id = ?1",
-                        params![sub_id.parse::<i64>().unwrap_or(-1)],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let url = match stored {
-                    Some(stored) if crate::secret::is_sealed(&stored) => {
-                        // A URL sealed for another user/machine must not abort
-                        // schema setup: skip this tombstone's backfill (leave
-                        // subscription_url NULL) instead of failing the open.
-                        Self::unseal_or_fail(&stored).ok()
-                    }
-                    other => other,
-                };
-                if let Some(url) = url {
-                    let core = rotation_core_from_identity_key(&key);
-                    self.conn.execute(
-                        "UPDATE subscription_tombstones SET subscription_url = ?1, rotation_core = ?2
-                         WHERE subscription_id = ?3 AND identity_key = ?4",
-                        params![url, core, sub_id, key],
-                    )?;
-                }
-            }
-        }
-
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 3 {
             let tx = self.conn.transaction()?;
             for column in ["params", "synced_params"] {
@@ -5434,7 +5400,7 @@ impl Store {
             tx.commit()?;
         }
 
-        if version < 6 {
+        if pre_v9 && version < 6 {
             let tx = self.conn.transaction()?;
             let rows = {
                 let mut stmt = tx.prepare("SELECT id, url FROM subscriptions")?;
@@ -5480,21 +5446,44 @@ impl Store {
             self.remove_retired_engine_rows()?;
         }
 
+        if pre_v9 {
+            self.backfill_tombstone_urls()?;
+            if let Some(path) = self.db_path.clone() {
+                Self::backup_db_file(&path, now_unix())?;
+            }
+            self.migrate_v9_groups()?;
+        }
+
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS group_tombstones (
+               group_id TEXT NOT NULL,
+               identity_key TEXT NOT NULL,
+               rotation_core TEXT,
+               PRIMARY KEY (group_id, identity_key)
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS idx_proxy_configs_group
+               ON proxy_configs(group_id);
+             CREATE INDEX IF NOT EXISTS idx_proxy_configs_owned
+               ON proxy_configs(group_id, owned);
+             CREATE INDEX IF NOT EXISTS idx_tombstones
+               ON group_tombstones(group_id, identity_key);",
+        )?;
+
         for (table, column) in [
-            ("proxy_configs", "subscription_id"),
             ("proxy_configs", "identity_key"),
+            ("proxy_configs", "group_id"),
+            ("proxy_configs", "owned"),
             ("proxy_configs", "adoptable"),
             ("proxy_configs", "synced_params"),
             ("proxy_configs", "preset_id"),
             ("proxy_configs", "traffic_rx"),
             ("proxy_configs", "traffic_tx"),
-            ("subscriptions", "failures"),
-            ("subscriptions", "interval_secs"),
+            ("groups", "failures"),
+            ("groups", "interval_secs"),
             ("route_presets", "description"),
             ("route_presets", "is_builtin"),
             ("route_presets", "last_used_at"),
-            ("subscription_tombstones", "subscription_url"),
-            ("subscription_tombstones", "rotation_core"),
+            ("group_tombstones", "rotation_core"),
         ] {
             if !self.column_exists(table, column)? {
                 return Err(Self::schema_error(format!(
@@ -5522,10 +5511,220 @@ impl Store {
         Ok(())
     }
 
+    fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+        let mut stmt =
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
+        Ok(stmt.exists(params![table])?)
+    }
+
+    /// A tombstone written before v4 carries no url. Resolve it from the feed
+    /// it names while that feed table still exists; the v9 migration drops
+    /// the url column right after, so this only ever runs on a pre-v9 file.
+    fn backfill_tombstone_urls(&mut self) -> Result<(), StoreError> {
+        if !Self::table_exists(&self.conn, "subscription_tombstones")? {
+            return Ok(());
+        }
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT subscription_id, identity_key FROM subscription_tombstones
+                 WHERE subscription_url IS NULL",
+            )?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for (sub_id, key) in rows {
+            let stored: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT url FROM subscriptions WHERE id = ?1",
+                    params![sub_id.parse::<i64>().unwrap_or(-1)],
+                    |r| r.get(0),
+                )
+                .ok();
+            let url = match stored {
+                Some(stored) if crate::secret::is_sealed(&stored) => {
+                    // A URL sealed for another user/machine must not abort
+                    // schema setup: skip this tombstone's backfill instead
+                    // of failing the open.
+                    Self::unseal_or_fail(&stored).ok()
+                }
+                other => other,
+            };
+            let core = rotation_core_from_identity_key(&key);
+            self.conn.execute(
+                "UPDATE subscription_tombstones SET rotation_core = COALESCE(rotation_core, ?1)
+                  WHERE subscription_id = ?2 AND identity_key = ?3",
+                params![core, sub_id, key],
+            )?;
+            if let Some(url) = url {
+                self.conn.execute(
+                    "UPDATE subscription_tombstones SET subscription_url = ?1
+                      WHERE subscription_id = ?2 AND identity_key = ?3",
+                    params![url, sub_id, key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The v9 migration: a group becomes a record and a feed becomes a group
+    /// with a link. Before this, a config's `grp` was a free-text label and
+    /// its `subscription_id` named the feed that owned it, so one feed could
+    /// name any label and one label could hold several feeds' members. After
+    /// it, `groups` is the folder and `proxy_configs.group_id` points at it.
+    ///
+    /// Members follow the feed they already belong to, never the label: two
+    /// feeds that named one label become two groups, each taking its own. A
+    /// config with no feed stays in its label's group, made manual. Names are
+    /// unique, so nothing merges by accident: a second feed on one label
+    /// becomes ` (feed 2)`, and a manual label a feed already took becomes
+    /// ` (manual)`, ` (manual 2)`, ... `default` is not a group: it is the
+    /// reserved Ungrouped, and stays `group_id IS NULL`.
+    ///
+    /// One transaction; the library is backed up first when it is on disk.
+    fn migrate_v9_groups(&mut self) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_proxy_configs_subscription;
+             DROP INDEX IF EXISTS idx_proxy_configs_identity;
+             DROP INDEX IF EXISTS idx_tombstones_url;
+             DROP INDEX IF EXISTS idx_tombstones_core;",
+        )?;
+
+        // Every feed is a group under its own label, and takes the members
+        // that pointed at it. Ids travel as text, the spelling every store
+        // call reads and compares.
+        let mut taken: BTreeSet<String> = BTreeSet::new();
+        let feeds: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, label FROM subscriptions ORDER BY id")?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, label) in &feeds {
+            let name = Self::unused_group_name(&mut taken, label, "feed");
+            tx.execute(
+                "INSERT INTO groups (id, name, url, auto_refresh, last_refresh_at, last_error,
+                                     failures, interval_secs, quota_used, quota_total, quota_expire)
+                 SELECT id, ?2, url, auto_refresh, last_refresh_at, last_error,
+                        failures, interval_secs, quota_used, quota_total, quota_expire
+                   FROM subscriptions WHERE id = ?1",
+                params![id, name],
+            )?;
+        }
+        tx.execute_batch(
+            "UPDATE proxy_configs
+                SET group_id = CAST(subscription_id AS TEXT), owned = 1
+              WHERE subscription_id IS NOT NULL;
+             ALTER TABLE proxy_configs DROP COLUMN subscription_id;",
+        )?;
+
+        // Every label a config still sits in without a feed becomes a manual
+        // group under a name no feed took.
+        let labels: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT grp FROM proxy_configs
+                  WHERE group_id IS NULL AND grp <> 'default'
+                  ORDER BY grp",
+            )?;
+            let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for label in labels {
+            let name = Self::unused_group_name(&mut taken, &label, "manual");
+            tx.execute(
+                "INSERT INTO groups (name, url) VALUES (?1, NULL)",
+                params![name],
+            )?;
+            tx.execute(
+                "UPDATE proxy_configs
+                    SET group_id = CAST(last_insert_rowid() AS TEXT)
+                  WHERE group_id IS NULL AND grp = ?1",
+                params![label],
+            )?;
+        }
+        // The row's label is a copy of its group's name, kept in sync by
+        // every group op; the migration is one too.
+        tx.execute(
+            "UPDATE proxy_configs
+                SET grp = (SELECT name FROM groups WHERE CAST(groups.id AS TEXT) = proxy_configs.group_id)
+              WHERE group_id IS NOT NULL",
+            [],
+        )?;
+
+        if Self::table_exists(&tx, "subscription_tombstones")? {
+            tx.execute_batch(
+                "ALTER TABLE subscription_tombstones RENAME TO group_tombstones;
+                 ALTER TABLE group_tombstones RENAME COLUMN subscription_id TO group_id;
+                 ALTER TABLE group_tombstones DROP COLUMN subscription_url;",
+            )?;
+        }
+        tx.execute_batch("DROP TABLE IF EXISTS subscriptions;")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The first unused name for a new group: the bare label, then
+    /// ` (suffix)`, ` (suffix 2)`, ... A feed's own label is taken first, so
+    /// a later feed or a manual group on the same label gets the suffix.
+    fn unused_group_name(taken: &mut BTreeSet<String>, label: &str, suffix: &str) -> String {
+        let mut n = 1;
+        loop {
+            let name = match n {
+                1 => label.to_string(),
+                2 => format!("{label} ({suffix})"),
+                n => format!("{label} ({suffix} {n})"),
+            };
+            if taken.insert(name.clone()) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    /// The group a row filed under `label` belongs to. `default` is the
+    /// reserved Ungrouped (`None`); any other label names a group record,
+    /// made manual on first use so a label never exists without its record.
+    fn group_id_for_label(conn: &Connection, label: &str) -> Result<Option<String>, StoreError> {
+        let label = label.trim();
+        if label.is_empty() || label == DEFAULT_GROUP {
+            return Ok(None);
+        }
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT CAST(id AS TEXT) FROM groups WHERE name = ?1",
+                params![label],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(id) = existing {
+            return Ok(Some(id));
+        }
+        conn.execute(
+            "INSERT INTO groups (name, url) VALUES (?1, NULL)",
+            params![label],
+        )?;
+        Ok(Some(conn.last_insert_rowid().to_string()))
+    }
+
     /// The v8 migration: `custom-config` and `extra-core` rows held another
     /// engine's config, and no second engine ships any more, so they can
     /// never serve. They are deleted with their health rows in one
-    /// transaction. No tombstone: these rows never came from a subscription
+    /// transaction. No tombstone: these rows never came from a group
     /// rotation that could bring them back.
     fn remove_retired_engine_rows(&mut self) -> Result<(), StoreError> {
         let counts: (i64, i64) = self.conn.query_row(
@@ -5664,10 +5863,11 @@ impl Store {
         let mut ids: Vec<i64> = Vec::with_capacity(assigned.len());
         for item in &assigned {
             let sealed = Self::seal_or_fail(&item.params)?;
+            let group_id = Self::group_id_for_label(&tx, &item.group)?;
             tx.execute(
                 "INSERT INTO proxy_configs
-                   (name, protocol, params, grp, enabled, bind_ip, port)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                   (name, protocol, params, grp, enabled, bind_ip, port, group_id, owned)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, 0)",
                 params![
                     item.name,
                     item.protocol,
@@ -5675,6 +5875,7 @@ impl Store {
                     item.group,
                     item.bind_ip,
                     item.port as i64,
+                    group_id,
                 ],
             )?;
             let rowid = tx.last_insert_rowid();
@@ -5699,7 +5900,7 @@ impl Store {
     pub fn list(&self) -> Result<Vec<ProxyConfig>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, protocol, params, grp, enabled, bind_ip, port,
-              subscription_id, identity_key, preset_id
+              group_id, identity_key, preset_id, owned
              FROM proxy_configs ORDER BY sort_order, id",
         )?;
         let rows = stmt
@@ -5715,7 +5916,7 @@ impl Store {
         };
         let mut stmt = self.conn.prepare(
             "SELECT id, name, protocol, params, grp, enabled, bind_ip, port,
-              subscription_id, identity_key, preset_id
+              group_id, identity_key, preset_id, owned
              FROM proxy_configs WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![rowid], map_row)?;
@@ -5744,7 +5945,7 @@ impl Store {
         for id in ids {
             let mut per_stmt = self.conn.prepare(
                 "SELECT id, name, protocol, params, grp, enabled, bind_ip, port,
-                  subscription_id, identity_key, preset_id
+                  group_id, identity_key, preset_id, owned
                  FROM proxy_configs WHERE id = ?1",
             )?;
             match per_stmt.query_row(params![id], map_row) {
@@ -5769,7 +5970,7 @@ impl Store {
         let (rows, mut bad_synced) = self.without_unreadable_synced(rows);
         skipped.append(&mut bad_synced);
 
-        let (subs, bad_subs) = self.list_subscriptions_with_quarantine()?;
+        let (subs, bad_subs) = self.list_groups_with_quarantine()?;
         skipped.extend(bad_subs.into_iter().map(|q| q.id));
         skipped.sort();
         skipped.dedup();
@@ -5785,8 +5986,8 @@ impl Store {
 
     fn list_tombstones_raw(&self) -> Result<Vec<(String, String)>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT subscription_id, identity_key FROM subscription_tombstones
-             ORDER BY subscription_id, identity_key",
+            "SELECT group_id, identity_key FROM group_tombstones
+             ORDER BY group_id, identity_key",
         )?;
         let mapped = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -5803,11 +6004,12 @@ impl Store {
             .get(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         let merged = self.validate_patch(&current, &patch)?;
-        let identity_key = if current.subscription_id.is_some() {
+        let identity_key = if current.owned {
             Some(widened_identity(&merged.protocol, &merged.params))
         } else {
             current.identity_key.clone()
         };
+        let group_id = Self::group_id_for_label(&self.conn, &merged.group)?;
         let replaced: String = self.conn.query_row(
             "SELECT params FROM proxy_configs WHERE id = ?1",
             params![current.rowid()],
@@ -5830,8 +6032,9 @@ impl Store {
         self.conn.execute(
             "UPDATE proxy_configs
              SET name = ?1, protocol = ?2, params = ?3, grp = ?4, bind_ip = ?5, port = ?6,
-                 identity_key = ?7, adoptable = 0
-             WHERE id = ?8",
+                 identity_key = ?7, adoptable = 0, group_id = ?8,
+                 owned = CASE WHEN group_id IS ?8 THEN owned ELSE 0 END
+             WHERE id = ?9",
             params![
                 merged.name,
                 merged.protocol,
@@ -5840,6 +6043,7 @@ impl Store {
                 merged.bind_ip,
                 merged.port as i64,
                 identity_key,
+                group_id,
                 current.rowid(),
             ],
         )?;
@@ -5866,33 +6070,22 @@ impl Store {
             sealed_synced,
             protocol,
             identity_key,
-            subscription_id,
+            group_id,
+            owned,
         } = raw;
         let opened = crate::secret::Secret::open(&sealed_params).ok();
-        let owner_url: Option<String> = match &subscription_id {
-            Some(sub_id) => self
-                .get_subscription(sub_id)?
-                .map(|s| s.url.into_plaintext()),
-            None => None,
-        };
         let tx = self.conn.transaction()?;
         let removed = tx.execute("DELETE FROM proxy_configs WHERE id = ?1", params![rowid])?;
         if removed > 0 {
             if let Some(params) = opened {
                 let key = identity_key.unwrap_or_else(|| widened_identity(&protocol, &params));
-                if let Some(subscription_id) = subscription_id {
-                    // shortcut: the tombstone's url stays a plaintext column —
-                    // it is an equality key and DPAPI seals are not
-                    // deterministic, so matching would mean opening every row.
-                    // Upgrade when a sealed column plus a migration is worth the
-                    // cost, or when the url becomes a token-bearing secret.
+                if let Some(group_id) = owned.then_some(group_id).flatten() {
                     let core =
                         rotation_core_from_identity_key(&key).or_else(|| rotation_core(&params));
                     tx.execute(
-                        "INSERT OR IGNORE INTO subscription_tombstones
-                           (subscription_id, identity_key, subscription_url, rotation_core)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![subscription_id, key, owner_url, core],
+                        "INSERT OR IGNORE INTO group_tombstones (group_id, identity_key, rotation_core)
+                         VALUES (?1, ?2, ?3)",
+                        params![group_id, key, core],
                     )?;
                 }
             }
@@ -5923,22 +6116,38 @@ impl Store {
         Ok(removed > 0)
     }
 
-    pub fn group_counts(&self) -> Result<Vec<(String, usize)>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT grp, COUNT(*) FROM proxy_configs GROUP BY grp ORDER BY grp")?;
+    /// Every group record with its row count, oldest id first, then the
+    /// reserved Ungrouped bucket (`id ""`, named `default`) when it holds
+    /// rows. Empty groups are listed: a group is a record, not a label.
+    pub fn group_counts(&self) -> Result<Vec<(String, String, usize)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT CAST(id AS TEXT), name,
+                    (SELECT COUNT(*) FROM proxy_configs WHERE group_id = CAST(groups.id AS TEXT))
+             FROM groups ORDER BY id",
+        )?;
         let mapped = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as usize,
+            ))
         })?;
         let mut out = Vec::new();
         for row in mapped {
             out.push(row?);
         }
+        let ungrouped: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM proxy_configs WHERE group_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if ungrouped > 0 {
+            out.push((String::new(), DEFAULT_GROUP.to_string(), ungrouped as usize));
+        }
         Ok(out)
     }
 
-    pub fn rename_group(&mut self, old: &str, new: &str) -> Result<GroupRenameOutcome, StoreError> {
-        let old = normalized_group(old);
+    pub fn rename_group(&mut self, id: &str, new: &str) -> Result<GroupRenameOutcome, StoreError> {
         let new = normalized_group(new);
         if new.is_empty() {
             return Err(StoreError::Invalid(vec![FieldError::new(
@@ -5947,14 +6156,17 @@ impl Store {
             )]));
         }
         let tx = self.conn.transaction()?;
+        let Some(old) = Self::group_name_of_id(&tx, id)? else {
+            return Ok(GroupRenameOutcome::default());
+        };
+        Self::refuse_taken_group_name(&tx, &new, Some(id))?;
         let changed = tx.execute(
-            "UPDATE proxy_configs SET grp = ?1 WHERE grp = ?2",
-            params![new, old],
+            "UPDATE proxy_configs SET grp = ?1 WHERE group_id = ?2",
+            params![new, id],
         )?;
-
-        let moved_subs = tx.execute(
-            "UPDATE subscriptions SET grp = ?1 WHERE grp = ?2",
-            params![new, old],
+        tx.execute(
+            "UPDATE groups SET name = ?1 WHERE id = ?2",
+            params![new, id],
         )?;
 
         if old != new {
@@ -5975,13 +6187,16 @@ impl Store {
         tx.commit()?;
         Ok(GroupRenameOutcome {
             rows: changed,
-            subscriptions: moved_subs,
+            groups: 1,
         })
     }
 
-    pub fn move_to_group(&mut self, ids: &[String], group: &str) -> Result<usize, StoreError> {
-        let group = normalized_group(group);
-        if group.is_empty() {
+    /// Moves rows into the group `group_id` names, or into Ungrouped when it
+    /// is `DEFAULT_GROUP`. A moved row was not brought by the destination's
+    /// link, so it lands unowned there.
+    pub fn move_to_group(&mut self, ids: &[String], group_id: &str) -> Result<usize, StoreError> {
+        let group_id = normalized_group(group_id);
+        if group_id.is_empty() {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "group",
                 "Group name cannot be empty",
@@ -5991,57 +6206,143 @@ impl Store {
         if rowids.is_empty() {
             return Ok(0);
         }
+        let (target_id, target_name) = if group_id == DEFAULT_GROUP {
+            (None, DEFAULT_GROUP.to_string())
+        } else {
+            let Some(name) = Self::group_name_of_id(&self.conn, &group_id)? else {
+                return Err(StoreError::NotFound(group_id));
+            };
+            (Some(group_id), name)
+        };
         let placeholders: Vec<String> = rowids
             .iter()
             .enumerate()
-            .map(|(i, _)| format!("?{}", i + 2))
+            .map(|(i, _)| format!("?{}", i + 3))
             .collect();
         let sql = format!(
-            "UPDATE proxy_configs SET grp = ?1 WHERE id IN ({})",
+            "UPDATE proxy_configs
+                SET grp = ?1, group_id = ?2, owned = 0
+              WHERE id IN ({})",
             placeholders.join(", ")
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let changed = stmt.execute(rusqlite::params_from_iter(
-            std::iter::once(group.to_string()).chain(rowids.iter().map(|id| id.to_string())),
-        ))?;
+        let bind: Vec<Option<String>> = vec![Some(target_name), target_id]
+            .into_iter()
+            .chain(rowids.iter().map(|id| Some(id.to_string())))
+            .collect();
+        let changed = stmt.execute(rusqlite::params_from_iter(bind.iter()))?;
         Ok(changed)
     }
 
-    pub fn delete_group(&mut self, name: &str) -> Result<(), StoreError> {
-        let name = normalized_group(name);
-        let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM proxy_configs WHERE grp = ?1",
-            params![name],
+    /// Deletes the group record. Its rows are not lost: they land in
+    /// Ungrouped, unowned, and the tombstones it kept go with it.
+    pub fn delete_group(&mut self, id: &str) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let Some(name) = Self::group_name_of_id(&tx, id)? else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
+        // The product rule the confirm dialog says: a group holding rows or
+        // a link refuses, and the user moves them out first. Deleting would
+        // silently drop the link's tombstones, and a later refresh of a
+        // dropped row's source would bring it back under Ungrouped.
+        let rows: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM proxy_configs WHERE group_id = ?1",
+            params![id],
             |row| row.get(0),
         )?;
-        if remaining > 0 {
+        if rows > 0 {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "group",
-                format!("Group \"{name}\" still holds {remaining} row(s); move them first"),
+                format!("Group \"{name}\" still holds {rows} row(s); move them first"),
             )]));
         }
-        let subscriptions: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM subscriptions WHERE grp = ?1",
-            params![name],
+        let linked: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM groups WHERE id = ?1 AND url IS NOT NULL",
+            params![id],
             |row| row.get(0),
         )?;
-        if subscriptions > 0 {
+        if linked > 0 {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "group",
-                format!(
-                    "Group \"{name}\" still holds {subscriptions} subscription(s); remove or regroup them first"
-                ),
+                format!("Group \"{name}\" still holds a link; remove it first"),
+            )]));
+        }
+        tx.execute(
+            "DELETE FROM group_tombstones WHERE group_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn group_name_of_id(conn: &Connection, id: &str) -> Result<Option<String>, StoreError> {
+        let Ok(rowid) = id.parse::<i64>() else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare("SELECT name FROM groups WHERE id = ?1")?;
+        Ok(stmt.query_row(params![rowid], |row| row.get(0)).ok())
+    }
+
+    fn group_id_by_name(conn: &Connection, name: &str) -> Result<Option<String>, StoreError> {
+        let mut stmt = conn.prepare("SELECT CAST(id AS TEXT) FROM groups WHERE name = ?1")?;
+        Ok(stmt.query_row(params![name], |row| row.get(0)).ok())
+    }
+
+    /// The `WHERE` clause that scopes a by-name group op to its rows, and
+    /// its bound parameters. `default` is the reserved Ungrouped; a name no
+    /// record carries scopes nothing.
+    fn group_rows_scope(
+        conn: &Connection,
+        group: &str,
+    ) -> Result<(String, Vec<String>), StoreError> {
+        if group == DEFAULT_GROUP {
+            return Ok(("group_id IS NULL".to_string(), Vec::new()));
+        }
+        match Self::group_id_by_name(conn, group)? {
+            Some(id) => Ok(("group_id = ?1".to_string(), vec![id])),
+            None => Ok(("0".to_string(), Vec::new())),
+        }
+    }
+
+    fn refuse_taken_group_name(
+        conn: &Connection,
+        name: &str,
+        except_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if name == DEFAULT_GROUP {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "name",
+                "\"default\" is the reserved Ungrouped label, not a group",
+            )]));
+        }
+        let taken_by = Self::group_id_by_name(conn, name)?;
+        if taken_by.is_some() && taken_by.as_deref() != except_id {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "name",
+                "a group with this name already exists",
             )]));
         }
         Ok(())
     }
 
+    /// The rows of the group called `group`, by name. `default` is the
+    /// reserved Ungrouped, so it needs no record; a name no record carries
+    /// holds nothing.
     fn rows_in_group(&self, group: &str) -> Result<Vec<ProxyConfig>, StoreError> {
         let group = normalized_group(group);
+        let group_id = if group == DEFAULT_GROUP {
+            None
+        } else {
+            let Some(id) = Self::group_id_by_name(&self.conn, &group)? else {
+                return Ok(Vec::new());
+            };
+            Some(id)
+        };
         Ok(self
             .list()?
             .into_iter()
-            .filter(|row| row.group == group)
+            .filter(|row| row.group_id == group_id)
             .collect())
     }
 
@@ -6149,15 +6450,20 @@ impl Store {
 
     pub fn clear_tests_in_group(&mut self, group: &str) -> Result<usize, StoreError> {
         let group = normalized_group(group);
+        let (scope, scope_params) = Self::group_rows_scope(&self.conn, &group)?;
         let cleared = self.conn.execute(
-            "DELETE FROM health_snapshots WHERE config_id IN
-              (SELECT id FROM proxy_configs WHERE grp = ?1)",
-            params![group],
+            &format!(
+                "DELETE FROM health_snapshots WHERE config_id IN
+                  (SELECT id FROM proxy_configs WHERE {scope})"
+            ),
+            rusqlite::params_from_iter(scope_params.iter().map(String::as_str)),
         )?;
         self.conn.execute(
-            "DELETE FROM health_history WHERE config_id IN
-              (SELECT id FROM proxy_configs WHERE grp = ?1)",
-            params![group],
+            &format!(
+                "DELETE FROM health_history WHERE config_id IN
+                  (SELECT id FROM proxy_configs WHERE {scope})"
+            ),
+            rusqlite::params_from_iter(scope_params.iter().map(String::as_str)),
         )?;
         Ok(cleared)
     }
@@ -6259,7 +6565,7 @@ impl Store {
     pub fn find_orphaned_preset_rows(&self) -> Result<Vec<ProxyConfig>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, protocol, params, grp, enabled, bind_ip, port,
-              subscription_id, identity_key, preset_id
+              group_id, identity_key, preset_id, owned
              FROM proxy_configs
              WHERE preset_id IS NOT NULL
                AND preset_id NOT IN (SELECT id FROM route_presets)
@@ -6570,7 +6876,7 @@ impl Store {
     pub fn preset_attachments(&self, id: &str) -> Result<Vec<ProxyConfig>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, protocol, params, grp, enabled, bind_ip, port,
-              subscription_id, identity_key, preset_id
+              group_id, identity_key, preset_id, owned
              FROM proxy_configs WHERE preset_id = ?1 ORDER BY id",
         )?;
         let rows = stmt
@@ -6581,7 +6887,7 @@ impl Store {
 
     /// T-12: staged `.srs` rule-set catalog rows. The binary file is cache
     /// state under `data\rule-sets\` (never DPAPI-sealed — a compiled rule
-    /// catalog carries no credentials, like a subscription body); this table
+    /// catalog carries no credentials, like a group body); this table
     /// only tracks what was staged, from where, and when.
     pub fn list_rule_sets(&self) -> Result<Vec<RuleSetRow>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -6816,18 +7122,18 @@ impl Store {
         StoreError::Invalid(vec![FieldError::new("preset", error.to_string())])
     }
 
-    fn validated_subscription_label(raw: &str) -> Result<String, StoreError> {
+    fn validated_group_name(raw: &str) -> Result<String, StoreError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(StoreError::Invalid(vec![FieldError::new(
-                "label",
-                "label must not be empty",
+                "name",
+                "group name must not be empty",
             )]));
         }
         Ok(trimmed.to_string())
     }
 
-    fn validated_subscription_url(raw: &str) -> Result<String, StoreError> {
+    fn validated_group_url(raw: &str) -> Result<String, StoreError> {
         let trimmed = raw.trim();
         let after_scheme = if trimmed
             .get(..7)
@@ -6842,14 +7148,14 @@ impl Store {
         } else {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "url",
-                "subscription url must use http(s)",
+                "group url must use http(s)",
             )]));
         };
         let host = after_scheme.split(['/', '?']).next().unwrap_or("");
         if host.trim().is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "url",
-                "subscription url must use http(s)",
+                "group url must use http(s)",
             )]));
         }
 
@@ -6859,91 +7165,111 @@ impl Store {
         ) {
             return Err(StoreError::Invalid(vec![FieldError::new(
                 "url",
-                "subscription url must not target internal hosts",
+                "group url must not target internal hosts",
             )]));
         }
         Ok(trimmed.to_string())
     }
 
-    pub fn add_subscription(
+    /// Adds a group. `url` makes it a feed whose link refreshes the rows it
+    /// brings; `None` makes a manual group the user fills by hand.
+    pub fn add_group(
         &mut self,
-        label: &str,
-        url: &str,
-        group: &str,
+        name: &str,
+        url: Option<&str>,
         auto_refresh: bool,
-    ) -> Result<Subscription, StoreError> {
-        let label = Self::validated_subscription_label(label)?;
-        let url = Self::validated_subscription_url(url)?;
-        let group = defaulted(group, DEFAULT_GROUP);
-        let sealed_url = Self::seal_or_fail(&url)?;
+    ) -> Result<Group, StoreError> {
+        let name = Self::validated_group_name(name)?;
+        Self::refuse_taken_group_name(&self.conn, &name, None)?;
+        let sealed_url = match url {
+            Some(raw) => Some(Self::seal_or_fail(&Self::validated_group_url(raw)?)?),
+            None => None,
+        };
         self.conn.execute(
-            "INSERT INTO subscriptions (label, url, grp, auto_refresh)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![label, sealed_url, group, auto_refresh as i64],
+            "INSERT INTO groups (name, url, auto_refresh) VALUES (?1, ?2, ?3)",
+            params![name, sealed_url, auto_refresh as i64],
         )?;
         let id = self.conn.last_insert_rowid();
-        self.get_subscription(&id.to_string())?
+        self.get_group(&id.to_string())?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    pub fn update_subscription(
+    /// Edits a group's name and link. Dropping the link releases its members
+    /// (they stay in the group, unowned); setting or changing one does not,
+    /// so the next refresh replaces them under the new link.
+    pub fn update_group(
         &mut self,
         id: &str,
-        label: &str,
-        url: &str,
-        group: &str,
-    ) -> Result<Subscription, StoreError> {
+        name: &str,
+        url: Option<&str>,
+    ) -> Result<Group, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Err(StoreError::NotFound(id.to_string())),
         };
-        if self.get_subscription(id)?.is_none() {
+        if self.get_group(id)?.is_none() {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        let label = Self::validated_subscription_label(label)?;
-        let url = Self::validated_subscription_url(url)?;
-        let group = defaulted(group, DEFAULT_GROUP);
-        let replaced: String = self.conn.query_row(
-            "SELECT url FROM subscriptions WHERE id = ?1",
+        let name = Self::validated_group_name(name)?;
+        Self::refuse_taken_group_name(&self.conn, &name, Some(id))?;
+        let sealed_url = match url {
+            Some(raw) => Some(Self::seal_or_fail(&Self::validated_group_url(raw)?)?),
+            None => None,
+        };
+        let replaced: Option<String> = self.conn.query_row(
+            "SELECT url FROM groups WHERE id = ?1",
             params![rowid],
             |row| row.get(0),
         )?;
-        let sealed_url = Self::seal_or_fail(&url)?;
-        self.conn.execute(
-            "UPDATE subscriptions SET label = ?1, url = ?2, grp = ?3 WHERE id = ?4",
-            params![label, sealed_url, group, rowid],
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE groups SET name = ?1, url = ?2 WHERE id = ?3",
+            params![name, sealed_url, rowid],
         )?;
-        Self::forget_sealed(&replaced);
-        self.get_subscription(id)?
+        tx.execute(
+            "UPDATE proxy_configs SET grp = ?1 WHERE group_id = ?2",
+            params![name, id],
+        )?;
+        let forgotten = if url.is_none() {
+            Self::release_members(&tx, id)?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        if let Some(replaced) = replaced {
+            Self::forget_sealed(&replaced);
+        }
+        for sealed in forgotten {
+            Self::forget_sealed(&sealed);
+        }
+        self.get_group(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    pub fn find_subscription_by_url(&self, url: &str) -> Result<Option<Subscription>, StoreError> {
+    pub fn find_group_by_url(&self, url: &str) -> Result<Option<Group>, StoreError> {
         let trimmed = url.trim();
-        for sub in self.list_subscriptions()? {
-            if sub.url == trimmed {
-                return Ok(Some(sub));
+        for group in self.list_groups()? {
+            if group.url.as_ref().is_some_and(|url| url == trimmed) {
+                return Ok(Some(group));
             }
         }
         Ok(None)
     }
 
-    pub fn list_subscriptions(&self) -> Result<Vec<Subscription>, StoreError> {
-        let (good, _) = self.list_subscriptions_with_quarantine()?;
+    pub fn list_groups(&self) -> Result<Vec<Group>, StoreError> {
+        let (good, _) = self.list_groups_with_quarantine()?;
         Ok(good)
     }
 
     /// The tolerant list: one row whose URL cannot be unsealed must not take
-    /// the whole subscription list down. `list_subscriptions` returns the
+    /// the whole group list down. `list_groups` returns the
     /// readable rows; this names the skipped ones so the UI and export can
     /// still surface the diagnosis.
-    pub fn list_subscriptions_with_quarantine(
+    pub fn list_groups_with_quarantine(
         &self,
-    ) -> Result<(Vec<Subscription>, Vec<QuarantinedRow>), StoreError> {
+    ) -> Result<(Vec<Group>, Vec<QuarantinedRow>), StoreError> {
         let ids: Vec<i64> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM subscriptions ORDER BY id")?;
+            let mut stmt = self.conn.prepare("SELECT id FROM groups ORDER BY id")?;
             let mapped = stmt.query_map([], |row| row.get::<_, i64>(0))?;
             let mut out = Vec::new();
             for row in mapped {
@@ -6955,83 +7281,83 @@ impl Store {
         let mut quarantined = Vec::new();
         for id in ids {
             let mut per_stmt = self.conn.prepare(
-                "SELECT id, label, url, grp, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
+                "SELECT id, name, url, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
                          quota_used, quota_total, quota_expire
-                 FROM subscriptions WHERE id = ?1",
+                 FROM groups WHERE id = ?1",
             )?;
-            match per_stmt.query_row(params![id], map_subscription_row) {
+            match per_stmt.query_row(params![id], map_group_row) {
                 Ok(row) => good.push(row),
                 Err(error) => quarantined.push(QuarantinedRow {
                     id: id.to_string(),
-                    cause: format!("subscription {id} unreadable ({error}); remove or re-add it"),
+                    cause: format!("group {id} unreadable ({error}); remove or re-add it"),
                 }),
             }
         }
         Ok((good, quarantined))
     }
 
-    pub fn get_subscription(&self, id: &str) -> Result<Option<Subscription>, StoreError> {
+    pub fn get_group(&self, id: &str) -> Result<Option<Group>, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Ok(None),
         };
         let mut stmt = self.conn.prepare(
-            "SELECT id, label, url, grp, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
+            "SELECT id, name, url, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
                      quota_used, quota_total, quota_expire
-             FROM subscriptions WHERE id = ?1",
+             FROM groups WHERE id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![rowid], map_subscription_row)?;
+        let mut rows = stmt.query_map(params![rowid], map_group_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
         }
     }
 
-    pub fn set_subscription_interval(
+    pub fn set_group_interval(
         &mut self,
         id: &str,
         interval_secs: i64,
-    ) -> Result<Subscription, StoreError> {
+    ) -> Result<Group, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Err(StoreError::NotFound(id.to_string())),
         };
         let changed = self.conn.execute(
-            "UPDATE subscriptions SET interval_secs = ?1 WHERE id = ?2",
+            "UPDATE groups SET interval_secs = ?1 WHERE id = ?2",
             params![interval_secs, rowid],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        self.get_subscription(id)?
+        self.get_group(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    pub fn set_subscription_auto_refresh(
+    pub fn set_group_auto_refresh(
         &mut self,
         id: &str,
         auto_refresh: bool,
-    ) -> Result<Subscription, StoreError> {
+    ) -> Result<Group, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Err(StoreError::NotFound(id.to_string())),
         };
         let changed = self.conn.execute(
-            "UPDATE subscriptions SET auto_refresh = ?1 WHERE id = ?2",
+            "UPDATE groups SET auto_refresh = ?1 WHERE id = ?2",
             params![auto_refresh as i64, rowid],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        self.get_subscription(id)?
+        self.get_group(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    pub fn set_subscription_quota(
+    pub fn set_group_quota(
         &mut self,
         id: &str,
         quota: Option<SubscriptionQuota>,
-    ) -> Result<Subscription, StoreError> {
+    ) -> Result<Group, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Err(StoreError::NotFound(id.to_string())),
@@ -7041,110 +7367,108 @@ impl Store {
             None => (None, None, None),
         };
         let changed = self.conn.execute(
-            "UPDATE subscriptions SET quota_used = ?1, quota_total = ?2, quota_expire = ?3
+            "UPDATE groups SET quota_used = ?1, quota_total = ?2, quota_expire = ?3
              WHERE id = ?4",
             params![used, total, expire, rowid],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        self.get_subscription(id)?
+        self.get_group(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
-    pub fn remove_subscription(&mut self, id: &str) -> Result<bool, StoreError> {
-        let rowid: i64 = match id.parse() {
-            Ok(rowid) => rowid,
-            Err(_) => return Ok(false),
-        };
-        // A corrupt URL must not keep its row undeletable: existence is a
-        // count, never an unseal of the row this call is about to drop.
-        let exists: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM subscriptions WHERE id = ?1",
-            params![rowid],
-            |row| row.get(0),
-        )?;
-        if exists == 0 {
-            return Ok(false);
-        }
-        // The url is read raw, never unsealed: this call drops it, so a value
-        // this system cannot open must not stop the removal.
-        let sealed_url: String = self.conn.query_row(
-            "SELECT url FROM subscriptions WHERE id = ?1",
-            params![rowid],
-            |row| row.get(0),
-        )?;
+    /// Marks every owned member of `group_id` as released: unowned, adoptable
+    /// again, its sync baseline gone. Returns the sealed baselines the caller
+    /// forgets once its transaction commits.
+    fn release_members(conn: &Connection, group_id: &str) -> Result<Vec<String>, StoreError> {
+        // The params column travels with the member: release keeps the
+        // row as adoptable, and refresh's add/update/adopt paths write
+        // ONE sealed reference into both params and synced_params. A
+        // released row's synced entry is therefore often its params
+        // entry too, and forgetting it here would leave params naming
+        // an entry no keystore holds - invisible on Windows, where the
+        // dpapi1 blob lives in the row and forget is a no-op, and a
+        // data-loss bug on keyring platforms. A synced value is only
+        // forgettable when the row's own params column does not name it.
         let member_synced: Vec<(String, Option<String>)> = {
-            // The params column travels with the member: release keeps the
-            // row as adoptable, and refresh's add/update/adopt paths write
-            // ONE sealed reference into both params and synced_params. A
-            // released row's synced entry is therefore often its params
-            // entry too, and forgetting it here would leave params naming
-            // an entry no keystore holds - invisible on Windows, where the
-            // dpapi1 blob lives in the row and forget is a no-op, and a
-            // data-loss bug on keyring platforms. A synced value is only
-            // forgettable when the row's own params column does not name it.
-            let mut stmt = self.conn.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT synced_params, params FROM proxy_configs
-                 WHERE subscription_id = ?1 AND synced_params IS NOT NULL",
+                  WHERE group_id = ?1 AND owned = 1 AND synced_params IS NOT NULL",
             )?;
-            let listed = stmt.query_map(params![id], |row| {
+            let listed = stmt.query_map(params![group_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })?;
             listed.collect::<Result<Vec<_>, _>>()?
         };
-        let tx = self.conn.transaction()?;
-        tx.execute(
+        conn.execute(
             "UPDATE proxy_configs
-             SET subscription_id = NULL, identity_key = NULL,
-                 synced_params = NULL, adoptable = 1
-             WHERE subscription_id = ?1",
-            params![id],
+              SET owned = 0, identity_key = NULL, synced_params = NULL, adoptable = 1
+              WHERE group_id = ?1 AND owned = 1",
+            params![group_id],
         )?;
-
-        let removed = tx.execute("DELETE FROM subscriptions WHERE id = ?1", params![rowid])?;
-        tx.commit()?;
-        if removed > 0 {
-            Self::forget_sealed(&sealed_url);
-            for (synced, params) in member_synced {
-                if Some(&synced) != params.as_ref() {
-                    Self::forget_sealed(&synced);
-                }
-            }
-        }
-        Ok(removed > 0)
+        Ok(member_synced
+            .into_iter()
+            .filter(|(synced, params)| Some(synced.as_str()) != params.as_deref())
+            .map(|(synced, _)| synced)
+            .collect())
     }
 
-    pub fn record_subscription_error(
-        &mut self,
-        id: &str,
-        error: &str,
-    ) -> Result<Subscription, StoreError> {
+    /// Drops a group's link. The group stays, its members stay in it as
+    /// released rows, and its tombstones stay so a relink does not bring
+    /// back what the user deleted. `false` when the group has no link.
+    pub fn remove_group_link(&mut self, id: &str) -> Result<bool, StoreError> {
+        let rowid: i64 = match id.parse() {
+            Ok(rowid) => rowid,
+            Err(_) => return Ok(false),
+        };
+        // The url is read raw, never unsealed: this call drops it, so a value
+        // this system cannot open must not stop the removal.
+        let sealed_url: Option<String> = self.conn.query_row(
+            "SELECT url FROM groups WHERE id = ?1",
+            params![rowid],
+            |row| row.get(0),
+        )?;
+        let Some(sealed_url) = sealed_url else {
+            return Ok(false);
+        };
+        let tx = self.conn.transaction()?;
+        let forgotten = Self::release_members(&tx, id)?;
+        tx.execute("UPDATE groups SET url = NULL WHERE id = ?1", params![rowid])?;
+        tx.commit()?;
+        Self::forget_sealed(&sealed_url);
+        for sealed in forgotten {
+            Self::forget_sealed(&sealed);
+        }
+        Ok(true)
+    }
+
+    pub fn record_group_error(&mut self, id: &str, error: &str) -> Result<Group, StoreError> {
         let rowid: i64 = match id.parse() {
             Ok(rowid) => rowid,
             Err(_) => return Err(StoreError::NotFound(id.to_string())),
         };
         let changed = self.conn.execute(
-            "UPDATE subscriptions SET last_error = ?1 WHERE id = ?2",
+            "UPDATE groups SET last_error = ?1 WHERE id = ?2",
             params![error, rowid],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        self.get_subscription(id)?
+        self.get_group(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn refresh_with_bytes(
         &mut self,
-        sub_id: &str,
+        group_id: &str,
         body: &[u8],
         now: i64,
     ) -> Result<RefreshOutcome, StoreError> {
         if body.len() > SUBSCRIPTION_MAX_BYTES {
             let reason = "subscription body too large".to_string();
-            self.record_subscription_error(sub_id, &reason)?;
+            self.record_group_error(group_id, &reason)?;
             return Ok(RefreshOutcome {
                 error: Some(reason),
                 ..Default::default()
@@ -7154,46 +7478,55 @@ impl Store {
             Ok(text) => text,
             Err(_) => {
                 let reason = "subscription body is not UTF-8".to_string();
-                self.record_subscription_error(sub_id, &reason)?;
+                self.record_group_error(group_id, &reason)?;
                 return Ok(RefreshOutcome {
                     error: Some(reason),
                     ..Default::default()
                 });
             }
         };
-        self.refresh_with_body(sub_id, text, now)
+        self.refresh_with_body(group_id, text, now)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn refresh_with_body(
         &mut self,
-        sub_id: &str,
+        group_id: &str,
         body: &str,
         now: i64,
     ) -> Result<RefreshOutcome, StoreError> {
-        self.refresh_with_body_running(sub_id, body, now, &HashSet::new())
+        self.refresh_with_body_running(group_id, body, now, &HashSet::new())
     }
 
+    /// Reconciles a feed group's owned members with `body`. Only rows the
+    /// link brought are replaced, updated or removed; rows added beside them
+    /// are never touched. A group without a link has nothing to refresh.
     pub fn refresh_with_body_running(
         &mut self,
-        sub_id: &str,
+        group_id: &str,
         body: &str,
         now: i64,
         running: &HashSet<String>,
     ) -> Result<RefreshOutcome, StoreError> {
         use crate::import::{import_subscription_body, ImportedConfig};
-        let subscription = self
-            .get_subscription(sub_id)?
-            .ok_or_else(|| StoreError::NotFound(sub_id.to_string()))?;
+        let group = self
+            .get_group(group_id)?
+            .ok_or_else(|| StoreError::NotFound(group_id.to_string()))?;
+        if group.url.is_none() {
+            return Err(StoreError::Invalid(vec![FieldError::new(
+                "group",
+                format!("group \"{}\" has no link to refresh", group.name),
+            )]));
+        }
         let batch = import_subscription_body(body);
         if batch.configs.is_empty() && (!batch.failures.is_empty() || body.trim().is_empty()) {
             let reason = batch
                 .failures
                 .first()
                 .map(|failure| failure.reason.clone())
-                .unwrap_or_else(|| "empty subscription body".to_string());
-            self.record_subscription_error(sub_id, &reason)?;
-            self.save_subscription_failures(sub_id, &batch.failures)?;
+                .unwrap_or_else(|| "empty group body".to_string());
+            self.record_group_error(group_id, &reason)?;
+            self.save_group_failures(group_id, &batch.failures)?;
             return Ok(RefreshOutcome {
                 failures: batch.failures,
                 error: Some(reason),
@@ -7223,13 +7556,12 @@ impl Store {
         let mut tomb_cores_by_url: HashSet<String> = HashSet::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT identity_key, rotation_core FROM subscription_tombstones
-                 WHERE subscription_id = ?1 OR subscription_url = ?2",
+                "SELECT identity_key, rotation_core FROM group_tombstones
+                 WHERE group_id = ?1",
             )?;
-            let entries = stmt
-                .query_map(params![subscription.id, subscription.url.expose()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                })?;
+            let entries = stmt.query_map(params![group.id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
             for entry in entries {
                 let (key, core) = entry?;
                 tombstones.insert(key.clone());
@@ -7254,9 +7586,9 @@ impl Store {
         let mut synced: HashMap<String, Option<String>> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, synced_params FROM proxy_configs WHERE subscription_id = ?1",
+                "SELECT id, synced_params FROM proxy_configs WHERE group_id = ?1 AND owned = 1",
             )?;
-            let pairs = stmt.query_map(params![subscription.id], |row| {
+            let pairs = stmt.query_map(params![group.id], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
             })?;
             for pair in pairs {
@@ -7279,7 +7611,7 @@ impl Store {
             .map(|row| RowView {
                 stored: row.identity_key.clone(),
                 fresh: widened_identity(&row.protocol, &row.params),
-                owned: row.subscription_id.as_deref() == Some(subscription.id.as_str()),
+                owned: row.owned && row.group_id.as_deref() == Some(group.id.as_str()),
                 row,
             })
             .collect();
@@ -7366,7 +7698,7 @@ impl Store {
                     None => {
                         if view.row.protocol != config.protocol
                             || view.row.params != config.params
-                            || view.row.group != subscription.group
+                            || view.row.group != group.name
                         {
                             ops.push(Op::UpstreamUpdate {
                                 id: view.row.id.clone(),
@@ -7381,7 +7713,7 @@ impl Store {
                     Some(base) => {
                         let upstream_changed = config.params != base;
                         let user_changed = view.row.params != base;
-                        let follow_group = view.row.group != subscription.group;
+                        let follow_group = view.row.group != group.name;
                         if view.row.protocol != config.protocol
                             || (upstream_changed && !user_changed)
                         {
@@ -7572,16 +7904,16 @@ impl Store {
                     tx.execute(
                         "INSERT INTO proxy_configs
                            (name, protocol, params, grp, enabled, bind_ip, port,
-                            subscription_id, identity_key, synced_params, adoptable)
-                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, 0)",
+                            group_id, owned, identity_key, synced_params, adoptable)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, 1, ?8, ?9, 0)",
                         params![
                             config.name,
                             config.protocol,
                             sealed,
-                            subscription.group,
+                            group.name,
                             DEFAULT_BIND,
                             port as i64,
-                            subscription.id,
+                            group.id,
                             key,
                             sealed,
                         ],
@@ -7604,7 +7936,7 @@ impl Store {
                          SET protocol = ?1, params = ?2, grp = ?3,
                              identity_key = ?4, synced_params = ?5
                          WHERE id = ?6",
-                        params![protocol, sealed, subscription.group, key, sealed, rowid],
+                        params![protocol, sealed, group.name, key, sealed, rowid],
                     )?;
                 }
                 Op::GroupFollow { id } => {
@@ -7613,7 +7945,7 @@ impl Store {
                     })?;
                     tx.execute(
                         "UPDATE proxy_configs SET grp = ?1 WHERE id = ?2",
-                        params![subscription.group, rowid],
+                        params![group.name, rowid],
                     )?;
                 }
                 Op::Adopt { id, key, params } => {
@@ -7625,18 +7957,11 @@ impl Store {
                     let sealed = Self::seal_or_fail(&params)?;
                     tx.execute(
                         "UPDATE proxy_configs
-                         SET subscription_id = ?1, identity_key = ?2,
+                         SET group_id = ?1, owned = 1, identity_key = ?2,
                              synced_params = ?3, params = ?4, grp = ?5,
                              adoptable = 0
                          WHERE id = ?6",
-                        params![
-                            subscription.id,
-                            key,
-                            sealed,
-                            sealed,
-                            subscription.group,
-                            rowid
-                        ],
+                        params![group.id, key, sealed, sealed, group.name, rowid],
                     )?;
                 }
                 Op::Delete { id } => {
@@ -7662,9 +7987,9 @@ impl Store {
             let mut key_to_id: HashMap<String, String> = HashMap::new();
             {
                 let mut stmt = tx.prepare(
-                    "SELECT id, identity_key FROM proxy_configs WHERE subscription_id = ?1",
+                    "SELECT id, identity_key FROM proxy_configs WHERE group_id = ?1 AND owned = 1",
                 )?;
-                let entries = stmt.query_map(params![subscription.id], |row| {
+                let entries = stmt.query_map(params![group.id], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
                 })?;
                 for entry in entries {
@@ -7711,11 +8036,12 @@ impl Store {
             }
         }
         {
-            let rowid: i64 = subscription.id.parse().map_err(|_| {
-                StoreError::Invalid(vec![FieldError::new("id", "bad subscription id")])
-            })?;
+            let rowid: i64 = group
+                .id
+                .parse()
+                .map_err(|_| StoreError::Invalid(vec![FieldError::new("id", "bad group id")]))?;
             tx.execute(
-                "UPDATE subscriptions SET last_refresh_at = ?1, last_error = NULL, failures = ?2
+                "UPDATE groups SET last_refresh_at = ?1, last_error = NULL, failures = ?2
                  WHERE id = ?3",
                 params![now, encode_failures(&outcome.failures), rowid],
             )?;
@@ -7727,16 +8053,16 @@ impl Store {
         Ok(outcome)
     }
 
-    pub fn save_subscription_failures(
+    pub fn save_group_failures(
         &mut self,
         id: &str,
         failures: &[crate::import::ImportFailure],
     ) -> Result<(), StoreError> {
         let rowid: i64 = id
             .parse()
-            .map_err(|_| StoreError::Invalid(vec![FieldError::new("id", "bad subscription id")]))?;
+            .map_err(|_| StoreError::Invalid(vec![FieldError::new("id", "bad group id")]))?;
         self.conn.execute(
-            "UPDATE subscriptions SET failures = ?1 WHERE id = ?2",
+            "UPDATE groups SET failures = ?1 WHERE id = ?2",
             params![encode_failures(failures), rowid],
         )?;
         Ok(())
@@ -7962,16 +8288,15 @@ impl Store {
 
         {
             let mut stmt = self.conn.prepare(
-                "SELECT subscription_id, identity_key, subscription_url, rotation_core
-                 FROM subscription_tombstones ORDER BY subscription_id, identity_key",
+                "SELECT group_id, identity_key, rotation_core
+                 FROM group_tombstones ORDER BY group_id, identity_key",
             )?;
             let enriched: Vec<serde_json::Value> = stmt
                 .query_map([], |row| {
                     Ok(serde_json::json!({
-                        "subscription_id": row.get::<_, String>(0)?,
+                        "group_id": row.get::<_, String>(0)?,
                         "identity_key": row.get::<_, String>(1)?,
-                        "subscription_url": row.get::<_, Option<String>>(2)?,
-                        "rotation_core": row.get::<_, Option<String>>(3)?,
+                        "rotation_core": row.get::<_, Option<String>>(2)?,
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -8057,10 +8382,18 @@ impl Store {
             .get("library")
             .and_then(|v| v.as_array())
             .ok_or_else(|| invalid("missing library section".to_string()))?;
-        let subs = obj
-            .get("subscriptions")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| invalid("missing subscriptions section".to_string()))?;
+        // A v2 export carries `groups`; a v1 one carries `subscriptions`,
+        // split onto groups below by the rule the v9 migration applies on disk.
+        let (group_entries, legacy_v1) = match (
+            obj.get("groups").and_then(|v| v.as_array()),
+            obj.get("subscriptions").and_then(|v| v.as_array()),
+        ) {
+            (Some(groups), _) => (groups, false),
+            (None, Some(subs)) => (subs, true),
+            (None, None) => {
+                return Err(invalid("missing groups section".to_string()));
+            }
+        };
         let empty_section: Vec<serde_json::Value> = Vec::new();
         let tombs = obj
             .get("tombstones")
@@ -8088,7 +8421,10 @@ impl Store {
             enabled: bool,
             bind_ip: String,
             port: i64,
-            subscription_id: Option<String>,
+            /// The v1 `subscription_id`, kept until the groups are split.
+            legacy_feed: Option<String>,
+            group_id: Option<String>,
+            owned: bool,
             identity_key: Option<String>,
             synced_params: Option<String>,
             adoptable: bool,
@@ -8158,7 +8494,12 @@ impl Store {
                     .unwrap_or(false),
                 bind_ip,
                 port,
-                subscription_id: get_str(entry, "subscription_id"),
+                legacy_feed: get_str(entry, "subscription_id"),
+                group_id: get_str(entry, "group_id"),
+                owned: entry
+                    .get("owned")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
                 identity_key: get_str(entry, "identity_key"),
                 synced_params: get_str(entry, "synced_params"),
                 adoptable: entry
@@ -8184,11 +8525,10 @@ impl Store {
                 }
             }
         }
-        struct SubRow {
+        struct GroupRow {
             id: i64,
-            label: String,
-            url: String,
-            group: String,
+            name: String,
+            url: Option<String>,
             auto_refresh: bool,
             last_refresh_at: Option<i64>,
             last_error: Option<String>,
@@ -8198,9 +8538,13 @@ impl Store {
             quota_total: Option<i64>,
             quota_expire: Option<i64>,
         }
-        let mut sub_rows: Vec<SubRow> = Vec::with_capacity(subs.len());
-        for (index, entry) in subs.iter().enumerate() {
-            let what = format!("subscriptions[{index}]");
+        let mut group_rows: Vec<GroupRow> = Vec::with_capacity(group_entries.len());
+        for (index, entry) in group_entries.iter().enumerate() {
+            let what = if legacy_v1 {
+                format!("subscriptions[{index}]")
+            } else {
+                format!("groups[{index}]")
+            };
             let id: i64 = entry
                 .get("id")
                 .and_then(|v| v.as_str().and_then(|s| s.parse().ok()))
@@ -8216,11 +8560,14 @@ impl Store {
             if serde_json::from_str::<serde_json::Value>(&failures).is_err() {
                 return Err(invalid(format!("{what} has corrupt failures")));
             }
-            sub_rows.push(SubRow {
+            group_rows.push(GroupRow {
                 id,
-                label: get_str(entry, "label").unwrap_or_default(),
-                url: get_str(entry, "url").unwrap_or_default(),
-                group: get_str(entry, "group").unwrap_or_else(|| "default".to_string()),
+                name: if legacy_v1 {
+                    get_str(entry, "label").unwrap_or_default()
+                } else {
+                    get_str(entry, "name").unwrap_or_default()
+                },
+                url: get_str(entry, "url"),
                 auto_refresh: entry
                     .get("auto_refresh")
                     .and_then(serde_json::Value::as_bool)
@@ -8242,35 +8589,81 @@ impl Store {
                     .and_then(serde_json::Value::as_i64),
             });
         }
+        if legacy_v1 {
+            // Feeds first, each a group under its own label; a row the feed
+            // owns follows it. A row with no feed stays in its label's group,
+            // made manual under a name no feed took. `default` is Ungrouped.
+            let mut taken: BTreeSet<String> = BTreeSet::new();
+            let mut feed_ids: Vec<(String, String)> = Vec::new();
+            for feed in &mut group_rows {
+                feed.name = Self::unused_group_name(&mut taken, &feed.name, "feed");
+                feed_ids.push((feed.id.to_string(), feed.name.clone()));
+            }
+            let mut manual_labels: BTreeSet<String> = BTreeSet::new();
+            for row in &mut rows {
+                let feed = row
+                    .legacy_feed
+                    .as_deref()
+                    .and_then(|id| feed_ids.iter().find(|(fid, _)| fid == id));
+                match feed {
+                    Some((id, _)) => {
+                        row.group_id = Some(id.clone());
+                        row.owned = true;
+                    }
+                    None if row.group != DEFAULT_GROUP => {
+                        row.owned = false;
+                        manual_labels.insert(row.group.clone());
+                    }
+                    None => {
+                        row.group_id = None;
+                        row.owned = false;
+                    }
+                }
+            }
+            let next_id = group_rows.last().map(|g| g.id).unwrap_or(0) + 1;
+            for (offset, label) in manual_labels.into_iter().enumerate() {
+                let name = Self::unused_group_name(&mut taken, &label, "manual");
+                let id = (next_id + offset as i64).to_string();
+                for row in &mut rows {
+                    if row.group_id.is_none() && row.group == label {
+                        row.group_id = Some(id.clone());
+                    }
+                }
+                group_rows.push(GroupRow {
+                    id: next_id + offset as i64,
+                    name,
+                    url: None,
+                    auto_refresh: true,
+                    last_refresh_at: None,
+                    last_error: None,
+                    failures: "[]".to_string(),
+                    interval_secs: DEFAULT_AUTO_REFRESH_SECS,
+                    quota_used: None,
+                    quota_total: None,
+                    quota_expire: None,
+                });
+            }
+        }
         struct TombRow {
-            subscription_id: String,
+            group_id: String,
             identity_key: String,
-            subscription_url: Option<String>,
             rotation_core: Option<String>,
         }
         let mut tomb_rows: Vec<TombRow> = Vec::new();
         for (index, entry) in tombs.iter().enumerate() {
             let what = format!("tombstones[{index}]");
-            match (
-                get_str(entry, "subscription_id"),
-                get_str(entry, "identity_key"),
-            ) {
-                (Some(subscription_id), Some(identity_key)) => {
-                    let subscription_url = get_str(entry, "subscription_url");
+            let group_id = get_str(entry, "group_id").or_else(|| get_str(entry, "subscription_id"));
+            match (group_id, get_str(entry, "identity_key")) {
+                (Some(group_id), Some(identity_key)) => {
                     let rotation_core = get_str(entry, "rotation_core")
                         .or_else(|| rotation_core_from_identity_key(&identity_key));
                     tomb_rows.push(TombRow {
-                        subscription_id,
+                        group_id,
                         identity_key,
-                        subscription_url,
                         rotation_core,
                     });
                 }
-                _ => {
-                    return Err(invalid(format!(
-                        "{what} needs subscription_id + identity_key"
-                    )))
-                }
+                _ => return Err(invalid(format!("{what} needs group_id + identity_key"))),
             }
         }
         struct PresetRow {
@@ -8396,20 +8789,24 @@ impl Store {
             sealed_rows.push((row, sealed_params, sealed_synced));
         }
 
-        let mut sealed_sub_urls: Vec<String> = Vec::with_capacity(sub_rows.len());
-        for sub in &sub_rows {
-            if crate::secret::is_sealed(&sub.url) {
-                Self::unseal_or_fail(&sub.url).map_err(|error| {
-                    let what = if sub.label.trim().is_empty() {
-                        format!("subscription {}", sub.id)
+        let mut sealed_group_urls: Vec<Option<String>> = Vec::with_capacity(group_rows.len());
+        for group in &group_rows {
+            let Some(url) = group.url.as_deref() else {
+                sealed_group_urls.push(None);
+                continue;
+            };
+            if crate::secret::is_sealed(url) {
+                Self::unseal_or_fail(url).map_err(|error| {
+                    let what = if group.name.trim().is_empty() {
+                        format!("group {}", group.id)
                     } else {
-                        format!("subscription \"{}\"", sub.label)
+                        format!("group \"{}\"", group.name)
                     };
                     invalid(format!("{what} has an unsealable url ({error})"))
                 })?;
-                sealed_sub_urls.push(sub.url.clone());
+                sealed_group_urls.push(Some(url.to_string()));
             } else {
-                sealed_sub_urls.push(Self::seal_or_fail(&sub.url)?);
+                sealed_group_urls.push(Some(Self::seal_or_fail(url)?));
             }
         }
         let tx = self.conn.transaction()?;
@@ -8418,7 +8815,7 @@ impl Store {
             for sql in [
                 "SELECT params FROM proxy_configs WHERE params IS NOT NULL",
                 "SELECT synced_params FROM proxy_configs WHERE synced_params IS NOT NULL",
-                "SELECT url FROM subscriptions",
+                "SELECT url FROM groups WHERE url IS NOT NULL",
             ] {
                 let mut stmt = tx.prepare(sql)?;
                 let listed = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -8430,8 +8827,8 @@ impl Store {
         };
 
         tx.execute("DELETE FROM proxy_configs", [])?;
-        tx.execute("DELETE FROM subscriptions", [])?;
-        tx.execute("DELETE FROM subscription_tombstones", [])?;
+        tx.execute("DELETE FROM groups", [])?;
+        tx.execute("DELETE FROM group_tombstones", [])?;
 
         if obj
             .get("route_presets")
@@ -8479,25 +8876,24 @@ impl Store {
                 preset_by_name.insert(name, id.to_string());
             }
         }
-        for (sub, sealed_url) in sub_rows.iter().zip(sealed_sub_urls.iter()) {
+        for (group, sealed_url) in group_rows.iter().zip(sealed_group_urls.iter()) {
             tx.execute(
-                "INSERT INTO subscriptions
-                   (id, label, url, grp, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
+                "INSERT INTO groups
+                   (id, name, url, auto_refresh, last_refresh_at, last_error, failures, interval_secs,
                     quota_used, quota_total, quota_expire)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    sub.id,
-                    sub.label,
+                    group.id,
+                    group.name,
                     sealed_url,
-                    sub.group,
-                    sub.auto_refresh as i64,
-                    sub.last_refresh_at,
-                    sub.last_error,
-                    sub.failures,
-                    sub.interval_secs,
-                    sub.quota_used,
-                    sub.quota_total,
-                    sub.quota_expire,
+                    group.auto_refresh as i64,
+                    group.last_refresh_at,
+                    group.last_error,
+                    group.failures,
+                    group.interval_secs,
+                    group.quota_used,
+                    group.quota_total,
+                    group.quota_expire,
                 ],
             )?;
         }
@@ -8510,9 +8906,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO proxy_configs
                    (id, name, protocol, params, grp, enabled, bind_ip, port,
-                    subscription_id, identity_key, synced_params, adoptable,
+                    group_id, owned, identity_key, synced_params, adoptable,
                     preset_id, traffic_rx, traffic_tx, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     row.id,
                     row.name,
@@ -8522,7 +8918,8 @@ impl Store {
                     row.enabled as i64,
                     row.bind_ip,
                     row.port,
-                    row.subscription_id,
+                    row.group_id,
+                    row.owned as i64,
                     row.identity_key,
                     sealed_synced,
                     row.adoptable as i64,
@@ -8535,15 +8932,9 @@ impl Store {
         }
         for tomb in &tomb_rows {
             tx.execute(
-                "INSERT OR IGNORE INTO subscription_tombstones
-                   (subscription_id, identity_key, subscription_url, rotation_core)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    tomb.subscription_id,
-                    tomb.identity_key,
-                    tomb.subscription_url,
-                    tomb.rotation_core,
-                ],
+                "INSERT OR IGNORE INTO group_tombstones (group_id, identity_key, rotation_core)
+                 VALUES (?1, ?2, ?3)",
+                params![tomb.group_id, tomb.identity_key, tomb.rotation_core],
             )?;
         }
         for (key, val) in &meta_rows {
@@ -8559,7 +8950,7 @@ impl Store {
         }
         Ok(RestoreOutcome {
             configs: sealed_rows.len(),
-            subscriptions: sub_rows.len(),
+            groups: group_rows.len(),
             tombstones: tomb_rows.len(),
             presets: preset_rows.len(),
         })
@@ -9920,6 +10311,17 @@ mod tests {
         }
     }
 
+    /// The id of the group called `name`, the handle every group op takes.
+    fn group_id(store: &Store, name: &str) -> String {
+        store
+            .list_groups()
+            .expect("groups list")
+            .into_iter()
+            .find(|group| group.name == name)
+            .unwrap_or_else(|| panic!("no group named {name:?}"))
+            .id
+    }
+
     /// T-22: byte-identity assertions compare the payload, because the
     /// envelope's `created` stamp is wall-clock at export time.
     fn payload_without_envelope(json: &str) -> String {
@@ -9937,23 +10339,25 @@ mod tests {
         let mut c = valid_input("C");
         c.group = "g2".to_string();
         store.add_batch(vec![a, b, c]).expect("adds work");
-        let renamed = store.rename_group("g1", "team").expect("rename works");
+        let g1 = group_id(&store, "g1");
+        let renamed = store.rename_group(&g1, "team").expect("rename works");
         assert_eq!(renamed.rows, 2);
-        assert_eq!(renamed.subscriptions, 0);
+        assert_eq!(renamed.groups, 1, "one group record renamed");
         let groups: std::collections::HashMap<String, usize> = store
             .group_counts()
             .expect("counts work")
             .into_iter()
+            .map(|(_, name, count)| (name, count))
             .collect();
         assert_eq!(groups.get("team"), Some(&2));
         assert_eq!(groups.get("g2"), Some(&1));
         assert!(!groups.contains_key("g1"));
         let missing = store
-            .rename_group("missing", "x")
+            .rename_group("99999", "x")
             .expect("missing renames zero");
         assert_eq!(missing, GroupRenameOutcome::default());
         let error = store
-            .rename_group("team", "   ")
+            .rename_group(&g1, "   ")
             .expect_err("empty rename must fail");
         let StoreError::Invalid(fields) = error else {
             panic!("expected Invalid, got {error}");
@@ -9969,28 +10373,35 @@ mod tests {
             2,
             "failed rename writes nothing"
         );
+        let taken = store
+            .rename_group(&g1, "g2")
+            .expect_err("a taken name refuses");
+        assert!(
+            matches!(&taken, StoreError::Invalid(fields) if fields.iter().any(|e| e.field == "name")),
+            "a second group with an existing name refuses: {taken}"
+        );
     }
 
     #[test]
     fn rename_group_rolls_back_rows_when_a_later_write_fails() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let mut row = valid_input("A");
-        row.group = "old".to_string();
-        store.add(row).expect("row seeds");
         let sub = add_sub(&mut store, "old");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("members seed");
         store
             .set_group_skip_refresh("old", true)
             .expect("flag seeds");
         store
             .conn
             .execute_batch(
-                "CREATE TRIGGER reject_sub_rename BEFORE UPDATE OF grp ON subscriptions
+                "CREATE TRIGGER reject_group_rename BEFORE UPDATE OF name ON groups
                  BEGIN SELECT RAISE(ABORT, 'nope'); END;",
             )
             .expect("trigger seeds");
 
         let error = store
-            .rename_group("old", "new")
+            .rename_group(&sub.id, "new")
             .expect_err("the later write aborts the rename");
         assert!(
             error.to_string().contains("nope"),
@@ -10006,10 +10417,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_subscription(&sub.id)
+                .get_group(&sub.id)
                 .expect("get works")
-                .expect("sub kept")
-                .group,
+                .expect("group kept")
+                .name,
             "old"
         );
         assert!(
@@ -10020,11 +10431,11 @@ mod tests {
 
         store
             .conn
-            .execute_batch("DROP TRIGGER reject_sub_rename;")
+            .execute_batch("DROP TRIGGER reject_group_rename;")
             .expect("trigger drops");
-        let renamed = store.rename_group("old", "new").expect("rename works");
-        assert_eq!(renamed.rows, 1);
-        assert_eq!(renamed.subscriptions, 1);
+        let renamed = store.rename_group(&sub.id, "new").expect("rename works");
+        assert_eq!(renamed.rows, 2, "both members relabelled");
+        assert_eq!(renamed.groups, 1);
         assert!(store.group_skip_refresh("new"), "flag follows the retry");
     }
 
@@ -10051,14 +10462,14 @@ mod tests {
         store
             .set_group_skip_refresh("travel", true)
             .expect("flag sets");
-        store.rename_group("travel", "team").expect("rename works");
+        store.rename_group(&sub.id, "team").expect("rename works");
         assert!(!store.group_skip_refresh("travel"), "old label unflagged");
         assert!(store.group_skip_refresh("team"), "flag follows rename");
         let moved = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
-            .expect("sub kept");
-        assert_eq!(moved.group, "team", "subscription follows rename");
+            .expect("group kept");
+        assert_eq!(moved.name, "team", "the group record is what renames");
 
         let payload = store.export_library_json().expect("export works");
         let mut other = Store::open_in_memory().expect("in-memory store opens");
@@ -10173,6 +10584,7 @@ mod tests {
     #[test]
     fn t69_group_rename_carries_flag() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let alpha = store.add_group("alpha", None, true).expect("alpha adds");
         store
             .set_auto_clear_group(
                 "alpha",
@@ -10183,7 +10595,7 @@ mod tests {
                 },
             )
             .expect("enable alpha");
-        store.rename_group("alpha", "beta").expect("rename works");
+        store.rename_group(&alpha.id, "beta").expect("rename works");
         assert!(!store.auto_clear_enabled("alpha"), "old label unflagged");
         assert!(store.auto_clear_enabled("beta"), "flag follows rename");
         let config = store.auto_clear_group("beta").expect("entry moved");
@@ -10202,7 +10614,9 @@ mod tests {
                 },
             )
             .expect("disable keeps entry");
-        store.rename_group("beta", "gamma").expect("rename works");
+        store
+            .rename_group(&alpha.id, "gamma")
+            .expect("rename works");
         assert!(
             store.auto_clear_group("gamma").is_some(),
             "off entry carries too"
@@ -10210,8 +10624,12 @@ mod tests {
         assert!(!store.auto_clear_enabled("gamma"));
         assert_eq!(store.auto_clear_group("beta"), None);
 
-        // When both names already carry entries the target's own wins and the
-        // stale source key is dropped outright.
+        // Two records cannot share a name: renaming onto an existing group
+        // refuses, and both groups keep their own entries.
+        let delta = store.add_group("delta", None, true).expect("delta adds");
+        store
+            .add_group("epsilon", None, true)
+            .expect("epsilon adds");
         store
             .set_auto_clear_group(
                 "delta",
@@ -10232,14 +10650,25 @@ mod tests {
                 },
             )
             .expect("epsilon on entry");
-        store
-            .rename_group("delta", "epsilon")
-            .expect("merge rename works");
+        let refused = store
+            .rename_group(&delta.id, "epsilon")
+            .expect_err("a taken name refuses");
+        assert!(
+            matches!(&refused, StoreError::Invalid(fields) if fields.iter().any(|e| e.field == "name")),
+            "refusal names the name: {refused}"
+        );
         let kept = store
             .auto_clear_group("epsilon")
             .expect("target entry kept");
         assert!(kept.enabled && kept.on_date == 9, "target's own entry wins");
-        assert!(!store.auto_clear_enabled("delta"), "source key dropped");
+        assert_eq!(
+            store
+                .auto_clear_group("delta")
+                .expect("source entry kept")
+                .on_date,
+            7,
+            "a refused rename leaves the source alone"
+        );
     }
 
     #[test]
@@ -10251,147 +10680,220 @@ mod tests {
         b.group = "g1".to_string();
         let created = store.add_batch(vec![a, b]).expect("adds work");
         let ids: Vec<String> = created.iter().map(|r| r.id.clone()).collect();
+        assert!(created.iter().all(|r| !r.owned), "hand rows are unowned");
+        let g1 = group_id(&store, "g1");
+        let team = store.add_group("team", None, true).expect("team adds");
         let mut targets = vec![ids[0].clone(), "99999".to_string()];
         assert_eq!(
-            store.move_to_group(&targets, "team").expect("move works"),
+            store.move_to_group(&targets, &team.id).expect("move works"),
             1
         );
         targets[0] = ids[1].clone();
         assert_eq!(
-            store
-                .move_to_group(&targets, "  team  ")
-                .expect("move trims"),
+            store.move_to_group(&targets, &team.id).expect("move works"),
             1
         );
         let counts = store.group_counts().expect("counts work");
-        assert_eq!(counts, vec![("team".to_string(), 2)]);
+        assert_eq!(
+            counts,
+            vec![
+                (g1.clone(), "g1".to_string(), 0),
+                (team.id.clone(), "team".to_string(), 2)
+            ],
+            "empty groups are listed, Ungrouped is not"
+        );
+        let moved = store.get(&ids[0]).expect("get works").expect("moved");
+        assert_eq!(moved.group, "team", "the row's label follows its group");
         let error = store
             .move_to_group(&ids, "")
             .expect_err("empty group must fail");
         let StoreError::Invalid(_) = error else {
             panic!("expected Invalid, got {error}");
         };
-    }
-
-    #[test]
-    fn t44_delete_group_refuses_while_rows_remain() {
-        let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let mut a = valid_input("A");
-        a.group = "g1".to_string();
-        store.add(a).expect("add works");
-        let error = store
-            .delete_group("g1")
-            .expect_err("non-empty delete refuses");
-        let StoreError::Invalid(fields) = error else {
-            panic!("expected Invalid, got {error}");
-        };
         assert!(
-            fields.iter().any(|e| e.message.contains('1')),
-            "refusal names the count: {fields:?}"
-        );
-        store
-            .delete_group("empty-label")
-            .expect("empty group deletes clean");
-        assert_eq!(store.list().expect("list works").len(), 1);
-    }
-
-    #[test]
-    fn bug14_delete_group_refuses_while_subscriptions_remain() {
-        let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "news");
-        let error = store
-            .delete_group("news")
-            .expect_err("sub-only delete refuses");
-        let StoreError::Invalid(fields) = error else {
-            panic!("expected Invalid, got {error}");
-        };
-        assert!(
-            fields
-                .iter()
-                .any(|e| e.message.contains("1 subscription(s)")),
-            "refusal names the subscription count: {fields:?}"
+            matches!(
+                store.move_to_group(&ids, "99999"),
+                Err(StoreError::NotFound(_))
+            ),
+            "a group id with no record is NotFound"
         );
         assert_eq!(
             store
-                .get_subscription(&sub.id)
-                .expect("get works")
-                .expect("sub kept")
-                .group,
-            "news",
-            "refused delete leaves the subscription"
+                .move_to_group(&ids, DEFAULT_GROUP)
+                .expect(" Ungrouped takes rows"),
+            2,
+            "default names the reserved Ungrouped"
         );
-
-        let mut a = valid_input("A");
-        a.group = "news".to_string();
-        store.add(a).expect("add works");
+        let rows = store.list().expect("list works");
         assert!(
-            store.delete_group("news").is_err(),
-            "mixed group (row + subscription) refuses"
+            rows.iter().all(|r| r.group_id.is_none() && !r.owned),
+            "Ungrouped rows carry no group id"
         );
-
-        store
-            .delete_group("empty-label")
-            .expect("truly empty group deletes clean");
-        assert_eq!(store.list().expect("list works").len(), 1);
+        assert_eq!(
+            store.group_counts().expect("counts work"),
+            vec![
+                (g1, "g1".to_string(), 0),
+                (team.id, "team".to_string(), 0),
+                (String::new(), DEFAULT_GROUP.to_string(), 2)
+            ],
+            "Ungrouped is listed once it holds rows"
+        );
     }
 
     #[test]
-    fn bug19_rename_group_counts_subscriptions() {
+    fn t44_delete_group_refuses_rows_and_unknown_id() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let mut a = valid_input("A");
+        a.group = "g1".to_string();
+        let a = store.add(a).expect("add works");
+        let g1 = group_id(&store, "g1");
+        let refused = store
+            .delete_group(&g1)
+            .expect_err("a group holding rows refuses");
+        assert!(
+            format!("{refused}").contains("move them first"),
+            "the refusal says what to do: {refused}"
+        );
+        let rows = store.list().expect("list works");
+        assert_eq!(rows.len(), 1, "the row is not lost");
+        assert_eq!(rows[0].id, a.id);
+        assert_eq!(rows[0].group_id.as_deref(), Some(g1.as_str()));
+        // Empty the group, then the delete lands.
+        store
+            .move_to_group(std::slice::from_ref(&a.id), DEFAULT_GROUP)
+            .expect("move works");
+        store.delete_group(&g1).expect("an empty group deletes");
+        let rows = store.list().expect("list works");
+        assert!(rows[0].group_id.is_none(), "it sits in Ungrouped");
+        assert!(
+            store
+                .list_groups()
+                .expect("groups list")
+                .iter()
+                .all(|group| group.name != "g1"),
+            "the record is gone"
+        );
+        assert!(
+            matches!(store.delete_group("99999"), Err(StoreError::NotFound(_))),
+            "a group id with no record is NotFound"
+        );
+    }
+
+    /// Deleting a feed group drops its link and its tombstones with it; the
+    /// rows land in Ungrouped unowned, so no later refresh can touch them.
+    #[test]
+    fn bug14_delete_group_drops_link_and_tombstones_with_the_record() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = add_sub(&mut store, "news");
-        let outcome = store.rename_group("news", "feed").expect("rename works");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("refresh works");
+        let victim = store
+            .list()
+            .expect("list works")
+            .into_iter()
+            .find(|row| row.name == "two")
+            .expect("member two")
+            .id;
+        assert!(store.remove(&victim).expect("remove works"));
+        let tombs: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM group_tombstones", [], |r| r.get(0))
+            .expect("tombs count");
+        assert_eq!(tombs, 1, "the delete left a tombstone");
+
+        // A linked group with rows refuses the delete, per the confirm
+        // dialog's rule: remove the link, move the rows, then delete.
+        let refused = store
+            .delete_group(&sub.id)
+            .expect_err("a linked group holding rows refuses");
+        assert!(
+            format!("{refused}").contains("row"),
+            "the refusal names the rows: {refused}"
+        );
+        store.remove_group_link(&sub.id).expect("link removed");
+        let survivor = store.list().expect("list works")[0].id.clone();
+        let _ = survivor;
+        // The detached member stays in the group, manual; move it out, then
+        // the empty group deletes.
+        let member = store.list().expect("list works")[0].id.clone();
+        store
+            .move_to_group(&[member], DEFAULT_GROUP)
+            .expect("move works");
+        store
+            .delete_group(&sub.id)
+            .expect("an empty manual group deletes");
+        let rows = store.list().expect("list works");
+        assert_eq!(rows.len(), 1, "the surviving member is kept");
+        assert!(rows.iter().all(|r| r.group_id.is_none() && !r.owned));
+        assert!(store.list_groups().expect("groups list").is_empty());
+        let tombs: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM group_tombstones", [], |r| r.get(0))
+            .expect("tombs count");
+        assert_eq!(tombs, 0, "the group's tombstones went with the record");
+    }
+
+    #[test]
+    fn bug19_rename_group_counts_the_record() {
+        let mut store = Store::open_in_memory().expect("in-memory store opens");
+        let sub = add_sub(&mut store, "news");
+        let outcome = store.rename_group(&sub.id, "feed").expect("rename works");
         assert_eq!(
             outcome,
-            GroupRenameOutcome {
-                rows: 0,
-                subscriptions: 1
-            },
-            "sub-only rename reports the moved subscription"
+            GroupRenameOutcome { rows: 0, groups: 1 },
+            "an empty group's rename reports the record, not rows"
         );
         let moved = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
-            .expect("sub kept");
-        assert_eq!(moved.group, "feed", "subscription follows rename");
+            .expect("group kept");
+        assert_eq!(moved.name, "feed", "the record is what renames");
 
-        let mut a = valid_input("A");
-        a.group = "feed".to_string();
-        store.add(a).expect("add works");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("members seed");
         let mixed = store
-            .rename_group("feed", "team")
+            .rename_group(&sub.id, "team")
             .expect("mixed rename works");
-        assert_eq!(
-            mixed,
-            GroupRenameOutcome {
-                rows: 1,
-                subscriptions: 1
-            }
+        assert_eq!(mixed, GroupRenameOutcome { rows: 2, groups: 1 });
+        assert!(
+            store
+                .list()
+                .expect("list works")
+                .iter()
+                .all(|row| row.group == "team"),
+            "members carry the new label"
         );
     }
 
     #[test]
-    fn bug23_restore_rejects_unsealable_sealed_subscription_url() {
+    fn bug23_restore_rejects_unsealable_sealed_group_url() {
         use base64::Engine as _;
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sealed = crate::secret::Secret::new("https://example.com/feed.txt")
             .seal()
             .expect("seal works");
         let good = format!(
-            r#"{{"outbounds":[],"library":[],"subscriptions":[{{"id":"1","label":"Good","url":"{sealed}"}}],"tombstones":[],"route_presets":[],"meta":{{}}}}"#
+            r#"{{"outbounds":[],"library":[],"groups":[{{"id":"1","name":"Good","url":"{sealed}"}}],"tombstones":[],"route_presets":[],"meta":{{}}}}"#
         );
         store
             .restore_library_json(&good)
             .expect("valid sealed url restores");
-        let subs = store.list_subscriptions().expect("list works");
+        let subs = store.list_groups().expect("list works");
         assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].url, "https://example.com/feed.txt", "round-trips");
+        assert_eq!(
+            subs[0].url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/feed.txt"),
+            "round-trips"
+        );
 
         let foreign = format!(
             "dpapi1:{}",
             base64::engine::general_purpose::STANDARD.encode([0xabu8; 64])
         );
         let bad = format!(
-            r#"{{"outbounds":[],"library":[],"subscriptions":[{{"id":"2","label":"Nightly","url":"{foreign}"}}],"tombstones":[],"route_presets":[],"meta":{{}}}}"#
+            r#"{{"outbounds":[],"library":[],"groups":[{{"id":"2","name":"Nightly","url":"{foreign}"}}],"tombstones":[],"route_presets":[],"meta":{{}}}}"#
         );
         let error = store
             .restore_library_json(&bad)
@@ -10401,101 +10903,34 @@ mod tests {
         };
         assert!(
             fields.iter().any(|e| e.message.contains("Nightly")),
-            "refusal names the subscription: {fields:?}"
+            "refusal names the group: {fields:?}"
         );
         assert_eq!(
-            store.list_subscriptions().expect("list works").len(),
+            store.list_groups().expect("list works").len(),
             1,
             "failed restore writes nothing"
         );
     }
 
+    /// A group with no link exports `url: null` and restores the same way.
     #[test]
-    fn bug24_tombstone_backfill_unseals_stored_url() {
+    fn bug23_manual_group_round_trips_with_a_null_url() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "news");
-        let stored: String = store
-            .conn
-            .query_row(
-                "SELECT url FROM subscriptions WHERE id = ?1",
-                rusqlite::params![sub.id.parse::<i64>().expect("id parses")],
-                |r| r.get(0),
-            )
-            .expect("stored url reads");
+        let manual = store.add_group("Manual", None, true).expect("adds");
+        assert!(manual.url.is_none());
+        let payload = store.export_library_json().expect("export works");
         assert!(
-            crate::secret::is_sealed(&stored),
-            "v6 stores the url sealed"
+            payload.contains("\"name\":\"Manual\",\"url\":null"),
+            "{payload}"
         );
-
-        store
-            .conn
-            .execute(
-                "INSERT INTO subscription_tombstones
-                   (subscription_id, identity_key, subscription_url, rotation_core)
-                 VALUES (?1, 'k', NULL, NULL)",
-                rusqlite::params![sub.id],
-            )
-            .expect("null-url tombstone plants");
-        store.create_schema().expect("re-run backfills");
-
-        let backfilled: Option<String> = store
-            .conn
-            .query_row(
-                "SELECT subscription_url FROM subscription_tombstones WHERE identity_key = 'k'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("backfilled url reads");
-        assert_eq!(
-            backfilled.as_deref(),
-            Some(sub.url.as_str()),
-            "backfill unseals the url for URL-keyed matching"
-        );
-        let matched: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM subscription_tombstones
-                 WHERE subscription_id = ?1 OR subscription_url = ?2",
-                rusqlite::params!["99999", sub.url.expose()],
-                |r| r.get(0),
-            )
-            .expect("match query runs");
-        assert_eq!(matched, 1, "tombstone matching hits by unsealed url");
-    }
-
-    #[test]
-    fn bug24_foreign_sealed_url_skips_backfill_without_aborting() {
-        let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "news");
-        store
-            .conn
-            .execute(
-                "UPDATE subscriptions SET url = 'dpapi1:!!!' WHERE id = ?1",
-                rusqlite::params![sub.id.parse::<i64>().expect("id parses")],
-            )
-            .expect("foreign seal planted");
-        store
-            .conn
-            .execute(
-                "INSERT INTO subscription_tombstones
-                   (subscription_id, identity_key, subscription_url, rotation_core)
-                 VALUES (?1, 'foreign', NULL, NULL)",
-                rusqlite::params![sub.id],
-            )
-            .expect("null-url tombstone plants");
-
-        store
-            .create_schema()
-            .expect("an unreadable url never aborts schema setup");
-        let backfilled: Option<String> = store
-            .conn
-            .query_row(
-                "SELECT subscription_url FROM subscription_tombstones WHERE identity_key = 'foreign'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("tombstone reads");
-        assert!(backfilled.is_none(), "backfill is skipped, url stays NULL");
+        let mut other = Store::open_in_memory().expect("in-memory store opens");
+        other.restore_library_json(&payload).expect("restore works");
+        let back = other
+            .get_group(&manual.id)
+            .expect("get works")
+            .expect("kept");
+        assert!(back.url.is_none(), "a manual group stays linkless");
+        assert_eq!(back.name, "Manual");
     }
 
     #[test]
@@ -10913,10 +11348,11 @@ mod tests {
         format!("vless://{SUB_UUID}@a.example.com:443#one\ntrojan://pw@b.example.com:443#two")
     }
 
-    fn add_sub(store: &mut Store, group: &str) -> Subscription {
+    /// A feed group called `name`, linked to the Nightly url.
+    fn add_sub(store: &mut Store, name: &str) -> Group {
         store
-            .add_subscription("Nightly", "https://example.com/sub.txt", group, true)
-            .expect("add subscription works")
+            .add_group(name, Some("https://example.com/sub.txt"), true)
+            .expect("add group works")
     }
 
     /// A sealed value shaped for a keystore this machine does not have, so
@@ -11043,32 +11479,32 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_subscription_forgets_its_sealed_url() {
+    fn removing_a_group_link_forgets_its_sealed_url() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "default");
+        let sub = add_sub(&mut store, "Nightly");
         let url = foreign_sealed("sub-url");
         store
             .conn
             .execute(
-                "UPDATE subscriptions SET url = ?1 WHERE id = ?2",
+                "UPDATE groups SET url = ?1 WHERE id = ?2",
                 params![url, sub.id.parse::<i64>().expect("id parses")],
             )
             .expect("sealed url plants");
         let (removed, forgotten) = crate::keystore::record_deletes_for_test(|| {
-            store.remove_subscription(&sub.id).expect("remove works")
+            store.remove_group_link(&sub.id).expect("remove works")
         });
         assert!(removed);
-        assert_eq!(forgotten, vec![url], "the subscription's url is forgotten");
+        assert_eq!(forgotten, vec![url], "the group's url is forgotten");
     }
 
     #[test]
-    fn updating_a_subscription_forgets_the_url_it_replaces() {
+    fn updating_a_group_forgets_the_url_it_replaces() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "default");
+        let sub = add_sub(&mut store, "Nightly");
         let url: String = store
             .conn
             .query_row(
-                "SELECT url FROM subscriptions WHERE id = ?1",
+                "SELECT url FROM groups WHERE id = ?1",
                 params![sub.id.parse::<i64>().expect("id parses")],
                 |row| row.get(0),
             )
@@ -11076,7 +11512,7 @@ mod tests {
         assert!(crate::secret::is_sealed(&url), "sealed natively");
         let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
             store
-                .update_subscription(&sub.id, "Nightly", "https://example.com/new.txt", "default")
+                .update_group(&sub.id, "Nightly", Some("https://example.com/new.txt"))
                 .expect("update works")
         });
         assert_eq!(
@@ -11086,18 +11522,20 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_subscription(&sub.id)
-                .expect("sub reads")
-                .expect("sub kept")
-                .url,
-            "https://example.com/new.txt"
+                .get_group(&sub.id)
+                .expect("group reads")
+                .expect("group kept")
+                .url
+                .as_ref()
+                .map(|u| u.expose()),
+            Some("https://example.com/new.txt")
         );
     }
 
     #[test]
     fn refresh_forgets_the_rows_it_replaces_or_deletes() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "default");
+        let sub = add_sub(&mut store, "Nightly");
         store
             .refresh_with_body(&sub.id, &sub_body_two(), 100)
             .expect("first refresh works");
@@ -11139,7 +11577,7 @@ mod tests {
     #[test]
     fn restore_forgets_every_sealed_value_it_wipes() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        let sub = add_sub(&mut store, "default");
+        let sub = add_sub(&mut store, "Nightly");
         let row = store.add(valid_input("A")).expect("add works");
         let params = foreign_sealed("wipe-params");
         let url = foreign_sealed("wipe-url");
@@ -11153,11 +11591,11 @@ mod tests {
         store
             .conn
             .execute(
-                "UPDATE subscriptions SET url = ?1 WHERE id = ?2",
+                "UPDATE groups SET url = ?1 WHERE id = ?2",
                 params![url, sub.id.parse::<i64>().expect("id parses")],
             )
             .expect("sealed url plants");
-        let payload = r#"{"outbounds":[],"library":[],"subscriptions":[],"tombstones":[],"route_presets":[],"meta":{}}"#;
+        let payload = r#"{"outbounds":[],"library":[],"groups":[],"tombstones":[],"route_presets":[],"meta":{}}"#;
         let (_, forgotten) = crate::keystore::record_deletes_for_test(|| {
             store.restore_library_json(payload).expect("restore works")
         });
@@ -11170,9 +11608,9 @@ mod tests {
     }
 
     #[test]
-    fn subscription_add_validates_label_and_url() {
+    fn group_add_validates_name_and_url() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
-        for (label, url) in [
+        for (name, url) in [
             ("", "https://example.com/sub.txt"),
             ("   ", "https://example.com/sub.txt"),
             ("Nightly", "not-a-url"),
@@ -11180,14 +11618,14 @@ mod tests {
             ("Nightly", "https://"),
         ] {
             let error = store
-                .add_subscription(label, url, "travel", true)
-                .expect_err(&format!("{label:?} + {url:?} must fail"));
+                .add_group(name, Some(url), true)
+                .expect_err(&format!("{name:?} + {url:?} must fail"));
             let StoreError::Invalid(fields) = error else {
                 panic!("expected Invalid, got {error}");
             };
             assert_eq!(fields.len(), 1, "one field, got {fields:?}");
             assert!(
-                fields[0].field == "label" || fields[0].field == "url",
+                fields[0].field == "name" || fields[0].field == "url",
                 "field name, got {fields:?}"
             );
             assert!(
@@ -11198,16 +11636,35 @@ mod tests {
             );
         }
         assert!(
-            store.list_subscriptions().expect("list works").is_empty(),
+            store.list_groups().expect("list works").is_empty(),
             "failed adds write nothing"
         );
         let created = store
-            .add_subscription("Nightly", "https://example.com/sub.txt", "  ", true)
-            .expect("blank group falls back");
-        assert_eq!(created.group, DEFAULT_GROUP);
+            .add_group("  Nightly  ", Some("  https://example.com/sub.txt  "), true)
+            .expect("name and url trim");
+        assert_eq!(created.name, "Nightly");
+        assert_eq!(
+            created.url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/sub.txt")
+        );
         assert!(created.auto_refresh);
         assert_eq!(created.last_refresh_at, None);
         assert_eq!(created.last_error, None);
+        let taken = store
+            .add_group("Nightly", None, true)
+            .expect_err("a second group with the same name refuses");
+        assert!(
+            matches!(&taken, StoreError::Invalid(fields) if fields.iter().any(|e| e.field == "name")),
+            "refusal names the name: {taken}"
+        );
+        assert!(
+            matches!(
+                store.add_group(DEFAULT_GROUP, None, true),
+                Err(StoreError::Invalid(_))
+            ),
+            "\"default\" is the reserved Ungrouped, never a group"
+        );
+        assert_eq!(store.list_groups().expect("list works").len(), 1);
     }
 
     #[test]
@@ -11227,11 +11684,12 @@ mod tests {
         for row in &rows {
             assert!(!row.enabled, "refresh never enables");
             assert_eq!(row.group, "travel");
-            assert_eq!(row.subscription_id.as_deref(), Some(sub.id.as_str()));
+            assert_eq!(row.group_id.as_deref(), Some(sub.id.as_str()));
+            assert!(row.owned);
             assert!(row.identity_key.is_some());
         }
         let kept = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(kept.last_refresh_at, Some(1_700_000_000));
@@ -11563,7 +12021,7 @@ mod tests {
             .expect("get works")
             .expect("hand row kept");
         assert_eq!(kept, hand, "hand-created config untouched");
-        assert_eq!(kept.subscription_id, None);
+        assert!(!kept.owned);
     }
 
     #[test]
@@ -11598,7 +12056,7 @@ mod tests {
         assert!(!outcome.failures.is_empty(), "per-item failures counted");
         assert_eq!(store.list().expect("list works"), before, "members kept");
         let kept = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(kept.last_refresh_at, Some(100), "success stamp untouched");
@@ -11608,7 +12066,7 @@ mod tests {
             .refresh_with_body(&sub.id, &sub_body_two(), 300)
             .expect("refresh works");
         let cleared = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(cleared.last_error, None);
@@ -11650,12 +12108,12 @@ mod tests {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = add_sub(&mut store, "travel");
         let seeded = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(seeded.quota_used, None, "no quota until a header lands");
         store
-            .set_subscription_quota(
+            .set_group_quota(
                 &sub.id,
                 Some(SubscriptionQuota {
                     used: Some(3_072),
@@ -11665,7 +12123,7 @@ mod tests {
             )
             .expect("quota sets");
         let kept = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(kept.quota_used, Some(3_072));
@@ -11676,7 +12134,7 @@ mod tests {
             .refresh_with_body(&sub.id, &sub_body_two(), 100)
             .expect("refresh works");
         let after_success = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(after_success.quota_used, Some(3_072), "merge keeps quota");
@@ -11684,16 +12142,14 @@ mod tests {
             .refresh_with_body(&sub.id, "bogus://x", 200)
             .expect("failure is an outcome");
         let after_failure = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(after_failure.quota_used, Some(3_072), "failure keeps quota");
 
-        store
-            .set_subscription_quota(&sub.id, None)
-            .expect("quota clears");
+        store.set_group_quota(&sub.id, None).expect("quota clears");
         let cleared = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(cleared.quota_used, None);
@@ -11702,7 +12158,7 @@ mod tests {
 
         assert!(
             store
-                .set_subscription_quota("9999", Some(SubscriptionQuota::default()))
+                .set_group_quota("9999", Some(SubscriptionQuota::default()))
                 .is_err(),
             "unknown id fails"
         );
@@ -11821,7 +12277,7 @@ mod tests {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = add_sub(&mut store, "travel");
         let kept = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert!(
@@ -11837,7 +12293,7 @@ mod tests {
             )
             .expect("refresh works");
         let partial = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(partial.failures.len(), 1, "partial failures stored");
@@ -11859,7 +12315,7 @@ mod tests {
             )
             .expect("refresh works");
         let clean = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert!(clean.failures.is_empty(), "clean refresh clears failures");
@@ -11869,7 +12325,7 @@ mod tests {
             .expect("failure is an outcome");
         assert!(outcome.error.is_some());
         let failed = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub present");
         assert_eq!(failed.failures.len(), 2, "total failures stored");
@@ -11891,12 +12347,12 @@ mod tests {
         store
             .conn
             .execute(
-                "UPDATE subscriptions SET failures = ?1 WHERE id = ?2",
+                "UPDATE groups SET failures = ?1 WHERE id = ?2",
                 params!["{corrupt!!!", sub.id.parse::<i64>().expect("rowid")],
             )
             .expect("corrupt write works");
         let read = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("read works")
             .expect("sub present");
         assert!(
@@ -11923,7 +12379,7 @@ mod tests {
             outcome,
             RestoreOutcome {
                 configs: 0,
-                subscriptions: 0,
+                groups: 0,
                 tombstones: 0,
                 presets: 0,
             }
@@ -11936,29 +12392,51 @@ mod tests {
     }
 
     #[test]
-    fn remove_subscription_releases_rows() {
+    fn remove_group_link_releases_rows_and_keeps_the_group() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = add_sub(&mut store, "travel");
         store
             .refresh_with_body(&sub.id, &sub_body_two(), 100)
             .expect("refresh works");
-        assert!(store.remove_subscription(&sub.id).expect("remove works"));
-        assert!(!store.remove_subscription(&sub.id).expect("repeat works"));
+        assert!(store.remove_group_link(&sub.id).expect("remove works"));
+        assert!(!store.remove_group_link(&sub.id).expect("repeat is a no-op"));
         let rows = store.list().expect("list works");
         assert_eq!(rows.len(), 2, "released rows are kept");
         for row in &rows {
-            assert_eq!(row.subscription_id, None);
+            assert!(!row.owned, "no longer the link's");
             assert_eq!(row.identity_key, None);
+            assert_eq!(
+                row.group_id.as_deref(),
+                Some(sub.id.as_str()),
+                "still in the group"
+            );
         }
-        assert!(store.list_subscriptions().expect("list works").is_empty());
+        let kept = store
+            .get_group(&sub.id)
+            .expect("get works")
+            .expect("the group record stays");
+        assert!(kept.url.is_none(), "only the link is gone");
+        assert_eq!(kept.name, "travel");
+        assert!(
+            matches!(
+                store.refresh_with_body(&sub.id, &sub_body_two(), 200),
+                Err(StoreError::Invalid(_))
+            ),
+            "a group with no link has nothing to refresh"
+        );
         assert!(matches!(
-            store.refresh_with_body(&sub.id, &sub_body_two(), 200),
+            store.set_group_auto_refresh("no-such-id", false),
             Err(StoreError::NotFound(_))
         ));
-        assert!(matches!(
-            store.set_subscription_auto_refresh("no-such-id", false),
-            Err(StoreError::NotFound(_))
-        ));
+        // Relinking the same group adopts its released rows back.
+        store
+            .update_group(&sub.id, "travel", Some("https://example.com/sub.txt"))
+            .expect("relink works");
+        let outcome = store
+            .refresh_with_body(&sub.id, &sub_body_two(), 300)
+            .expect("refresh works");
+        assert_eq!(outcome.added, 2, "released rows are adopted in place");
+        assert_eq!(store.list().expect("list works").len(), 2);
     }
 
     /// The Windows CI gap: forget is a no-op on dpapi1, so neither guard
@@ -11988,7 +12466,7 @@ mod tests {
         };
         assert!(!baselines.is_empty(), "refresh wrote sync baselines");
         let (released, forgotten) = crate::keystore::record_deletes_for_test(|| {
-            store.remove_subscription(&sub.id).expect("release works")
+            store.remove_group_link(&sub.id).expect("release works")
         });
         assert!(released, "released");
         // The subscription's own URL is not named by any row and goes.
@@ -12045,27 +12523,27 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_subscription_quarantines_without_hiding_good_rows() {
+    fn unreadable_group_quarantines_without_hiding_good_rows() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let good = add_sub(&mut store, "good");
         store
             .conn
             .execute(
-                "INSERT INTO subscriptions (label, url, grp, auto_refresh)
-                 VALUES ('bad', ?1, 'default', 1)",
+                "INSERT INTO groups (name, url, auto_refresh)
+                 VALUES ('bad', ?1, 1)",
                 rusqlite::params![format!("{}not-base64", crate::secret::MARKER)],
             )
-            .expect("corrupt subscription plants");
+            .expect("corrupt group plants");
         let bad_id = store.conn.last_insert_rowid().to_string();
 
         let rows = store
-            .list_subscriptions()
+            .list_groups()
             .expect("one bad row must not take the list down");
         assert_eq!(rows.len(), 1, "the readable row still loads");
         assert_eq!(rows[0].id, good.id);
 
         let (rows, quarantined) = store
-            .list_subscriptions_with_quarantine()
+            .list_groups_with_quarantine()
             .expect("tolerant list works");
         assert_eq!(rows.len(), 1, "good rows load");
         assert_eq!(quarantined.len(), 1, "the bad row is named");
@@ -12084,16 +12562,27 @@ mod tests {
             "export names the unreadable subscription: {skipped:?}"
         );
 
-        assert!(
-            store
-                .remove_subscription(&bad_id)
-                .expect("bad row deletes without unsealing"),
-            "corrupt URL must not pin the row"
-        );
+        // Delete flows through unlink-then-move so no step unseals the
+        // corrupt URL: the refusal counts rows by id, never by opening a
+        // group's secret.
+        store.remove_group_link(&bad_id).expect("link removed");
+        let ids: Vec<String> = store
+            .list()
+            .expect("list works")
+            .into_iter()
+            .filter(|row| row.group_id.as_deref() == Some(bad_id.as_str()))
+            .map(|row| row.id)
+            .collect();
+        store
+            .move_to_group(&ids, DEFAULT_GROUP)
+            .expect("rows moved out");
+        store
+            .delete_group(&bad_id)
+            .expect("the emptied group deletes");
         assert_eq!(
-            store.list_subscriptions().expect("list works").len(),
+            store.list_groups().expect("list works").len(),
             1,
-            "the good subscription survived the deletion"
+            "the good group survived the deletion"
         );
     }
 
@@ -12168,11 +12657,11 @@ mod tests {
     fn remove_subscription_db_error_is_err_never_already_removed() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = store
-            .add_subscription("Nightly", "https://example.com/sub.txt", "g", true)
+            .add_group("Nightly", Some("https://example.com/sub.txt"), true)
             .expect("seed works");
         store.break_schema_for_test().expect("break works");
         assert!(
-            matches!(store.remove_subscription(&sub.id), Err(StoreError::Sql(_))),
+            matches!(store.remove_group_link(&sub.id), Err(StoreError::Sql(_))),
             "broken store reports Err, never Ok(false)"
         );
     }
@@ -12182,23 +12671,16 @@ mod tests {
         let store = Store::open_in_memory().expect("in-memory store opens");
         store.break_schema_for_test().expect("break works");
         assert!(matches!(store.list(), Err(StoreError::Sql(_))));
-        assert!(matches!(
-            store.get_subscription("1"),
-            Err(StoreError::Sql(_))
-        ));
-        assert!(matches!(
-            store.list_subscriptions(),
-            Err(StoreError::Sql(_))
-        ));
+        assert!(matches!(store.get_group("1"), Err(StoreError::Sql(_))));
+        assert!(matches!(store.list_groups(), Err(StoreError::Sql(_))));
     }
 
     #[test]
     fn due_for_refresh_hook() {
-        let scheduled = Subscription {
+        let scheduled = Group {
             id: "1".to_string(),
-            label: "Nightly".to_string(),
-            url: Secret::new("https://example.com/sub.txt"),
-            group: "travel".to_string(),
+            name: "Nightly".to_string(),
+            url: Some(Secret::new("https://example.com/sub.txt")),
             auto_refresh: true,
             last_refresh_at: None,
             last_error: None,
@@ -12212,7 +12694,7 @@ mod tests {
             due_for_refresh(&scheduled, 1_000, 86_400),
             "never refreshed is due"
         );
-        let fresh = Subscription {
+        let fresh = Group {
             last_refresh_at: Some(900),
             ..scheduled.clone()
         };
@@ -12221,16 +12703,27 @@ mod tests {
             due_for_refresh(&fresh, 1_000 + 86_400, 86_400),
             "due at interval"
         );
-        let manual = Subscription {
+        let auto_off = Group {
             auto_refresh: false,
             ..scheduled.clone()
         };
-        assert!(!due_for_refresh(&manual, 1_000_000, 1), "manual never due");
+        assert!(
+            !due_for_refresh(&auto_off, 1_000_000, 1),
+            "auto-refresh off is never due"
+        );
+        let manual = Group {
+            url: None,
+            ..scheduled.clone()
+        };
+        assert!(
+            !due_for_refresh(&manual, 1_000_000, 1),
+            "a group with no link is never due"
+        );
         let toggled = {
             let mut store = Store::open_in_memory().expect("in-memory store opens");
             let sub = add_sub(&mut store, "travel");
             store
-                .set_subscription_auto_refresh(&sub.id, false)
+                .set_group_auto_refresh(&sub.id, false)
                 .expect("toggle works")
         };
         assert!(!toggled.auto_refresh);
@@ -12249,7 +12742,7 @@ mod tests {
         let outcome = crate::import::commit_batch(store, batch, "travel").expect("seed works");
         assert_eq!(outcome.imported, 3);
         store
-            .add_subscription("Nightly", "https://example.com/sub.txt", "travel", true)
+            .add_group("Nightly", Some("https://example.com/sub.txt"), true)
             .expect("seed subscription works");
     }
 
@@ -12276,11 +12769,15 @@ mod tests {
         );
         assert_eq!(
             value
-                .get("subscriptions")
+                .get("groups")
                 .and_then(serde_json::Value::as_array)
                 .map(Vec::len),
-            Some(1),
-            "subscriptions ride along"
+            Some(2),
+            "the groups ride along: the travel folder and the Nightly feed"
+        );
+        assert!(
+            value.get("subscriptions").is_none(),
+            "the v1 key is gone from the export"
         );
 
         assert!(
@@ -12634,7 +13131,8 @@ mod tests {
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         };
@@ -12928,7 +13426,8 @@ mod tests {
                 enabled: false,
                 bind_ip: DEFAULT_BIND.to_string(),
                 port: 10801,
-                subscription_id: None,
+                group_id: None,
+                owned: false,
                 identity_key: None,
                 preset_id: None,
             },
@@ -12941,7 +13440,8 @@ mod tests {
                 enabled: false,
                 bind_ip: DEFAULT_BIND.to_string(),
                 port: 10802,
-                subscription_id: None,
+                group_id: None,
+                owned: false,
                 identity_key: None,
                 preset_id: None,
             },
@@ -13197,9 +13697,9 @@ mod tests {
             .refresh_with_body(&first.id, &sub_body_two(), 100)
             .expect("refresh works");
         let before = store.list().expect("list works");
-        assert!(store.remove_subscription(&first.id).expect("release works"));
+        assert!(store.remove_group_link(&first.id).expect("release works"));
         let second = store
-            .add_subscription("Other", "https://example.com/other.txt", "travel", true)
+            .add_group("Other", Some("https://example.com/other.txt"), true)
             .expect("second sub works");
         let outcome = store
             .refresh_with_body(&second.id, &sub_body_two(), 200)
@@ -13209,7 +13709,8 @@ mod tests {
         let after = store.list().expect("list works");
         assert_eq!(after.len(), 2);
         for row in &after {
-            assert_eq!(row.subscription_id.as_deref(), Some(second.id.as_str()));
+            assert_eq!(row.group_id.as_deref(), Some(second.id.as_str()));
+            assert!(row.owned);
             assert!(row.identity_key.is_some());
         }
         let before_ids: Vec<&str> = before.iter().map(|row| row.id.as_str()).collect();
@@ -13225,7 +13726,7 @@ mod tests {
             .refresh_with_body(&first.id, "trojan://pw@b.example.com:443#two", 100)
             .expect("refresh works");
         let row = store.list().expect("list works").remove(0);
-        assert!(store.remove_subscription(&first.id).expect("release works"));
+        assert!(store.remove_group_link(&first.id).expect("release works"));
         store
             .update(
                 &row.id,
@@ -13236,7 +13737,7 @@ mod tests {
             )
             .expect("user claims the row");
         let second = store
-            .add_subscription("Other", "https://example.com/other.txt", "travel", true)
+            .add_group("Other", Some("https://example.com/other.txt"), true)
             .expect("second sub works");
         let outcome = store
             .refresh_with_body(&second.id, "trojan://pw@b.example.com:443#two", 200)
@@ -13244,7 +13745,7 @@ mod tests {
         assert_eq!(outcome.added, 0);
         assert_eq!(outcome.duplicates, 1);
         let kept = store.get(&row.id).expect("get works").expect("kept");
-        assert_eq!(kept.subscription_id, None, "still unowned");
+        assert!(!kept.owned, "still unowned");
         assert_eq!(kept.name, "Mine now");
     }
 
@@ -13316,7 +13817,7 @@ mod tests {
             outcome,
             RestoreOutcome {
                 configs: 1,
-                subscriptions: 1,
+                groups: 1,
                 tombstones: 1,
                 presets: 0,
             }
@@ -13329,8 +13830,9 @@ mod tests {
         let kept = second.get(&keeper.id).expect("get works").expect("kept");
         assert!(kept.enabled, "enabled survives");
         assert_eq!(kept.group, "travel");
-        assert_eq!(kept.subscription_id.as_deref(), Some(sub.id.as_str()));
-        let subs = second.list_subscriptions().expect("subs work");
+        assert_eq!(kept.group_id.as_deref(), Some(sub.id.as_str()));
+        assert!(kept.owned);
+        let subs = second.list_groups().expect("subs work");
         assert_eq!(subs.len(), 1);
         assert_eq!(
             subs[0].last_refresh_at,
@@ -13354,12 +13856,12 @@ mod tests {
 
         assert!(
             payload
-                .starts_with("{\"schema\":\"manyproxy-library\",\"schema_version\":1,\"created\":"),
+                .starts_with("{\"schema\":\"manyproxy-library\",\"schema_version\":2,\"created\":"),
             "envelope keys lead the payload: {payload}"
         );
         let value: serde_json::Value = serde_json::from_str(&payload).expect("export parses");
         assert_eq!(value["schema"], "manyproxy-library");
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         let created = value["created"].as_i64().expect("created is unix seconds");
         assert!(
             created > 1_600_000_000,
@@ -13371,7 +13873,7 @@ mod tests {
             checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "checksum is hex, got {checksum}"
         );
-        for key in ["outbounds", "library", "subscriptions", "tombstones"] {
+        for key in ["outbounds", "library", "groups", "tombstones"] {
             assert!(value.get(key).is_some(), "payload key {key} survives");
         }
         let after_envelope = payload
@@ -13406,7 +13908,7 @@ mod tests {
             .restore_library_json(&payload)
             .expect("enveloped restore works");
         assert_eq!(outcome.configs, 3, "all seeded rows restore");
-        assert_eq!(outcome.subscriptions, 1);
+        assert_eq!(outcome.groups, 2, "the travel folder and the Nightly feed");
         assert_eq!(
             payload_without_envelope(&target.export_library_json().expect("re-export works")),
             payload_without_envelope(&payload),
@@ -13484,7 +13986,7 @@ mod tests {
         let before = std::fs::read(&path).expect("live bytes");
         let entries_before = std::fs::read_dir(&dir).expect("dir reads").count();
 
-        let future = enveloped.replace("\"schema_version\":1", "\"schema_version\":2");
+        let future = enveloped.replace("\"schema_version\":2", "\"schema_version\":3");
         let error = Store::restore_library_file(&path, &future, now_unix())
             .expect_err("future schema version refuses");
         let text = error.to_string();
@@ -13493,7 +13995,7 @@ mod tests {
             "typed refusal: {text}"
         );
         assert!(
-            text.contains("supported ≤1"),
+            text.contains("supported ≤2"),
             "names the supported version: {text}"
         );
         assert_eq!(
@@ -13548,7 +14050,7 @@ mod tests {
             .restore_library_json(&legacy)
             .expect("legacy export restores as today");
         assert_eq!(outcome.configs, 3);
-        assert_eq!(outcome.subscriptions, 1);
+        assert_eq!(outcome.groups, 2, "the travel folder and the Nightly feed");
         assert!(
             target
                 .restore_library_json("{\"library\": [], \"subscriptions\": []}")
@@ -13582,7 +14084,7 @@ mod tests {
             outcome,
             RestoreOutcome {
                 configs: 0,
-                subscriptions: 0,
+                groups: 0,
                 tombstones: 0,
                 presets: 0,
             }
@@ -13859,9 +14361,9 @@ mod tests {
         store
             .refresh_with_body(&sub.id, "trojan://pw@b.example.com:443#two", 100)
             .expect("refresh works");
-        assert!(store.remove_subscription(&sub.id).expect("release works"));
+        assert!(store.remove_group_link(&sub.id).expect("release works"));
         let second = store
-            .add_subscription("Other", "https://example.com/other.txt", "travel", true)
+            .add_group("Other", Some("https://example.com/other.txt"), true)
             .expect("second sub works");
         let outcome = store
             .refresh_with_body(&second.id, "trojan://pw@b.example.com:443#two", 200)
@@ -13900,9 +14402,9 @@ mod tests {
     fn t25_non_ascii_subscription_urls_never_panic() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let ok = store
-            .add_subscription("Intl", "https://éxample.com/sub.txt", "g", true)
+            .add_group("Intl", Some("https://éxample.com/sub.txt"), true)
             .expect("non-ascii host accepted");
-        assert_eq!(ok.group, "g");
+        assert_eq!(ok.name, "Intl");
         for url in [
             "http:/é",
             "https://",
@@ -13911,7 +14413,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    store.add_subscription("L", url, "g", true),
+                    store.add_group("L", Some(url), true),
                     Err(StoreError::Invalid(_))
                 ),
                 "rejected without panic: {url}"
@@ -14173,7 +14675,7 @@ mod tests {
 
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let error = store
-            .add_subscription("Local", "http://127.0.0.1/sub.txt", "g", true)
+            .add_group("Local", Some("http://127.0.0.1/sub.txt"), true)
             .expect_err("internal add blocked");
         assert!(
             error.to_string().contains("internal"),
@@ -14181,7 +14683,7 @@ mod tests {
         );
 
         store
-            .add_subscription("Plain", "http://example.com/sub.txt", "g", true)
+            .add_group("Plain", Some("http://example.com/sub.txt"), true)
             .expect("http add allowed");
     }
 
@@ -14227,20 +14729,14 @@ mod tests {
             "http://0177.0.0.1/x",
             "https://127.1/x",
         ] {
-            assert!(
-                Store::validated_subscription_url(url).is_err(),
-                "rejected: {url}"
-            );
+            assert!(Store::validated_group_url(url).is_err(), "rejected: {url}");
         }
         for url in [
             "https://8.8.8.8/x",
             "https://example.com/x",
             "http://example.com/x",
         ] {
-            assert!(
-                Store::validated_subscription_url(url).is_ok(),
-                "accepted: {url}"
-            );
+            assert!(Store::validated_group_url(url).is_ok(), "accepted: {url}");
         }
     }
 
@@ -14605,17 +15101,16 @@ mod tests {
     fn ticket35_stored_sub_urls_have_no_plaintext() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let created = store
-            .add_subscription(
+            .add_group(
                 "Nightly",
-                "https://example.com/sub.txt?token=SECRET-TOKEN",
-                "default",
+                Some("https://example.com/sub.txt?token=SECRET-TOKEN"),
                 true,
             )
             .expect("add works");
         let raw: String = store
             .conn
             .query_row(
-                "SELECT url FROM subscriptions WHERE id = ?1",
+                "SELECT url FROM groups WHERE id = ?1",
                 rusqlite::params![created.id.parse::<i64>().expect("numeric id")],
                 |row| row.get(0),
             )
@@ -14625,16 +15120,17 @@ mod tests {
             "subscription url column sealed at rest"
         );
         let back = store
-            .get_subscription(&created.id)
+            .get_group(&created.id)
             .expect("get works")
             .expect("row kept");
         assert_eq!(
-            back.url, "https://example.com/sub.txt?token=SECRET-TOKEN",
+            back.url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/sub.txt?token=SECRET-TOKEN"),
             "reads decrypt transparently"
         );
         assert_eq!(
             store
-                .find_subscription_by_url("https://example.com/sub.txt?token=SECRET-TOKEN")
+                .find_group_by_url("https://example.com/sub.txt?token=SECRET-TOKEN")
                 .expect("find works")
                 .map(|sub| sub.id),
             Some(created.id.clone()),
@@ -14642,7 +15138,7 @@ mod tests {
         );
         assert!(
             store
-                .find_subscription_by_url("https://example.com/other.txt")
+                .find_group_by_url("https://example.com/other.txt")
                 .expect("find works")
                 .is_none(),
             "missing url is None"
@@ -16535,7 +17031,8 @@ mod tests {
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 0,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         }
@@ -17133,39 +17630,52 @@ mod tests {
     }
 
     #[test]
-    fn ticket31_update_subscription_persists_label_url_group() {
+    fn ticket31_update_group_persists_name_and_url() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = store
-            .add_subscription("Nightly", "https://example.com/a.txt", "g1", true)
+            .add_group("Nightly", Some("https://example.com/a.txt"), true)
             .expect("seed works");
+        store
+            .refresh_with_body(&sub.id, &sub_body_two(), 100)
+            .expect("members seed");
         let updated = store
-            .update_subscription(&sub.id, "Daily", "https://example.com/b.txt", "g2")
+            .update_group(&sub.id, "Daily", Some("https://example.com/b.txt"))
             .expect("edit works");
-        assert_eq!(updated.label, "Daily");
-        assert_eq!(updated.url, "https://example.com/b.txt");
-        assert_eq!(updated.group, "g2");
+        assert_eq!(updated.name, "Daily");
+        assert_eq!(
+            updated.url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/b.txt")
+        );
         assert!(updated.auto_refresh, "edit keeps the auto flag");
-        let rows = store.list_subscriptions().expect("list works");
+        let rows = store.list_groups().expect("list works");
         assert_eq!(rows.len(), 1, "edit refreshes in place, no double row");
-        assert_eq!(rows[0].label, "Daily");
-        assert_eq!(rows[0].url, "https://example.com/b.txt");
-        assert_eq!(rows[0].group, "g2");
+        assert_eq!(rows[0].name, "Daily");
+        assert_eq!(
+            rows[0].url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/b.txt")
+        );
+        let members = store.list().expect("list works");
+        assert_eq!(members.len(), 2);
+        assert!(
+            members.iter().all(|row| row.group == "Daily" && row.owned),
+            "a changed link keeps its members owned, under the new name"
+        );
     }
 
     #[test]
-    fn ticket31_update_subscription_rejects_bad_input_and_ghosts() {
+    fn ticket31_update_group_rejects_bad_input_and_ghosts() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = store
-            .add_subscription("Nightly", "https://example.com/a.txt", "g", true)
+            .add_group("Nightly", Some("https://example.com/a.txt"), true)
             .expect("seed works");
-        for (label, url) in [
+        for (name, url) in [
             ("", "https://example.com/b.txt"),
             ("   ", "https://example.com/b.txt"),
             ("Daily", "ftp://example.com/b.txt"),
             ("Daily", "http://127.0.0.1/b.txt"),
         ] {
             let error = store
-                .update_subscription(&sub.id, label, url, "g2")
+                .update_group(&sub.id, name, Some(url))
                 .expect_err("bad edit must fail");
             assert!(
                 matches!(error, StoreError::Invalid(_)),
@@ -17176,16 +17686,15 @@ mod tests {
                 "no URL in error, got {error}"
             );
         }
-        let kept = store
-            .get_subscription(&sub.id)
-            .expect("get works")
-            .expect("kept");
-        assert_eq!(kept.label, "Nightly", "record unchanged");
-        assert_eq!(kept.url, "https://example.com/a.txt");
-        assert_eq!(kept.group, "g");
+        let kept = store.get_group(&sub.id).expect("get works").expect("kept");
+        assert_eq!(kept.name, "Nightly", "record unchanged");
+        assert_eq!(
+            kept.url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/a.txt")
+        );
         assert!(
             matches!(
-                store.update_subscription("9999", "x", "https://example.com/x.txt", "g"),
+                store.update_group("9999", "x", Some("https://example.com/x.txt")),
                 Err(StoreError::NotFound(_))
             ),
             "ghost edit is NotFound"
@@ -17193,20 +17702,20 @@ mod tests {
     }
 
     #[test]
-    fn ticket31_find_subscription_by_url_matches_trimmed() {
+    fn ticket31_find_group_by_url_matches_trimmed() {
         let mut store = Store::open_in_memory().expect("in-memory store opens");
         let sub = store
-            .add_subscription("Nightly", "https://example.com/a.txt", "g", true)
+            .add_group("Nightly", Some("https://example.com/a.txt"), true)
             .expect("seed works");
         let found = store
-            .find_subscription_by_url("  https://example.com/a.txt  ")
+            .find_group_by_url("  https://example.com/a.txt  ")
             .expect("lookup works")
             .expect("dup found");
         assert_eq!(found.id, sub.id);
-        assert_eq!(found.label, "Nightly");
+        assert_eq!(found.name, "Nightly");
         assert!(
             store
-                .find_subscription_by_url("https://example.com/other.txt")
+                .find_group_by_url("https://example.com/other.txt")
                 .expect("lookup works")
                 .is_none(),
             "other URL finds nothing"
@@ -17557,7 +18066,7 @@ mod tests {
             "aborted writes leave no rows"
         );
         let kept = store
-            .get_subscription(&sub.id)
+            .get_group(&sub.id)
             .expect("get works")
             .expect("sub kept");
         assert_eq!(
@@ -18113,26 +18622,35 @@ mod tests {
             .expect("version reads");
         assert_eq!(version, Store::SCHEMA_VERSION, "migrated fully");
 
-        let subs = store.list_subscriptions().expect("subs list");
+        let subs = store.list_groups().expect("groups list");
         assert_eq!(subs.len(), 1);
         assert_eq!(subs[0].interval_secs, 86_400, "default interval");
 
         let raw_url: String = store
             .conn
-            .query_row("SELECT url FROM subscriptions", [], |r| r.get(0))
+            .query_row("SELECT url FROM groups", [], |r| r.get(0))
             .expect("raw url reads");
         assert!(
             !raw_url.contains("example.com"),
-            "subscription url column sealed at rest"
+            "group url column sealed at rest"
         );
         assert_eq!(
-            subs[0].url, "https://example.com/a.txt",
+            subs[0].url.as_ref().map(|u| u.expose()),
+            Some("https://example.com/a.txt"),
             "reads decrypt transparently"
+        );
+        assert_eq!(
+            subs[0].name, "S",
+            "the feed's label becomes the group's name"
         );
 
         let rows = store.list().expect("rows list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "V4Row");
+        assert!(
+            rows[0].group_id.is_none() && !rows[0].owned,
+            "a v4 row in the default label is Ungrouped"
+        );
 
         drop(store);
         let store2 = Store::open_file(&v4_path).expect("reopen works");
@@ -18144,12 +18662,12 @@ mod tests {
 
         let fresh = Store::open_in_memory().expect("fresh opens");
         for (table, column) in [
-            ("subscriptions", "interval_secs"),
+            ("groups", "interval_secs"),
             ("route_presets", "description"),
             ("route_presets", "is_builtin"),
             ("route_presets", "last_used_at"),
             ("route_presets", "locked"),
-            ("subscription_tombstones", "subscription_url"),
+            ("group_tombstones", "rotation_core"),
         ] {
             assert!(
                 fresh.column_exists(table, column).expect("fresh probe"),
@@ -18272,11 +18790,14 @@ mod tests {
         );
     }
 
+    /// A tombstone belongs to the group record, not to the url: relinking
+    /// the same group keeps the user's delete honored, while a new group on
+    /// the same url starts clean.
     #[test]
-    fn t40_tombstone_url_keyed_survives_resubscribe() {
+    fn t40_tombstone_survives_relinking_the_same_group() {
         let mut store = Store::open_in_memory().expect("in-memory opens");
         let sub = store
-            .add_subscription("S", "https://example.com/feed.txt", "g", true)
+            .add_group("S", Some("https://example.com/feed.txt"), true)
             .expect("sub seeds");
         let body_one = "vless://11111111-2222-4333-8444-555555555555@198.51.100.9:443?encryption=none&security=tls#One";
         let body_two = format!(
@@ -18294,21 +18815,32 @@ mod tests {
             .clone();
         assert!(store.remove(&victim.id).expect("delete works"));
 
-        assert!(store.remove_subscription(&sub.id).expect("unsub works"));
-
-        let sub2 = store
-            .add_subscription("S2", "https://example.com/feed.txt", "g", true)
-            .expect("re-add works");
+        assert!(store.remove_group_link(&sub.id).expect("unlink works"));
+        store
+            .update_group(&sub.id, "S", Some("https://example.com/feed.txt"))
+            .expect("relink works");
         let outcome = store
-            .refresh_with_body(&sub2.id, &body_two, 2_000)
+            .refresh_with_body(&sub.id, &body_two, 2_000)
             .expect("refresh works");
         assert_eq!(
             outcome.skipped, 1,
-            "delete stays honored across re-subscribe"
+            "delete stays honored across unlink and relink"
         );
         let rows = store.list().expect("list works");
         assert_eq!(rows.len(), 1, "only the non-deleted member lands");
         assert_eq!(rows[0].name, "Two");
+
+        let other = store
+            .add_group("S2", Some("https://example.com/feed.txt"), true)
+            .expect("a second group on the same url adds");
+        let outcome = store
+            .refresh_with_body(&other.id, body_one, 3_000)
+            .expect("refresh works");
+        assert_eq!(
+            outcome.added, 1,
+            "a different group on the same url starts clean: the tombstone was about S"
+        );
+        assert_eq!(outcome.skipped, 0);
     }
 
     #[test]
@@ -18525,17 +19057,17 @@ mod tests {
     fn t45_sub_interval_honored_by_due() {
         let mut store = Store::open_in_memory().expect("in-memory opens");
         let sub = store
-            .add_subscription("Nightly", "https://example.com/sub.txt", "g", true)
+            .add_group("Nightly", Some("https://example.com/sub.txt"), true)
             .expect("seed works");
         assert_eq!(sub.interval_secs, DEFAULT_AUTO_REFRESH_SECS);
         assert_eq!(sub.last_refresh_at, None);
         let now = 1_700_000_000;
 
         let hourly = store
-            .set_subscription_interval(&sub.id, 3_600)
+            .set_group_interval(&sub.id, 3_600)
             .expect("interval sets");
         assert_eq!(hourly.interval_secs, 3_600);
-        let fresh = Subscription {
+        let fresh = Group {
             last_refresh_at: Some(now - 100),
             ..hourly.clone()
         };
@@ -18543,14 +19075,14 @@ mod tests {
             !due_for_refresh_for(&fresh, now),
             "fresh hourly sub not due"
         );
-        let stale = Subscription {
+        let stale = Group {
             last_refresh_at: Some(now - 7_200),
             ..hourly
         };
         assert!(due_for_refresh_for(&stale, now), "stale hourly sub due");
 
         assert!(
-            store.set_subscription_interval("9999", 60).is_err(),
+            store.set_group_interval("9999", 60).is_err(),
             "unknown id fails loudly"
         );
     }
@@ -18719,11 +19251,11 @@ mod tests {
     fn t40_per_sub_interval_honored() {
         let mut store = Store::open_in_memory().expect("in-memory opens");
         let sub = store
-            .add_subscription("S", "https://example.com/a.txt", "g", true)
+            .add_group("S", Some("https://example.com/a.txt"), true)
             .expect("sub seeds");
         assert_eq!(sub.interval_secs, 86_400);
         let updated = store
-            .set_subscription_interval(&sub.id, 3_600)
+            .set_group_interval(&sub.id, 3_600)
             .expect("interval writes");
         assert_eq!(updated.interval_secs, 3_600);
         assert!(
@@ -18733,13 +19265,10 @@ mod tests {
         store
             .refresh_with_body(&sub.id, "[]", 10_000)
             .expect("refresh stamps time");
-        let back = store
-            .get_subscription(&sub.id)
-            .expect("get works")
-            .expect("kept");
+        let back = store.get_group(&sub.id).expect("get works").expect("kept");
 
         let _ = back;
-        let due_sub = Subscription {
+        let due_sub = Group {
             interval_secs: 3_600,
             last_refresh_at: Some(10_000),
             auto_refresh: true,
@@ -19180,18 +19709,41 @@ mod tests {
         let mut a = valid_input("A");
         a.group = "g1".to_string();
         store.add(a).expect("add works");
+        let g1 = group_id(&store, "g1");
         assert_eq!(
             store
-                .rename_group("  g1  ", "  team  ")
+                .rename_group(&g1, "  team  ")
                 .expect("padded rename works")
                 .rows,
             1,
-            "old and new both trim"
+            "the new name trims"
+        );
+        assert_eq!(
+            store.get_group(&g1).expect("get works").expect("kept").name,
+            "team"
         );
         assert!(
-            store.delete_group(" team ").is_err(),
-            "padded delete still sees the moved row (refuses, never a false-empty Ok)"
+            matches!(store.delete_group(" 99999 "), Err(StoreError::NotFound(_))),
+            "a padded id with no record is NotFound, never a false-empty Ok"
         );
+        store
+            .move_to_group(&ids(&store), DEFAULT_GROUP)
+            .expect("rows moved out");
+        store.delete_group(&g1).expect("the emptied group deletes");
+        assert!(
+            store.list().expect("list works")[0].group_id.is_none(),
+            "the rows sit in Ungrouped"
+        );
+    }
+
+    /// Every listed row's id, for moving a whole group's rows in one call.
+    fn ids(store: &Store) -> Vec<String> {
+        store
+            .list()
+            .expect("list works")
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
     }
 
     #[cfg(windows)]
@@ -21176,7 +21728,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version reads");
-        assert_eq!(version, 8, "schema advanced past the removed kinds");
+        assert_eq!(version, 9, "schema advanced past the removed kinds");
         let backups = siblings_starting_with(&dir, "library.db.bak-");
         assert_eq!(backups.len(), 1, "the delete backed the library up once");
         let note: serde_json::Value = serde_json::from_str(
@@ -21251,7 +21803,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version reads");
-        assert_eq!(version, 8, "the version advances with nothing to remove");
+        assert_eq!(version, 9, "the version advances with nothing to remove");
         assert!(
             siblings_starting_with(&dir, "library.db.bak-").is_empty(),
             "nothing to delete, so nothing to back up"
@@ -21319,5 +21871,649 @@ mod tests {
             !generic.contains("another engine"),
             "the generic message does not blame an engine: {generic}"
         );
+    }
+
+    /// A v8 library as the last pre-groups build left it: feeds in
+    /// `subscriptions`, rows pointing at them by `subscription_id`, labels
+    /// free text. Built with a raw connection so every Store door is bypassed.
+    mod v9_migration_tests {
+        use super::*;
+
+        struct V8Row {
+            name: &'static str,
+            grp: &'static str,
+            feed: Option<i64>,
+        }
+
+        fn row(name: &'static str, grp: &'static str, feed: Option<i64>) -> V8Row {
+            V8Row { name, grp, feed }
+        }
+
+        fn sealed_params() -> String {
+            crate::keystore::install_test_keystore();
+            Store::seal_or_fail("{}").expect("seal works")
+        }
+
+        /// Writes a v8 library at `dir/library.db` and returns the path.
+        /// `feeds` are inserted in order, so their ids are 1..=n.
+        fn v8_library(
+            dir: &Path,
+            feeds: &[(&str, &str)],
+            rows: &[V8Row],
+            tombs: &[(&str, &str)],
+        ) -> PathBuf {
+            let path = dir.join("library.db");
+            let conn = rusqlite::Connection::open(&path).expect("v8 file opens");
+            conn.execute_batch(
+                "CREATE TABLE proxy_configs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   name TEXT NOT NULL, protocol TEXT NOT NULL DEFAULT 'vless',
+                   params TEXT NOT NULL DEFAULT '{}', grp TEXT NOT NULL DEFAULT 'default',
+                   enabled INTEGER NOT NULL DEFAULT 0, bind_ip TEXT NOT NULL DEFAULT '127.0.0.1',
+                   port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+                   subscription_id TEXT, identity_key TEXT,
+                   adoptable INTEGER NOT NULL DEFAULT 0, synced_params TEXT,
+                   preset_id TEXT, traffic_rx INTEGER NOT NULL DEFAULT 0,
+                   traffic_tx INTEGER NOT NULL DEFAULT 0,
+                   sort_order INTEGER NOT NULL DEFAULT 0
+                 ) STRICT;
+                 CREATE TABLE subscriptions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL,
+                   url TEXT NOT NULL, grp TEXT NOT NULL DEFAULT 'default',
+                   auto_refresh INTEGER NOT NULL DEFAULT 1, last_refresh_at INTEGER,
+                   last_error TEXT, failures TEXT NOT NULL DEFAULT '[]',
+                   interval_secs INTEGER NOT NULL DEFAULT 86400,
+                   quota_used INTEGER, quota_total INTEGER, quota_expire INTEGER
+                 ) STRICT;
+                 CREATE TABLE subscription_tombstones (
+                   subscription_id TEXT NOT NULL, identity_key TEXT NOT NULL,
+                   subscription_url TEXT, rotation_core TEXT,
+                   PRIMARY KEY (subscription_id, identity_key)) STRICT;
+                 CREATE TABLE health_snapshots (
+                   config_id TEXT PRIMARY KEY, at INTEGER NOT NULL,
+                   kind TEXT NOT NULL DEFAULT 'url-test', latency_ms INTEGER, error TEXT) STRICT;
+                 CREATE TABLE health_history (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, config_id TEXT NOT NULL,
+                   at INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'url-test',
+                   latency_ms INTEGER, error TEXT) STRICT;
+                 CREATE TABLE route_presets (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                   source TEXT NOT NULL DEFAULT 'manual', source_url TEXT,
+                   rules_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER,
+                   description TEXT, is_builtin INTEGER NOT NULL DEFAULT 0,
+                   last_used_at INTEGER, locked INTEGER NOT NULL DEFAULT 0) STRICT;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '') STRICT;
+                 CREATE TABLE rule_sets (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                   url TEXT NOT NULL, file_name TEXT NOT NULL UNIQUE,
+                   bytes INTEGER NOT NULL, downloaded_at INTEGER NOT NULL) STRICT;
+                 CREATE INDEX idx_proxy_configs_subscription ON proxy_configs(subscription_id);
+                 CREATE INDEX idx_proxy_configs_identity ON proxy_configs(subscription_id, identity_key);
+                 CREATE INDEX idx_tombstones_url ON subscription_tombstones(subscription_url, identity_key);
+                 CREATE INDEX idx_tombstones_core ON subscription_tombstones(subscription_url, rotation_core);
+                 PRAGMA user_version = 8;",
+            )
+            .expect("v8 ddl works");
+            let sealed = sealed_params();
+            for (label, grp) in feeds {
+                conn.execute(
+                    "INSERT INTO subscriptions (label, url, grp, auto_refresh)
+                     VALUES (?1, 'https://example.com/feed.txt', ?2, 1)",
+                    params![label, grp],
+                )
+                .expect("feed seeds");
+            }
+            for v8row in rows {
+                conn.execute(
+                    "INSERT INTO proxy_configs
+                       (name, protocol, params, grp, enabled, bind_ip, port, subscription_id,
+                        identity_key, sort_order)
+                     VALUES (?1, 'vless', ?2, ?3, 0, '127.0.0.1', 10801, ?4, ?5, 999999)",
+                    params![
+                        v8row.name,
+                        sealed,
+                        v8row.grp,
+                        v8row.feed.map(|id| id.to_string()),
+                        v8row.feed.map(|_| format!("{}\0key", v8row.name)),
+                    ],
+                )
+                .expect("row seeds");
+            }
+            for (feed, key) in tombs {
+                conn.execute(
+                    "INSERT INTO subscription_tombstones (subscription_id, identity_key)
+                     VALUES (?1, ?2)",
+                    params![feed, key],
+                )
+                .expect("tombstone seeds");
+            }
+            path
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "manyproxy-v9-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock works")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir works");
+            dir
+        }
+
+        fn open(dir: &Path) -> Store {
+            Store::open_file(&dir.join("library.db")).expect("v8 file opens and migrates")
+        }
+
+        fn names(store: &Store) -> Vec<String> {
+            store
+                .list_groups()
+                .expect("groups list")
+                .into_iter()
+                .map(|group| group.name)
+                .collect()
+        }
+
+        fn group_named(store: &Store, name: &str) -> Group {
+            store
+                .list_groups()
+                .expect("groups list")
+                .into_iter()
+                .find(|group| group.name == name)
+                .unwrap_or_else(|| panic!("no group named {name:?}: {:?}", names(store)))
+        }
+
+        fn membership(store: &Store) -> Vec<(String, Option<String>, bool)> {
+            let mut rows: Vec<(String, Option<String>, bool)> = store
+                .list()
+                .expect("rows list")
+                .iter()
+                .map(|row| (row.name.clone(), row.group_id.clone(), row.owned))
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        fn m(name: &str, group: Option<&str>, owned: bool) -> (String, Option<String>, bool) {
+            (name.to_string(), group.map(str::to_string), owned)
+        }
+
+        #[test]
+        fn v9_feed_members_follow_their_feed() {
+            let dir = temp_dir("feed");
+            v8_library(
+                &dir,
+                &[("Northwind", "work")],
+                &[
+                    row("a", "work", Some(1)),
+                    row("b", "work", Some(1)),
+                    row("c", "work", Some(1)),
+                ],
+                &[],
+            );
+            let store = open(&dir);
+            assert_eq!(names(&store), vec!["Northwind"], "the feed is the group");
+            let feed = group_named(&store, "Northwind");
+            assert_eq!(
+                feed.url.as_ref().map(|u| u.expose()),
+                Some("https://example.com/feed.txt")
+            );
+            assert_eq!(feed.id, "1", "the feed keeps its id");
+            assert_eq!(
+                membership(&store),
+                vec![
+                    m("a", Some(&feed.id), true),
+                    m("b", Some(&feed.id), true),
+                    m("c", Some(&feed.id), true)
+                ],
+                "every member sits in the feed's group, owned"
+            );
+            assert!(
+                store
+                    .list()
+                    .expect("rows")
+                    .iter()
+                    .all(|r| r.group == "Northwind"),
+                "the row label is the group's name, not the old folder label"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_two_feeds_on_one_label_split() {
+            let dir = temp_dir("split");
+            v8_library(
+                &dir,
+                &[("A", "work"), ("B", "work")],
+                &[
+                    row("a1", "work", Some(1)),
+                    row("a2", "work", Some(1)),
+                    row("b1", "work", Some(2)),
+                ],
+                &[],
+            );
+            let store = open(&dir);
+            let mut got = names(&store);
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["A", "B"],
+                "no group named after the label: {got:?}"
+            );
+            let a = group_named(&store, "A");
+            let b = group_named(&store, "B");
+            assert_eq!(
+                membership(&store),
+                vec![
+                    m("a1", Some(&a.id), true),
+                    m("a2", Some(&a.id), true),
+                    m("b1", Some(&b.id), true),
+                ],
+                "members follow the feed they pointed at"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_manual_rows_beside_a_feed_get_their_own_manual_group() {
+            let dir = temp_dir("manual");
+            v8_library(
+                &dir,
+                &[("Northwind", "work")],
+                &[
+                    row("fed", "work", Some(1)),
+                    row("hand", "work", None),
+                    row("hand2", "work", None),
+                ],
+                &[],
+            );
+            let store = open(&dir);
+            let mut got = names(&store);
+            got.sort();
+            assert_eq!(got, vec!["Northwind", "work"]);
+            let feed = group_named(&store, "Northwind");
+            let manual = group_named(&store, "work");
+            assert!(feed.url.is_some(), "the feed keeps its link");
+            assert!(manual.url.is_none(), "the label's group is manual");
+            assert_eq!(
+                membership(&store),
+                vec![
+                    m("fed", Some(&feed.id), true),
+                    m("hand", Some(&manual.id), false),
+                    m("hand2", Some(&manual.id), false),
+                ]
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_manual_label_colliding_with_a_feed_name_is_suffixed() {
+            let dir = temp_dir("collide");
+            v8_library(
+                &dir,
+                &[("work", "elsewhere")],
+                &[row("fed", "elsewhere", Some(1)), row("hand", "work", None)],
+                &[],
+            );
+            let store = open(&dir);
+            let mut got = names(&store);
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["work", "work (manual)"],
+                "the feed keeps the bare name"
+            );
+            let feed = group_named(&store, "work");
+            let manual = group_named(&store, "work (manual)");
+            assert!(feed.url.is_some());
+            assert!(manual.url.is_none());
+            assert_eq!(
+                membership(&store),
+                vec![
+                    m("fed", Some(&feed.id), true),
+                    m("hand", Some(&manual.id), false)
+                ]
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_two_feeds_on_one_label_and_a_manual_label_all_get_distinct_names() {
+            let dir = temp_dir("collide2");
+            v8_library(
+                &dir,
+                &[("A", "work"), ("B", "work"), ("B", "work")],
+                &[
+                    row("a", "work", Some(1)),
+                    row("b", "work", Some(2)),
+                    row("b2", "work", Some(3)),
+                ],
+                &[],
+            );
+            let store = open(&dir);
+            let mut got = names(&store);
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["A", "B", "B (feed)"],
+                "a second feed on a taken label is suffixed: {got:?}"
+            );
+            assert_eq!(store.list().expect("rows").len(), 3);
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_default_label_stays_ungrouped() {
+            let dir = temp_dir("default");
+            v8_library(
+                &dir,
+                &[],
+                &[row("x", "default", None), row("y", "default", None)],
+                &[],
+            );
+            let store = open(&dir);
+            assert!(names(&store).is_empty(), "default is never a groups row");
+            assert_eq!(
+                membership(&store),
+                vec![m("x", None, false), m("y", None, false)],
+                "Ungrouped rows carry no group id"
+            );
+            let mut fresh = Store::open_in_memory().expect("fresh opens");
+            let mut a = valid_input("A");
+            a.group = String::new();
+            let created = fresh.add(a).expect("add works");
+            assert!(
+                created.group_id.is_none(),
+                "a fresh default row is Ungrouped too"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_tombstones_follow_the_feed_and_lose_the_url_column() {
+            let dir = temp_dir("tombs");
+            v8_library(
+                &dir,
+                &[("F", "work")],
+                &[],
+                &[
+                    ("1", concat!("vless\0a.example.com\0", "443\0k")),
+                    ("1", concat!("vless\0b.example.com\0", "443\0k")),
+                ],
+            );
+            let store = open(&dir);
+            let cols: Vec<String> = store
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('group_tombstones')")
+                .expect("pragma")
+                .query_map([], |r| r.get::<_, String>(0))
+                .expect("cols")
+                .map(|r| r.expect("col"))
+                .collect();
+            assert_eq!(
+                cols,
+                vec!["group_id", "identity_key", "rotation_core"],
+                "url dropped, core kept"
+            );
+            let rows: Vec<(String, String, Option<String>)> = store
+                .conn
+                .prepare("SELECT group_id, identity_key, rotation_core FROM group_tombstones ORDER BY identity_key")
+                .expect("query")
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .expect("rows")
+                .map(|r| r.expect("row"))
+                .collect();
+            assert_eq!(rows.len(), 2);
+            for (gid, key, core) in &rows {
+                assert_eq!(gid, "1", "the tombstone follows the feed's id");
+                let expected =
+                    format!("{}\0443", key.split('\0').nth(1).expect("key has a server"));
+                assert_eq!(
+                    core.as_deref(),
+                    Some(expected.as_str()),
+                    "the core was derived from the key"
+                );
+            }
+            assert!(
+                store
+                    .list()
+                    .expect("rows")
+                    .iter()
+                    .all(|r| r.group_id.is_none()),
+                "no rows were filed"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_open_twice_is_a_no_op_the_second_time() {
+            let dir = temp_dir("twice");
+            v8_library(
+                &dir,
+                &[("Northwind", "work")],
+                &[row("a", "work", Some(1)), row("hand", "other", None)],
+                &[],
+            );
+            let first = open(&dir);
+            let version: i64 = first
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("version reads");
+            assert_eq!(version, Store::SCHEMA_VERSION);
+            let before = membership(&first);
+            let names_before = names(&first);
+            let groups_before = first.list_groups().expect("groups");
+            drop(first);
+            let second = open(&dir);
+            assert_eq!(membership(&second), before, "a second open changes nothing");
+            assert_eq!(names(&second), names_before);
+            assert_eq!(second.list_groups().expect("groups"), groups_before);
+            let version2: i64 = second
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("version reads");
+            assert_eq!(version2, Store::SCHEMA_VERSION);
+            assert_eq!(
+                siblings_starting_with(&dir, "library.db.bak-").len(),
+                1,
+                "exactly one backup: the second open has nothing to migrate"
+            );
+            drop(second);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Tables, their columns and their indexes, compared by name and
+        /// type: a v8 file that migrated must be schema-wise the same library
+        /// as one created fresh. (Column *order* is not compared: an ALTER
+        /// appends, the fresh DDL declares in place.)
+        fn schema_shape(store: &Store) -> Vec<(String, String, String)> {
+            let mut out: Vec<(String, String, String)> = Vec::new();
+            let tables: Vec<String> = store
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .expect("tables")
+                .query_map([], |r| r.get(0))
+                .expect("map")
+                .map(|r| r.expect("table"))
+                .collect();
+            for table in &tables {
+                let mut stmt = store
+                    .conn
+                    .prepare(&format!(
+                        "SELECT name, type FROM pragma_table_info('{table}')"
+                    ))
+                    .expect("cols");
+                let cols = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .expect("map")
+                    .map(|r| r.expect("col"))
+                    .collect::<Vec<_>>();
+                for (name, kind) in cols {
+                    out.push((table.clone(), name, kind));
+                }
+            }
+            let indexes: Vec<String> = store
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+                .expect("indexes")
+                .query_map([], |r| r.get(0))
+                .expect("map")
+                .map(|r| r.expect("index"))
+                .collect();
+            for index in indexes {
+                out.push(("index".to_string(), index, String::new()));
+            }
+            out.sort();
+            out
+        }
+
+        #[test]
+        fn v9_fresh_library_has_the_v9_schema_and_matches_a_migrated_one() {
+            let fresh = Store::open_in_memory().expect("fresh opens");
+            let fresh_tables: Vec<String> = fresh
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .expect("tables")
+                .query_map([], |r| r.get(0))
+                .expect("map")
+                .map(|r| r.expect("table"))
+                .collect();
+            assert!(
+                !fresh_tables
+                    .iter()
+                    .any(|t| t == "subscriptions" || t == "subscription_tombstones"),
+                "a fresh library never has the pre-v9 tables: {fresh_tables:?}"
+            );
+            for wanted in ["groups", "group_tombstones"] {
+                assert!(
+                    fresh_tables.iter().any(|t| t == wanted),
+                    "fresh has {wanted}"
+                );
+            }
+            let version: i64 = fresh
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("version reads");
+            assert_eq!(version, 9, "a fresh library is stamped v9 directly");
+
+            let dir = temp_dir("shape");
+            v8_library(&dir, &[("F", "g")], &[row("a", "g", Some(1))], &[]);
+            let migrated = open(&dir);
+            assert_eq!(
+                schema_shape(&migrated),
+                schema_shape(&fresh),
+                "a migrated v8 file and a fresh library are the same schema"
+            );
+            drop(migrated);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn v9_migration_backs_up_a_file_library_first() {
+            let dir = temp_dir("backup");
+            v8_library(&dir, &[("F", "g")], &[row("a", "g", Some(1))], &[]);
+            assert!(
+                siblings_starting_with(&dir, "library.db.bak-").is_empty(),
+                "no backup before the open"
+            );
+            let store = open(&dir);
+            let backups = siblings_starting_with(&dir, "library.db.bak-");
+            assert_eq!(backups.len(), 1, "the migration backed the library up once");
+            let backup = rusqlite::Connection::open_with_flags(
+                &backups[0],
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .expect("the backup opens read-only");
+            let version: i64 = backup
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("version reads");
+            assert_eq!(version, 8, "the backup is the pre-migration undo point");
+            let subs: i64 = backup
+                .query_row("SELECT COUNT(*) FROM subscriptions", [], |r| r.get(0))
+                .expect("the backup still has the feed table");
+            assert_eq!(subs, 1);
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// The pre-v9 backfill resolves a url-less tombstone's rotation core
+        /// from its identity key while the feed table still exists; the url
+        /// column it also filled is dropped right after, so only the core
+        /// survives into v9.
+        #[test]
+        fn v9_backfill_keeps_the_rotation_core_and_drops_the_url() {
+            let dir = temp_dir("backfill");
+            v8_library(
+                &dir,
+                &[("F", "g")],
+                &[],
+                &[("1", concat!("trojan\0a.example.com\0", "443\0pw"))],
+            );
+            let store = open(&dir);
+            let (core, url_col): (Option<String>, i64) = store
+                .conn
+                .query_row(
+                    "SELECT rotation_core,
+                            (SELECT COUNT(*) FROM pragma_table_info('group_tombstones') WHERE name = 'subscription_url')
+                     FROM group_tombstones",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("tomb reads");
+            assert_eq!(
+                core.as_deref(),
+                Some(concat!("a.example.com\0", "443")),
+                "the core was backfilled"
+            );
+            assert_eq!(url_col, 0, "the url column did not survive the migration");
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// A feed url sealed for another machine cannot be resolved by the
+        /// backfill; the open must still succeed, with the tombstone kept.
+        #[test]
+        fn v9_foreign_sealed_feed_url_never_aborts_the_migration() {
+            let dir = temp_dir("foreign");
+            let path = v8_library(
+                &dir,
+                &[("F", "g")],
+                &[],
+                &[("1", concat!("trojan\0a.example.com\0", "443\0pw"))],
+            );
+            rusqlite::Connection::open(&path)
+                .expect("raw opens")
+                .execute("UPDATE subscriptions SET url = 'dpapi1:!!!'", [])
+                .expect("foreign seal plants");
+            let store = open(&dir);
+            let tombs: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM group_tombstones", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(tombs, 1, "the tombstone survived");
+            let (groups, quarantined) = store.list_groups_with_quarantine().expect("groups list");
+            assert!(groups.is_empty(), "the unreadable url is not listed");
+            assert_eq!(quarantined.len(), 1, "it is named instead");
+            assert_eq!(quarantined[0].id, "1");
+            let raw: String = store
+                .conn
+                .query_row("SELECT url FROM groups WHERE id = 1", [], |r| r.get(0))
+                .expect("raw url reads");
+            assert_eq!(
+                raw, "dpapi1:!!!",
+                "the sealed value travelled across untouched"
+            );
+            drop(store);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }

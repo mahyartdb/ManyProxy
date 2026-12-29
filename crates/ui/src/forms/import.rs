@@ -2,8 +2,8 @@
 //! about it before a row exists.
 //!
 //! Belongs: the intake's shape (typed text, picked files, dropped paths), the
-//! decision between importing at once, showing a preview, adding a
-//! subscription and refusing, the file names the preview shows, and the words
+//! decision between importing at once, showing a preview, adding a group link
+//! and refusing, the file names the preview shows, and the words
 //! for a refused link. Not here: the parsing (`manyproxy_core::import_text`,
 //! `import_multi_file_contents`), the store write (the worker), or the
 //! dialog's layout (`crate::sheet`).
@@ -125,8 +125,8 @@ impl Preview {
 pub enum Verdict {
     /// One clean paste: import it now, no dialog.
     Direct,
-    /// A single subscription address: a source to add, not configs.
-    Subscription { url: String },
+    /// A single group link address: a group to add, not configs.
+    GroupLink { url: String },
     /// A file, or more than one source: show the preview first.
     Preview,
     /// Nothing importable was handed over: say why, write nothing.
@@ -192,16 +192,16 @@ pub fn decide(intake: &Intake) -> Verdict {
     }
     let text = intake.text.trim();
     if intake.is_paste() {
-        // A subscription address or an add-subscription link is a source to
-        // add: the batch path reads an `https://` line as a broken proxy.
+        // A group link address or an add-link is a group to add: the batch
+        // path reads an `https://` line as a broken proxy.
         if is_bare_http_url(text) {
-            return Verdict::Subscription {
+            return Verdict::GroupLink {
                 url: text.to_owned(),
             };
         }
         if is_addsub_attempt(text) {
             return match manyproxy_core::parse_addsub_link(text) {
-                Ok(request) => Verdict::Subscription { url: request.url },
+                Ok(request) => Verdict::GroupLink { url: request.url },
                 Err(error) => Verdict::Refused {
                     words: tf!(
                         "import.sub.refused",
@@ -483,10 +483,10 @@ mod tests {
     }
 
     #[test]
-    fn a_subscription_address_is_a_source_not_a_broken_proxy() {
+    fn a_group_link_is_a_group_not_a_broken_proxy() {
         assert_eq!(
             decide(&Intake::pasted("https://example.com/sub.txt")),
-            Verdict::Subscription {
+            Verdict::GroupLink {
                 url: "https://example.com/sub.txt".to_owned()
             }
         );

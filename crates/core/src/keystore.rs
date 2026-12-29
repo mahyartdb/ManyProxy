@@ -214,7 +214,7 @@ static PROCESS_KEYSTORE: std::sync::LazyLock<
 /// Routes every `seal_native`/`open_native`/`delete_native` call of this
 /// process to an in-memory keystore, for tests. Process-global, because
 /// commits also run on threads other than the one that opened the store
-/// (subscription refresh, the engine), and the first, thread-local seam
+/// (group refresh, the engine), and the first, thread-local seam
 /// missed them: 35 Linux failures were exactly that leak. nextest runs each
 /// test in its own process, so entries do not bleed between tests. Ids are
 /// 128 random bits from `seal_via`, so entries never collide and nothing is

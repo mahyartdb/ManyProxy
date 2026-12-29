@@ -216,6 +216,25 @@ pub fn filter_row(app: &App, kit: &'static Kit, layer: &mut Vec<El>) -> El {
         .child(protocol_menu)
         .child(filter_menu)
         .child(el().key("filter-spacer").grow(1.0).a11y_hidden());
+    // The filtered count appears only while a filter or a search narrows the
+    // view (an unfiltered `N of N` says nothing), and only while the tab
+    // shows a scope rather than a page.
+    if has_filter
+        && matches!(&app.nav, crate::nav::NavSelection::Scope(scope) if scope == &app.scope)
+    {
+        bar = bar.child(
+            text(tf!(
+                "filter.count",
+                shown = app.visible.len(),
+                total = app.scope_total()
+            ))
+            .key("filter-count")
+            .role("status")
+            .font(kit.ty.mono.features("'tnum' 1"))
+            .color(kit.c.text_muted)
+            .truncate(),
+        );
+    }
     if let Some((words, color)) = status {
         bar = bar.child(
             text(words.clone())

@@ -1,4 +1,4 @@
-//! Share-link and subscription parsing into `NewConfig`, plus open-with classification.
+//! Share-link and feed parsing into `NewConfig`, plus open-with classification.
 //! Belongs: turning text and URLs into import candidates and batch results.
 //! Not here: dialogs, store commits, engine calls.
 use std::collections::{HashMap, HashSet};
@@ -3234,9 +3234,13 @@ pub fn is_library_export(text: &str) -> bool {
                 .get("schema")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|schema| schema == crate::store::LIBRARY_EXPORT_SCHEMA);
+            // Pre-v9 exports carry `subscriptions`; v9 writes `groups`. Both
+            // are library exports, and a restore still reads either.
+            let group_section = matches!(map.get("groups"), Some(serde_json::Value::Array(_)))
+                || matches!(map.get("subscriptions"), Some(serde_json::Value::Array(_)));
             enveloped
                 || (matches!(map.get("library"), Some(serde_json::Value::Array(_)))
-                    && matches!(map.get("subscriptions"), Some(serde_json::Value::Array(_))))
+                    && group_section)
         }
         _ => false,
     }
@@ -3756,6 +3760,8 @@ pub fn normalized_identity(protocol: &str, params: &str) -> String {
     }
 }
 
+/// A parsed `throne://addsub` link. `group` is the group NAME the link
+/// asks for; the store resolves it to a group record when the feed is added.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddSubRequest {
     pub url: String,
@@ -4998,10 +5004,11 @@ mod tests {
             protocol: config.protocol.clone(),
             params: config.params.clone(),
             group: "live-review".to_string(),
+            group_id: Some("live-review".to_string()),
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         };
@@ -5056,10 +5063,11 @@ mod tests {
             protocol: config.protocol.clone(),
             params: config.params.clone(),
             group: "default".to_string(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         };
@@ -5226,10 +5234,11 @@ mod tests {
             protocol: config.protocol.clone(),
             params: config.params.clone(),
             group: "default".to_string(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         };
@@ -7729,10 +7738,11 @@ mod tests {
             protocol: config.protocol.clone(),
             params: config.params.clone(),
             group: "bug-regression".to_string(),
+            group_id: Some("bug-regression".to_string()),
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }
@@ -8279,8 +8289,8 @@ mod tests {
 
         let mut body_store = Store::open_in_memory().expect("store opens");
         let sub = body_store
-            .add_subscription("Nightly", "https://example.com/sub.txt", "default", true)
-            .expect("subscription adds");
+            .add_group("Nightly", Some("https://example.com/sub.txt"), true)
+            .expect("group adds");
         // DPAPI-down is a Windows contract (see the file half above).
         #[cfg(windows)]
         {

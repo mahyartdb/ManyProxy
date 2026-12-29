@@ -106,7 +106,7 @@ const STOP: rune::Icon = rune::Icon {
 
 /// The row's Edit pencil. Missing kit feature: a pencil in `Glyphs`, so it is
 /// drawn here as the stop square is.
-const PENCIL: rune::Icon = rune::Icon {
+pub(crate) const PENCIL: rune::Icon = rune::Icon {
     name: "manyproxy-pencil",
     view: 16.0,
     body: r#"<path d="M11.6 2.4a1.4 1.4 0 0 1 2 2L6.3 11.7l-2.6.7.7-2.6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>"#,
@@ -1009,7 +1009,8 @@ mod tests {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 10801,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         };
@@ -1166,7 +1167,8 @@ mod tests {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 10801,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         };
@@ -1241,7 +1243,8 @@ mod tests {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 10801,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         };

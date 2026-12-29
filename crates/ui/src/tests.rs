@@ -87,10 +87,7 @@ impl Harness {
     }
 
     fn click(&mut self, key: &str) {
-        let (x, y) = self
-            .rt
-            .find(key)
-            .unwrap_or_else(|| panic!("{key} is not built"));
+        let (x, y) = batch_tests::row_point(&self.rt, key);
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
         self.frame();
@@ -249,6 +246,8 @@ fn status_text(rt: &Runtime<App>) -> String {
 fn the_table_shows_the_store_rows_and_the_sidebar_counts_them() {
     let mut h = Harness::new(library());
     h.load();
+    h.rt.update(|app, _| app.nav_pane.set_open(true));
+    h.frame();
 
     let rows = h.rt.state.rows.clone();
     assert_eq!(rows.len(), 4);
@@ -261,19 +260,29 @@ fn the_table_shows_the_store_rows_and_the_sidebar_counts_them() {
             row.name
         );
     }
-    // `All configs` carries the library total in its detail slot (the kit's
-    // `SidebarRow::detail`, an element keyed `detail` inside the row).
-    let row =
-        h.rt.elements()
-            .into_iter()
-            .find(|e| e.role == "listitem" && e.key.as_deref() == Some("nav-all"))
-            .expect("the nav's All configs row");
-    let detail =
-        h.rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("detail") && e.path.starts_with(&row.path))
-            .expect("the row's detail slot");
-    assert_eq!(detail.text.as_deref(), Some("4"));
+    // Each group's sidebar row carries its name and its scope total.
+    let groups = h.rt.state.groups.clone();
+    let work = groups
+        .iter()
+        .find(|group| group.name == "work")
+        .expect("the work group");
+    let personal = groups
+        .iter()
+        .find(|group| group.name == "personal")
+        .expect("the personal group");
+    for group in [work, personal] {
+        let texts = row_texts(&h.rt, &App::nav_group_key(&group.id));
+        assert!(
+            texts.iter().any(|text| text == &group.name),
+            "the sidebar names {} in {texts:?}",
+            group.name
+        );
+        assert!(
+            texts.iter().any(|text| text == "2"),
+            "the sidebar counts {}'s two rows in {texts:?}",
+            group.name
+        );
+    }
 }
 
 #[test]
@@ -870,7 +879,8 @@ fn resize_fit_clamps_and_double_click_resets() {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 12000 + i as u16,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         })
@@ -1765,8 +1775,8 @@ fn rows_reply_with(rows: Vec<ProxyConfig>, now: i64, error: Option<String>) -> R
         running: HashSet::new(),
         layout: ColumnLayout::default(),
         panes: PaneLayout::default(),
+        group_counts: Vec::new(),
         groups: Vec::new(),
-        subscriptions: Vec::new(),
         traffic: HashMap::new(),
         health: HashMap::new(),
         history: HashMap::new(),

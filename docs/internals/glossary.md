@@ -11,8 +11,9 @@ else here; they are not to be used for it.
 
 **Config**:
 One stored proxy configuration: what to connect with, and the **endpoint**
-it is served on. A config has exactly one **group** and may belong to a
-**subscription**, to a **preset**, or to neither.
+it is served on. A config sits in exactly one **group** (or in
+**Ungrouped**) and may belong to a
+**preset**, or to neither.
 _Avoid_: row (code only), profile, node, entry
 
 **Library**:
@@ -20,13 +21,16 @@ Every **config** there is, in one table. The library is the home view.
 _Avoid_: pool, collection, store (code only)
 
 **Group**:
-A named, free-text folder of **configs**. Groups are not separate records: a
-group exists because **configs** name it.
-_Avoid_: category, tag, section
+A named folder of **configs**, one record in the `groups` table. A group
+either holds a **link** and **refreshes** the **configs it owns**, or is
+manual: the user fills it by moving or adding **configs**. A group's name
+is unique; `Ungrouped` is reserved and is never a group row.
+_Avoid_: category, tag, section, feed (for a manual group)
 
 **Ungrouped**:
-The **configs** in the library's default group. The name is reserved, so
-no **group** may be called that.
+The **configs** whose `group_id` is null: the library's default holding
+pen. The name is reserved, so no **group** may be called that, and it is
+not a **group** row.
 _Avoid_: default (in user-facing copy), none
 
 **Endpoint**:
@@ -57,9 +61,8 @@ and every bulk action acts on it.
 _Avoid_: checked set, marked, highlighted
 
 **Scope**:
-What the library is narrowed to: all **configs**, one **group**,
-**Ungrouped**, or one **subscription**. Changing the scope clears the
-**selection**.
+What the library is narrowed to: all **configs**, one **group** (by its
+id), or **Ungrouped**. Changing the scope clears the **selection**.
 _Avoid_: filter (alone), view, tab
 
 **Filter**:
@@ -233,7 +236,7 @@ _Avoid_: stderr, output (alone), trace
 **Share link**:
 A proxy written as one URL, such as `vless://…`, meant to be pasted or
 opened. A share link becomes one **config**.
-_Avoid_: URI (alone), subscription link, link (alone)
+_Avoid_: URI (alone), group link (alone), link (alone)
 
 **Import**:
 Turning pasted text, a file, or several files into **configs**. Each item
@@ -266,20 +269,24 @@ A **preset** made of routing rules. It can be locked, which stops its rules
 being edited.
 _Avoid_: rule set, ruleset (alone), policy
 
-## Subscriptions
+## Groups and links
 
-**Subscription**:
-A remote list of proxies that ManyProxy fetches and turns into **configs**.
-Every **member** belongs to the subscription's **group**.
-_Avoid_: source URL, feed, remote
+**Link**:
+The **subscription URL** a **group** may hold: the group's feed. A group
+with a link **refreshes** the **configs it owns** from it; removing the
+link releases those configs as manual, deleting nothing.
+_Avoid_: subscription (alone), feed URL, source
 
 **Member**:
-A **config** that came from a **subscription**.
-_Avoid_: child, item (alone)
+A **config** a **group's link** brought in, or that the user placed in the
+group. A config carries one `owned` bit: set, the group's link manages it
+and a **refresh** may update or remove it; clear, the refresh never
+touches it.
+_Avoid_: child, item (alone), managed, tracked, linked
 
 **Owned**:
-Describes a **member** that its **subscription** still manages. A
-**refresh** updates and removes **owned** configs only.
+Describes a **config** its **group's link** brought in. A **refresh**
+updates and removes **owned** configs only.
 _Avoid_: managed, tracked, linked
 
 **Overlay**:
@@ -288,9 +295,10 @@ changes: its name, its **custom endpoint**, and its **auto-start** flag.
 _Avoid_: user edits, local changes
 
 **Refresh**:
-Fetching a **subscription** again and bringing its **members** in line with
-it. A refresh adds new proxies, updates changed ones, and removes the ones
-the source dropped, never touching an **overlay**.
+Fetching a **group's link** again and bringing its **owned configs** in
+line with it. A refresh adds new proxies, updates changed ones, and
+removes the ones the link dropped, never touching an **overlay** or a
+config the user placed in the group themselves.
 _Avoid_: update (alone), sync, pull
 
 **Last good**:
@@ -304,8 +312,8 @@ config that is in use; it stays until it is stopped.
 _Avoid_: busy, protected, pinned
 
 **Detached**:
-A **member** whose **subscription** was deleted. The **config** stays in the
-library, no longer **owned**, and may be claimed by a later **subscription**.
+A **config** whose **group's link** was removed. The **config** stays in the
+library, no longer **owned**, and may be claimed by a later **link**.
 _Avoid_: orphan, freed, released
 
 **Tombstone**:
@@ -314,7 +322,7 @@ The remembered **identity** of a **member** the **user** deleted, so a later
 _Avoid_: blocklist, deleted list
 
 **Quota**:
-The provider's usage allowance for a **subscription**: used, total, and when
+The provider's usage allowance for a **group's link**: used, total, and when
 it expires. ManyProxy reports it and never changes it.
 _Avoid_: limit (alone), cap, plan
 
@@ -322,7 +330,7 @@ _Avoid_: limit (alone), cap, plan
 
 **Secret**:
 A value that must not be shown or stored as plain text: credentials, keys,
-and the URL of a **subscription**. A secret is **redacted** when shown and
+and the URL of a **group's link**. A secret is **redacted** when shown and
 **sealed** when stored.
 _Avoid_: credential (alone), sensitive, private key (alone)
 
@@ -351,7 +359,7 @@ _Avoid_: import (alone), load, open (alone)
 **Intake**:
 What ManyProxy does with a link or a file it is opened with. The contents are
 **imported**; a bare web address asks the **user** whether it is a proxy or a
-**subscription**.
+**group link**.
 _Avoid_: open-with (code only), launch argument, deep link
 
 **Single instance**:
@@ -375,7 +383,7 @@ Starting ManyProxy itself when the **user** signs in to the machine.
 _Avoid_: startup (alone), boot, launch at login
 
 **Data file**:
-The one file ManyProxy keeps the library, the **subscriptions** and the
+The one file ManyProxy keeps the library, the **groups** and the
 settings in. It belongs to the **user** and lives beside the app.
 _Avoid_: database (alone), store (code only), library file
 

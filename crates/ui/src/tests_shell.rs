@@ -185,6 +185,7 @@ fn name_and_endpoint_stay_on_screen_at_the_worst_legal_width() {
     seed_running(&mut rt);
     rt.update(|app, _| {
         app.nav_pane.set_width(320.0);
+        app.nav_pane.set_open(true);
         app.inspector.set_width(420.0);
         app.inspector.set_open(true);
     });
@@ -548,9 +549,10 @@ fn the_primary_button_keeps_its_width_between_start_and_stop() {
     );
 }
 
-/// The band's `filter-count` appears only while a filter or a search narrows
-/// the view: an unfiltered `6 of 6` carried no information, so the band
-/// stays quiet at rest and shows `N of M` in the toolbar once a filter is on.
+/// The `filter-count` appears only while a filter or a search narrows the
+/// view: an unfiltered `6 of 6` carried no information, so the filter row
+/// stays quiet at rest and shows `N of M` beside the search once a filter is
+/// on.
 #[test]
 fn the_band_shows_the_library_total() {
     let mut rt = runtime_at((1100.0, 720.0));
@@ -558,7 +560,7 @@ fn the_band_shows_the_library_total() {
     rt.frame(1.0 / 60.0);
     assert!(
         !built(&rt, "filter-count"),
-        "the band stays quiet while unfiltered"
+        "the filter row stays quiet while unfiltered"
     );
     assert!(
         !built(&rt, "shown-count"),
@@ -566,13 +568,13 @@ fn the_band_shows_the_library_total() {
     );
     assert!(
         !rt.elements().iter().any(|e| !e.exiting
-            && e.path.contains("/toolbar")
+            && e.path.contains("/titlebar")
             && e.text.as_deref() == Some("ManyProxy")),
-        "the band does not duplicate the OS window title"
+        "the title bar does not duplicate the OS window title"
     );
     assert!(
         built(&rt, "band-divider"),
-        "the band groups config actions apart from workspace tools"
+        "the title bar groups config actions apart from workspace tools"
     );
     rt.update(|app, _| {
         app.query.set_search("a");
@@ -582,8 +584,8 @@ fn the_band_shows_the_library_total() {
     rt.frame(1.0 / 60.0);
     let count = element(&rt, "filter-count");
     assert!(
-        count.path.contains("/toolbar"),
-        "the count lives in the band: {}",
+        count.path.contains("/controls"),
+        "the count lives in the filter row: {}",
         count.path
     );
     rt.update(|app, _| {
@@ -670,6 +672,14 @@ fn nav_collapse_is_the_users_and_never_automatic() {
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(
+        !rt.state.nav_pane.is_open(),
+        "the groups sidebar starts closed"
+    );
+    rt.update(|app, _| app.nav_pane.set_open(true));
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
     let mut widths = Vec::new();
     for width in [1200.0, 1199.0, 1100.0, 1400.0, 1200.0] {
         rt.set_viewport((width, 720.0), 2.0);
@@ -680,7 +690,7 @@ fn nav_collapse_is_the_users_and_never_automatic() {
     }
     assert!(
         widths.iter().all(|w| *w == 220.0),
-        "the nav's width changed with the window: {widths:?}"
+        "the sidebar's width changed with the window: {widths:?}"
     );
     assert!(rt.state.nav_pane.is_open(), "and it stayed open");
 }
@@ -689,10 +699,29 @@ fn nav_collapse_is_the_users_and_never_automatic() {
 fn a_collapsed_nav_peeks_with_every_entry_and_its_count() {
     let mut rt = runtime_at((1100.0, 720.0));
     seed_running(&mut rt);
-    rt.update(|app, _| app.nav_pane.set_open(false));
+    rt.update(|app, _| {
+        app.groups = vec![Group {
+            id: "g".to_owned(),
+            name: "Work".to_owned(),
+            url: None,
+            auto_refresh: false,
+            last_refresh_at: None,
+            last_error: None,
+            failures: Vec::new(),
+            interval_secs: manyproxy_core::DEFAULT_AUTO_REFRESH_SECS,
+            quota_used: None,
+            quota_total: None,
+            quota_expire: None,
+        }];
+        app.group_counts = vec![("g".to_owned(), "Work".to_owned(), 6)];
+    });
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(
+        !rt.state.nav_pane.is_open(),
+        "the groups sidebar starts closed"
+    );
     // A collapsed nav is width 0 in the layout, and its content is slid a
     // whole width out of the window: nothing of it shows.
     assert_eq!(
@@ -700,10 +729,11 @@ fn a_collapsed_nav_peeks_with_every_entry_and_its_count() {
         0.0,
         "a collapsed nav is width 0"
     );
-    let all = element(&rt, "nav-all");
-    assert_eq!(all.visible[2], 0.0, "and nothing of its rows shows");
+    let list = element(&rt, "groups-sidebar");
+    assert_eq!(list.visible[2], 0.0, "and nothing of its rows shows");
     let main = rect(&rt, "main");
     assert_eq!(main[0], 0.0, "the main column takes the whole width");
+    assert!(!built(&rt, "nav-all"), "scopes are tabs now, not nav rows");
 
     // The pointer rests on the leading edge: the kit peeks after 50 ms, and
     // the nav slides in over the main column without moving the layout.
@@ -733,12 +763,16 @@ fn a_collapsed_nav_peeks_with_every_entry_and_its_count() {
         "and the layout did not move"
     );
     assert_eq!(rect(&rt, "main"), main, "nor the main column");
-    let list = row_texts(&rt, "nav-all");
+    let texts = row_texts(&rt, "nav-group-g");
     assert!(
-        list.iter().any(|t| t == "6"),
-        "the peek carries the count: {list:?}"
+        texts.iter().any(|t| t == "Work"),
+        "the peek names the group: {texts:?}"
     );
-    for key in ["nav-all", "nav-presets", "nav-settings"] {
+    assert!(
+        texts.iter().any(|t| t == "6"),
+        "the peek carries the count: {texts:?}"
+    );
+    for key in ["nav-group-g", "groups-new", "group-edit-g"] {
         let e = element(&rt, key);
         assert!(!e.inert, "{key} is reachable in the peek");
         assert!(
@@ -758,6 +792,20 @@ fn a_collapsed_nav_peeks_with_every_entry_and_its_count() {
 fn pane_widths_and_open_states_persist() {
     let mut h = Harness::new(library());
     h.load();
+    assert!(
+        !h.rt.state.nav_pane.is_open(),
+        "the groups sidebar starts closed"
+    );
+    h.rt.update(|app, _| app.nav_pane.set_open(true));
+    for _ in 0..40 {
+        h.frame();
+    }
+    // Opening the sidebar is itself a pane change: its save lands first.
+    while let Ok(job) = h.jobs.try_recv() {
+        let msg = h.worker.exec(job);
+        h.rt.update_if(|app, tx| apply(app, tx, msg));
+    }
+    h.frame();
     // A drag on the nav's grip changes its width many times a second.
     let (x, y) = h.rt.find("sidebar-grip").expect("the nav's grip");
     h.rt.pointer_down(x, y);
@@ -941,8 +989,8 @@ fn every_spring_the_crate_names_is_one_of_the_contracts() {
     assert!(!named.is_empty(), "the console's toggle names its curve");
 }
 
-/// New: pressing Tab walks the shell in the contract's order: nav, then the
-/// band (toolbar + search/filter controls), then the table, then the open
+/// New: pressing Tab walks the shell in the contract's order: the title bar
+/// (tabs, then actions), then the filter row, then the table, then the open
 /// inspector, then the engine bar. The endpoint chip opts out of focus
 /// (`columns.rs:281`) so rows never multiply Tab stops per cell.
 #[test]
@@ -958,6 +1006,10 @@ fn focus_order_follows_the_shell() {
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(
+        !rt.state.nav_pane.is_open(),
+        "the groups sidebar stays closed, out of the Tab order"
+    );
 
     let tab = KeyEvent {
         key: Key::Tab,
@@ -974,19 +1026,18 @@ fn focus_order_follows_the_shell() {
         let Some(focused) = rt.elements().into_iter().find(|e| e.focused && !e.exiting) else {
             continue;
         };
-        let zone = if focused.path.contains("/sidebar") || focused.path.contains("/nav-") {
-            "nav"
-        } else if focused.path.contains("/toolbar")
-            || focused.path.contains("/controls")
+        let zone = if focused.path.contains("/titlebar")
+            || focused
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("t-"))
+        {
+            "titlebar"
+        } else if focused.path.contains("/controls")
             || focused.path.contains("/filter-")
-            || focused.path.contains("/start-stop")
-            || focused.path.contains("/add-action")
-            || focused.path.contains("/import-action")
-            || focused.path.contains("/columns-action")
-            || focused.path.contains("/band-palette")
             || focused.path.contains("/palette")
         {
-            "band"
+            "controls"
         } else if focused.path.contains("/table") || focused.path.contains("/row-") {
             "table"
         } else if focused.path.contains("/inspector")
@@ -1017,21 +1068,25 @@ fn focus_order_follows_the_shell() {
         }
     }
 
-    // Every zone appeared in order: nav -> band -> table -> inspector -> engine-bar.
+    // Every zone appeared in order: titlebar -> controls -> table ->
+    // inspector -> engine-bar.
     let pos = |name: &str| {
         visited
             .iter()
             .position(|z| z == name)
             .unwrap_or_else(|| panic!("{name} was never visited; visited={visited:?}"))
     };
-    let nav_at = pos("nav");
-    let band_at = pos("band");
+    let titlebar_at = pos("titlebar");
+    let controls_at = pos("controls");
     let table_at = pos("table");
     let inspector_at = pos("inspector");
     let bar_at = pos("engine-bar");
     assert!(
-        nav_at < band_at && band_at < table_at && table_at < inspector_at && inspector_at < bar_at,
-        "Tab order must follow nav -> band -> table -> inspector -> engine-bar; visited={visited:?}"
+        titlebar_at < controls_at
+            && controls_at < table_at
+            && table_at < inspector_at
+            && inspector_at < bar_at,
+        "Tab order must follow titlebar -> controls -> table -> inspector -> engine-bar; visited={visited:?}"
     );
     // Every row's endpoint chip opts out of Tab order (`focusable(false)`).
     assert!(

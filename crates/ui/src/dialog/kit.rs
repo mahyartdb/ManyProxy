@@ -113,10 +113,8 @@ pub fn footer_commit_label(dialog: &str) -> String {
         "endpoint" => tk!("dialog.commit.endpoint"),
         "import" => tk!("dialog.commit.import"),
         "export" => tk!("dialog.commit.export"),
-        "subscriptions" => tk!("dialog.commit.subscriptions"),
-        "preset-edit" | "subscription-edit" | "group-edit" | "settings" => {
-            tk!("dialog.commit.save")
-        }
+        "groups" => tk!("dialog.commit.groups"),
+        "preset-edit" | "group-edit" | "settings" => tk!("dialog.commit.save"),
         // The manager's blank draft adds the preset it describes.
         "preset-add" => tk!("dialog.commit.preset-add"),
         "bulk-move" => tk!("dialog.commit.move"),

@@ -64,26 +64,24 @@ pub fn group_delete_confirm_text(name: &str, count: usize) -> String {
         )
     }
 }
-pub fn group_delete_confirm_description(name: &str, count: usize, subscriptions: usize) -> String {
-    if subscriptions == 0 {
+/// `feeds` is how many of the group's rows the group's own link brought. A
+/// group that still has a link refuses: unlink it first, then delete.
+pub fn group_delete_confirm_description(name: &str, count: usize, feeds: usize) -> String {
+    if feeds == 0 {
         return group_delete_confirm_text(name, count);
     }
     if count == 0 {
         return format!(
-            "Delete group \"{name}\" ({} {})? Groups feeding \
-             subscriptions refuse — remove or regroup them first. This cannot be undone.",
-            subscriptions,
-            plural(subscriptions, "subscription", "subscriptions")
+            "Delete group \"{name}\"? It still has a link — remove the link first. This cannot be undone."
         );
     }
     format!(
-        "Delete group \"{name}\" ({} {} and {} {})? Groups \
-         with rows or subscriptions refuse — move the rows out and remove or regroup the \
-         subscriptions first. This cannot be undone.",
+        "Delete group \"{name}\" ({} {}, {} {} from its link)? Groups \
+         with rows refuse — move the rows out and remove the link first. This cannot be undone.",
         count,
         plural(count, "row", "rows"),
-        subscriptions,
-        plural(subscriptions, "subscription", "subscriptions")
+        feeds,
+        plural(feeds, "row", "rows")
     )
 }
 pub fn close_confirm_description(running_names: &[String]) -> Option<String> {
@@ -130,8 +128,11 @@ pub fn about_body(
     out
 }
 pub fn addsub_error_message(error: &ImportError) -> String {
-    format!("Invalid subscription link: {error}")
+    format!("Invalid group link: {error}")
 }
+/// Which group name an `addsub` link lands in. The dialog wins unless it
+/// still holds the `default` placeholder, in which case the link's own
+/// `#fragment` name is kept.
 pub fn effective_addsub_group(dialog_group: &str, payload_group: &str) -> String {
     let dialog = dialog_group.trim();
     if dialog.is_empty() {
@@ -224,7 +225,7 @@ pub fn subscription_failures_text(failures: &[crate::import::ImportFailure]) -> 
 }
 #[allow(clippy::too_many_arguments)]
 pub fn coalesced_refresh_message(
-    subs: usize,
+    groups: usize,
     added: usize,
     updated: usize,
     removed: usize,
@@ -232,12 +233,12 @@ pub fn coalesced_refresh_message(
     conflicts: usize,
     in_use: usize,
 ) -> Option<(bool, String)> {
-    if subs == 0 {
+    if groups == 0 {
         return None;
     }
     let mut text = format!(
-        "Background refresh: {subs} {}: [+]Added {added} / [~]Updated {updated} / [-]Deleted {removed}",
-        plural(subs, "subscription", "subscriptions")
+        "Background refresh: {groups} {}: [+]Added {added} / [~]Updated {updated} / [-]Deleted {removed}",
+        plural(groups, "group", "groups")
     );
     if in_use > 0 {
         text.push_str(&format!(" / [=] Still in use {in_use}"));
@@ -696,8 +697,8 @@ pub fn restore_done_message(outcome: &RestoreOutcome) -> String {
         "Restored {} {}, {} {}",
         outcome.configs,
         plural(outcome.configs, "config", "configs"),
-        outcome.subscriptions,
-        plural(outcome.subscriptions, "subscription", "subscriptions")
+        outcome.groups,
+        plural(outcome.groups, "group", "groups")
     )
 }
 pub fn unreadable_drop_message(names: &[String]) -> String {
@@ -748,7 +749,7 @@ pub fn log_level_tooltip(label: &str) -> String {
 #[cfg(any(test, feature = "test-support"))]
 pub fn tick_interval_summary() -> String {
     format!(
-        "engine poll {ENGINE_POLL_TICK_SECS}s · subscriptions {DUE_SUBSCRIPTION_TICK_SECS}s · \
+        "engine poll {ENGINE_POLL_TICK_SECS}s · groups {DUE_SUBSCRIPTION_TICK_SECS}s · \
          reprobe {REPROBE_TICK_SECS}s · traffic {TRAFFIC_TICK_SECS}s"
     )
 }
@@ -790,10 +791,10 @@ pub fn http_subscription_warning(url: &str) -> Option<String> {
     }
 }
 pub fn already_subscribed_message(label: &str) -> String {
-    format!("Already subscribed as \"{label}\" — no duplicate added")
+    format!("A group named \"{label}\" already has this link — nothing added")
 }
 pub fn subscription_interval_failure_message(action: &str, label: &str, error: &str) -> String {
-    format!("Subscription \"{label}\" {action} — could not set refresh interval: {error}")
+    format!("Group \"{label}\" {action} — could not set refresh interval: {error}")
 }
 pub fn format_interval_secs(secs: i64) -> String {
     if secs <= 0 {
@@ -932,10 +933,11 @@ mod tests {
             protocol: "vless".to_string(),
             params: "{}".to_string().into(),
             group: "work".to_string(),
+            group_id: Some("work".to_string()),
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         };
@@ -1092,13 +1094,13 @@ mod tests {
             .1,
             restore_done_message(&RestoreOutcome {
                 configs: 1,
-                subscriptions: 1,
+                groups: 1,
                 tombstones: 0,
                 presets: 0,
             }),
             restore_done_message(&RestoreOutcome {
                 configs: 2,
-                subscriptions: 2,
+                groups: 2,
                 tombstones: 0,
                 presets: 0,
             }),

@@ -1,4 +1,4 @@
-//! The forms: the config editor's draft, the import intake, the subscription
+//! The forms: the config editor's draft, the import intake, the group
 //! manager's draft, the routing preset and rule drafts, and the toasts that
 //! report what they did.
 //!
@@ -22,7 +22,7 @@ pub use config::{
 };
 pub use failures::{delete_words, engine_words, restore_words, start_failure};
 pub use preset::{PresetForm, RuleDraft};
-pub use sub::SubForm;
+pub use sub::GroupForm;
 pub use toasts::{
     ToastAction, ToastKind, ToastRun, ToastSpec, Toasts, ERROR_HARD_CAP_SECS, ERROR_SECS,
     MAX_ACTIONS, SUCCESS_SECS, UNDO_SECS,

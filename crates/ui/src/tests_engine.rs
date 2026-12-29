@@ -220,7 +220,10 @@ fn the_relative_figures_need_the_reply_clock_too() {
 fn engine_bar_spans_the_split_but_not_the_nav() {
     let mut rt = runtime_at((1100.0, 720.0));
     engine_scene(&mut rt);
-    rt.update(|app, _| app.inspector.set_open(true));
+    rt.update(|app, _| {
+        app.inspector.set_open(true);
+        app.nav_pane.set_open(true);
+    });
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
@@ -400,7 +403,8 @@ fn nothing_beside_the_serving_count_moves_when_it_grows() {
                     enabled: true,
                     bind_ip: "127.0.0.1".to_owned(),
                     port: 10800 + i as u16,
-                    subscription_id: None,
+                    group_id: None,
+                    owned: false,
                     identity_key: None,
                     preset_id: None,
                 })
@@ -685,7 +689,14 @@ fn engine_bar_actions_use_the_existing_confirmations() {
     // Start all on loopback rows sends the batch at once.
     let jobs = {
         h.rt.update(|app, _| {
-            app.scope = manyproxy_core::LibraryScope::Group("work".to_owned());
+            let work = app
+                .groups
+                .iter()
+                .find(|group| group.name == "work")
+                .expect("the work record")
+                .id
+                .clone();
+            app.scope = manyproxy_core::LibraryScope::Group(work);
             app.sync();
         });
         h.frame();
@@ -1834,7 +1845,8 @@ fn a_chains_upstream_is_its_exit_hops() {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 10801,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         },
@@ -1847,7 +1859,8 @@ fn a_chains_upstream_is_its_exit_hops() {
             enabled: true,
             bind_ip: "127.0.0.1".to_owned(),
             port: 10802,
-            subscription_id: None,
+            group_id: None,
+            owned: false,
             identity_key: None,
             preset_id: None,
         },

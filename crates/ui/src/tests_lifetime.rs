@@ -369,24 +369,23 @@ fn quit_is_not_reachable_from_the_nav_footer() {
     rt.update(|app, _| {
         scene_running(app);
         app.running = app.rows.iter().map(|row| row.id.clone()).collect();
+        app.nav_pane.set_open(true);
     });
     rt.frame(1.0 / 60.0);
-    // The nav's footer: the destinations, and nothing named for quitting,
-    // as a label or as a control. The scope rows above the rule say what
-    // they scope; none is a way to quit.
-    let footer: Vec<String> = rt
+    // Routing presets and Settings are chrome controls, not quit paths: the
+    // title bar's action and the Settings tab say what they open.
+    assert_eq!(
+        element(&rt, "nav-presets").label.as_deref(),
+        Some("Routing presets")
+    );
+    let tabs: Vec<String> = rt
         .elements()
         .into_iter()
-        .filter(|e| !e.exiting && e.path.contains("/sidebar-pane/"))
-        .filter(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|key| key == "nav-presets" || key == "nav-settings")
-        })
+        .filter(|e| !e.exiting && e.role == "tab")
         .filter_map(|e| e.label)
         .collect();
-    assert_eq!(footer, ["Routing presets", "Settings"]);
-    // No element anywhere in the nav is a control that says quit.
+    assert!(tabs.contains(&"Settings".to_owned()), "{tabs:?}");
+    // No element anywhere in the groups sidebar is a control that says quit.
     let quit_like: Vec<String> = rt
         .elements()
         .into_iter()
@@ -414,7 +413,8 @@ fn restore_partition_gates_lan_and_honours_the_flag() {
         enabled,
         bind_ip: bind.to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -1191,7 +1191,7 @@ fn no_update_check_exists_and_nothing_fetches_a_feed() {
     ] {
         assert!(!without_legacy.contains(word), "the crate still has {word}");
     }
-    // The one fetch there is takes a subscription's URL and nothing else.
+    // The one fetch there is takes a group's link and nothing else.
     assert!(source.contains("fn fetch_subscription("));
     // And the Settings page offers no control named for a check.
     assert!(

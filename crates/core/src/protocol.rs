@@ -408,10 +408,11 @@ mod tests {
             protocol: protocol.to_string(),
             params: params.to_string().into(),
             group: "default".to_string(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         };

@@ -490,16 +490,14 @@ fn footer_commit_label() {
         "endpoint",
         "import",
         "export",
-        "subscriptions",
+        "groups",
         "preset-edit",
-        "subscription-edit",
         "group-edit",
         "settings",
         "logs",
         "bulk-move",
         "group-rename",
         "share",
-        "groups",
         "preset-attach",
         "bare-url",
         "runtime-stats",
@@ -520,7 +518,8 @@ fn footer_commit_label() {
     assert_eq!(commit_label("logs"), "Apply filter");
     assert_eq!(commit_label("bulk-move"), "Move");
     assert_eq!(commit_label("group-rename"), "Rename");
-    assert_eq!(commit_label("groups"), "Close");
+    assert_eq!(commit_label("groups"), "Add group");
+    assert_eq!(commit_label("group-edit"), "Save");
     assert_eq!(commit_label("preset-attach"), "Close");
 }
 
@@ -1259,7 +1258,8 @@ fn tokyo() -> ProxyConfig {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     }
@@ -2277,7 +2277,8 @@ fn as_patch_vs() {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -2391,7 +2392,8 @@ fn prefilled() {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -3621,7 +3623,8 @@ fn k5_undo_expiry_is_permanent() {
         enabled: true,
         bind_ip: "127.0.0.1".to_owned(),
         port: 10801,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     };
@@ -3864,7 +3867,7 @@ fn k5_failed_test_result_offers_retry() {
 
 /// Old `tests/toasts.rs`: a failure names the surface that fixes it.
 #[test]
-fn k5_refresh_failure_offers_show_subscriptions() {
+fn k5_refresh_failure_offers_show_groups() {
     let mut h = harness();
     let tokyo = row_id(&h, "Tokyo edge");
     click_with(&mut h.rt, &format!("row-{tokyo}"), Mods::default());
@@ -3935,8 +3938,8 @@ fn background_refresh_never_hijacks_add_dialog() {
             tx,
             Msg::Refreshed {
                 id: "sub-1".to_owned(),
-                label: "Free plan".to_owned(),
-                error: Some("subscription fetch failed (status 503)".to_owned()),
+                name: "Free plan".to_owned(),
+                error: Some("feed fetch failed (status 503)".to_owned()),
                 outcome: None,
             },
         )
@@ -4078,8 +4081,8 @@ fn every_dialog_keeps_its_controls_inside_the_panels_inset() {
             vec!["config-dialog-dialog"],
         ),
         (
-            "subscriptions",
-            scenes::scene_subscriptions,
+            "groups",
+            scenes::scene_groups,
             vec!["subscriptions-dialog-dialog"],
         ),
         (

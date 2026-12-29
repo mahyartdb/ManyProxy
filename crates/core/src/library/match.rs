@@ -11,7 +11,7 @@ pub struct RowSearchIndex {
     pub endpoint: String,
     pub host_server: String,
     pub host_address: String,
-    pub sub_label: String,
+    pub group_name: String,
     pub preset_name: String,
     pub state_word: String,
     pub serve_word: String,
@@ -31,7 +31,7 @@ impl RowSearchIndex {
             endpoint: endpoint_full(&row.bind_ip, row.port).to_lowercase(),
             host_server,
             host_address,
-            sub_label: String::new(),
+            group_name: String::new(),
             preset_name: String::new(),
             state_word: if row.enabled {
                 "enabled".to_string()
@@ -47,18 +47,18 @@ impl RowSearchIndex {
     pub fn enrich(
         &mut self,
         row: &ProxyConfig,
-        sub_labels: &HashMap<String, String>,
+        group_names: &HashMap<String, String>,
         preset_names: &HashMap<String, String>,
         running: &HashSet<String>,
         health: &HashMap<String, RowHealth>,
     ) {
-        // R10: a config with no subscription is `Manual`, so the source label
-        // in the search index is the same word the inspector and nav use.
-        self.sub_label = row
-            .subscription_id
+        // R10: a config with no group is `Manual`, so the source label in the
+        // search index is the same word the inspector and nav use.
+        self.group_name = row
+            .group_id
             .as_deref()
-            .and_then(|id| sub_labels.get(id))
-            .map(|label| label.to_lowercase())
+            .and_then(|id| group_names.get(id))
+            .map(|name| name.to_lowercase())
             .unwrap_or_else(|| "manual".to_string());
         self.preset_name = row
             .preset_id
@@ -90,7 +90,7 @@ impl RowSearchIndex {
             || self.endpoint.contains(lowered)
             || self.host_server.contains(lowered)
             || self.host_address.contains(lowered)
-            || self.sub_label.contains(lowered)
+            || self.group_name.contains(lowered)
             || self.preset_name.contains(lowered)
             || self.state_word.contains(lowered)
             || self.serve_word.contains(lowered)

@@ -2,26 +2,26 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::*;
 
-/// The library scope. The nav is the only place a group or source is chosen
-/// (R1); the query composes it with the facets instead of mirroring it into
-/// `FilterQuery`.
+/// The library scope. The nav is the only place a group is chosen (R1); the
+/// query composes it with the facets instead of mirroring it into
+/// `FilterQuery`. A feed is a group with a link, so it has no scope of its
+/// own: `Group` carries the group id, whichever kind it is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum LibraryScope {
     #[default]
     All,
     Group(String),
-    /// The store's default group, labelled `Ungrouped` in the nav.
+    /// The reserved bucket for configs with no group (`group_id IS NULL`),
+    /// labelled `Ungrouped` in the nav.
     Ungrouped,
-    Source(String),
 }
 
 impl LibraryScope {
     pub fn contains(&self, row: &ProxyConfig) -> bool {
         match self {
             Self::All => true,
-            Self::Group(name) => &row.group == name,
-            Self::Ungrouped => row.group == DEFAULT_GROUP,
-            Self::Source(id) => row.subscription_id.as_deref() == Some(id.as_str()),
+            Self::Group(id) => row.group_id.as_deref() == Some(id.as_str()),
+            Self::Ungrouped => row.group_id.is_none(),
         }
     }
 }
@@ -389,10 +389,11 @@ mod tests {
             protocol: protocol.to_string(),
             params: "{}".to_string().into(),
             group: group.to_string(),
+            group_id: (!group.is_empty()).then(|| group.to_string()),
+            owned: false,
             enabled: true,
             bind_ip: bind.to_string(),
             port,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }
@@ -467,7 +468,7 @@ mod tests {
         rows[0].params = "{\"server\":\"edge.example.net\",\"password\":\"hunter2\"}"
             .to_string()
             .into();
-        rows[0].subscription_id = Some("sub-1".to_string());
+        rows[0].group_id = Some("grp-1".to_string());
         rows[0].preset_id = Some("preset-1".to_string());
         let mut index = indexes(&rows);
         let running: HashSet<String> = ["1".to_string()].into_iter().collect();
@@ -486,7 +487,7 @@ mod tests {
         let latency = HashMap::new();
         index[0].enrich(
             &rows[0],
-            &HashMap::from([("sub-1".to_string(), "Team feed".to_string())]),
+            &HashMap::from([("grp-1".to_string(), "Team feed".to_string())]),
             &HashMap::from([("preset-1".to_string(), "Fast preset".to_string())]),
             &running,
             &health,
@@ -854,14 +855,12 @@ mod tests {
     }
 
     #[test]
-    fn scope_matches_all_group_ungrouped_and_source() {
-        #[allow(clippy::useless_vec)] // rows[2] is mutated below
-        let mut rows = [
+    fn scope_matches_all_group_and_ungrouped() {
+        let rows = [
             row("1", "alpha", "vless", "work", "127.0.0.1", 10801),
-            row("2", "beta", "vless", DEFAULT_GROUP, "127.0.0.1", 10802),
+            row("2", "beta", "vless", "", "127.0.0.1", 10802),
             row("3", "gamma", "vless", "home", "127.0.0.1", 10803),
         ];
-        rows[2].subscription_id = Some("sub-1".to_string());
 
         assert!(scope_matches(&LibraryScope::All, &rows[0]));
         assert!(scope_matches(
@@ -875,19 +874,15 @@ mod tests {
         assert!(scope_matches(&LibraryScope::Ungrouped, &rows[1]));
         assert!(!scope_matches(&LibraryScope::Ungrouped, &rows[0]));
         assert!(scope_matches(
-            &LibraryScope::Source("sub-1".to_string()),
+            &LibraryScope::Group("home".to_string()),
             &rows[2]
-        ));
-        assert!(!scope_matches(
-            &LibraryScope::Source("sub-1".to_string()),
-            &rows[0]
         ));
     }
 
     #[test]
-    fn ungrouped_is_the_default_group_bucket() {
+    fn ungrouped_is_the_null_group_id_bucket() {
         let rows = vec![
-            row("1", "alpha", "vless", DEFAULT_GROUP, "127.0.0.1", 10801),
+            row("1", "alpha", "vless", "", "127.0.0.1", 10801),
             row("2", "beta", "vless", "Home", "127.0.0.1", 10802),
         ];
         assert_eq!(
@@ -904,7 +899,7 @@ mod tests {
                 &FilterQuery::default()
             ),
             vec![0],
-            "the default bucket holds only the store's default group"
+            "Ungrouped holds only rows with group_id IS NULL"
         );
         assert_eq!(
             scope_total(&rows, &LibraryScope::Group("Home".to_string())),
@@ -917,7 +912,7 @@ mod tests {
         let rows = vec![
             row("1", "alpha", "vless", "work", "127.0.0.1", 10801),
             row("2", "beta", "vless", "work", "127.0.0.1", 10802),
-            row("3", "gamma", "vless", DEFAULT_GROUP, "127.0.0.1", 10803),
+            row("3", "gamma", "vless", "", "127.0.0.1", 10803),
         ];
         let scopes = vec![
             LibraryScope::All,

@@ -146,10 +146,11 @@ mod tests {
             protocol: "vless".to_string(),
             params: Secret::new("{}"),
             group: "work".to_string(),
+            group_id: Some("work".to_string()),
+            owned: false,
             enabled: true,
             bind_ip: bind.to_string(),
             port,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }

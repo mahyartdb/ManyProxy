@@ -152,12 +152,6 @@ fn reveal(rt: &mut Runtime<App>, key: &str) {
     }
 }
 
-/// Presses the control `key`, wherever on the page it is.
-fn press_in_view(rt: &mut Runtime<App>, key: &str) {
-    reveal(rt, key);
-    press(rt, key);
-}
-
 #[test]
 fn settings_opens_from_the_nav_and_the_way_out_is_another_nav_row() {
     let mut rt = runtime_at((1100.0, 720.0), true);
@@ -166,11 +160,11 @@ fn settings_opens_from_the_nav_and_the_way_out_is_another_nav_row() {
     assert!(!built(&rt, "settings"), "Settings is closed on the table");
     assert!(built(&rt, "table"), "the table stands");
 
-    press_in_view(&mut rt, "nav-settings");
+    press(&mut rt, "t-settings");
     // The keyboard lands once the page is built and its mount has asked:
     // a frame or two after the press, as the other page changes settle.
     settle(&mut rt, 30);
-    assert!(built(&rt, "settings"), "the nav's Settings opens the page");
+    assert!(built(&rt, "settings"), "the Settings tab opens the page");
     assert!(
         !built(&rt, "table"),
         "the page stands where the table stood"
@@ -194,8 +188,8 @@ fn settings_opens_from_the_nav_and_the_way_out_is_another_nav_row() {
         "the page opens with the Appearance header at the top of its scroll"
     );
 
-    press(&mut rt, "nav-all");
-    assert!(!built(&rt, "settings"), "another nav row leaves the page");
+    press(&mut rt, "t-all");
+    assert!(!built(&rt, "settings"), "another tab leaves the page");
     assert!(built(&rt, "table"), "and the table is back");
     assert_eq!(rt.state.scope, LibraryScope::All);
 }
@@ -209,9 +203,9 @@ fn open_settings_dialog() {
     scenes::scene_running(&mut rt.state);
     rt.frame(1.0 / 60.0);
 
-    press(&mut rt, "nav-settings");
+    press(&mut rt, "t-settings");
     let from_nav = a11y_json_of(&rt, "settings");
-    press(&mut rt, "nav-all");
+    press(&mut rt, "t-all");
 
     rt.key(ctrl('k'));
     rt.frame(1.0 / 60.0);
@@ -221,10 +215,10 @@ fn open_settings_dialog() {
     let from_palette = a11y_json_of(&rt, "settings");
     assert_eq!(
         from_nav, from_palette,
-        "the palette opens the same page the nav opens"
+        "the palette opens the same page the Settings tab opens"
     );
 
-    press(&mut rt, "nav-all");
+    press(&mut rt, "t-all");
     press(&mut rt, "engine-help");
     settle(&mut rt, 30);
     assert!(
@@ -382,6 +376,9 @@ fn a_setting_line_wraps_and_never_truncates() {
     for width in [1100.0, 1600.0] {
         let mut rt = runtime_at((width, 900.0), true);
         scenes::scene_running(&mut rt.state);
+        // With the groups sidebar open the page is at its narrowest: the
+        // width this test's wrap check was measured at.
+        rt.state.nav_pane.set_open(true);
         rt.frame(1.0 / 60.0);
         rt.update(|app, tx| app.open_settings(settings::Section::Appearance, "appearance", tx));
         rt.frame(1.0 / 60.0);
@@ -1557,7 +1554,7 @@ fn digest(h: &Harness) -> String {
         app.settings.text_size.percent(),
         app.scope,
         app.presets_open,
-        app.subscriptions_open,
+        app.groups_open,
         app.attaching,
         app.more,
     )
@@ -1953,7 +1950,7 @@ fn preview_file() -> std::path::PathBuf {
 }
 
 /// New: a chord stops at every modal. With the config editor, the LAN
-/// confirm, the import preview, the subscription manager or the presets
+/// confirm, the import preview, the group manager or the presets
 /// page open, `Ctrl+N` opens no editor behind it; closed, the chord acts
 /// again. Each is opened the way a user reaches it.
 #[test]
@@ -1999,10 +1996,10 @@ fn chords_stop_at_every_modal() {
             |h| h.rt.update(|app, _| app.close_import_preview()),
         ),
         (
-            "the subscription manager",
-            |h| h.rt.update(|app, tx| app.open_subscriptions(None, tx)),
-            |h| h.rt.state.subscriptions_open,
-            |h| h.rt.update(|app, _| app.close_subscriptions()),
+            "the group manager",
+            |h| h.rt.update(|app, tx| app.open_groups(None, tx)),
+            |h| h.rt.state.groups_open,
+            |h| h.rt.update(|app, _| app.close_groups()),
         ),
         (
             "the presets page",
@@ -2049,7 +2046,7 @@ fn chords_stop_at_every_modal() {
 fn modal_state(h: &Harness) -> String {
     let app = &h.rt.state;
     format!(
-        "editor={:?}|name={:?}|server={:?}|confirm={}|preview={}|sheet={}|presets={}|subscriptions={}|attach={:?}|notice={:?}",
+        "editor={:?}|name={:?}|server={:?}|confirm={}|preview={}|sheet={}|presets={}|groups={}|attach={:?}|notice={:?}",
         app.editor,
         app.form.name.text,
         app.form.server.text,
@@ -2057,7 +2054,7 @@ fn modal_state(h: &Harness) -> String {
         app.preview.is_some(),
         app.sheet,
         app.presets_open,
-        app.subscriptions_open,
+        app.groups_open,
         app.attaching,
         notice_text(&h.rt),
     )
@@ -2247,11 +2244,11 @@ fn twin(id: &str) -> Option<&'static str> {
         "refresh" => Some("source-refresh"),
         "stop-testing" => Some("engine-stop-testing"),
         "console" => Some("console-toggle"),
-        "nav" => Some("sidebar-toggle"),
+        "nav" => Some("groups-toggle"),
         "columns" => Some("columns-action"),
         "presets" => Some("nav-presets"),
-        "subscriptions" => Some("source-manage"),
-        "settings" => Some("nav-settings"),
+        "groups" => Some("groups-new"),
+        "settings" => Some("t-settings"),
         "shortcuts" => Some("engine-help"),
         _ => None,
     }

@@ -523,16 +523,16 @@ fn import_preview(preview: &crate::forms::import::Preview, kit: &Kit, layer: &mu
     );
 }
 
-/// The subscription manager: the form on top, every source under it. The
-/// footer's commit adds the source the form describes, or saves the one it
+/// The group manager: the form on top, every group under it. The
+/// footer's commit adds the group the form describes, or saves the one it
 /// edits. The body scrolls inside; the footer stays pinned.
-fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
-    let editing = app.sub_form.baseline.is_some();
+fn group_manager(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
+    let editing = app.group_form.baseline.is_some();
     // The kit's `fit` panel sizes to its form and the dialog layer caps it at
-    // the window less its 16pt margin: the sources scroll with the draft,
+    // the window less its 16pt margin: the groups scroll with the draft,
     // and the footer, which never shrinks, stays pinned under the scroll.
     let body = app
-        .sub_form
+        .group_form
         .element(app, kit)
         .w_full()
         // The form scrolls inside and the footer stays pinned under it, as
@@ -543,31 +543,27 @@ fn subscriptions(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
         .child(Divider::horizontal().build(kit).key("sub-footer-divider"))
         .child(crate::dialog::dialog_footer(
             kit,
-            if editing {
-                "subscription-edit"
-            } else {
-                "subscriptions"
-            },
+            if editing { "group-edit" } else { "groups" },
             "sub-cancel",
             "sub-commit",
-            app.sub_form.can_commit(),
-            |app: &mut App| app.close_subscriptions(),
-            |app: &mut App| app.commit_subscription(),
+            app.group_form.can_commit(),
+            |app: &mut App| app.close_groups(),
+            |app: &mut App| app.commit_group(),
         ));
     dialog(
         Dialog::new(
             "subscriptions-dialog",
             if editing {
-                t!("dialog.sub.edit")
+                t!("dialog.group.edit")
             } else {
-                t!("dialog.sub.add")
+                t!("dialog.group.add")
             },
         )
         .open(true)
-        .description(t!("dialog.sub.description"))
+        .description(t!("dialog.group.description"))
         .width(crate::forms::config::DIALOG_WIDTH)
         .fit()
-        .on_close(|app: &mut App| app.close_subscriptions())
+        .on_close(|app: &mut App| app.close_groups())
         .child(body),
         kit,
         layer,
@@ -1594,11 +1590,17 @@ fn preset_attach(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
 /// library already has, the row's own marked. Choosing one moves the row
 /// there; choosing its own group is a no-op the store makes cheap. With no
 /// other group in the library it says where groups come from. Groups are not
-/// created here: a group exists because a config names it.
+/// created here: a group exists as its own record. Ungrouped is offered too,
+/// as the way out of every group.
 fn move_to_group(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     let Some(config) = app.moving.as_deref().and_then(|id| app.row(id)) else {
         return;
     };
+    let own = config
+        .group_id
+        .as_deref()
+        .unwrap_or(manyproxy_core::DEFAULT_GROUP)
+        .to_owned();
     let mut list = col().key("move-group-list").w_full().gap(8.0);
     if app.groups.len() <= 1 {
         list = list.child(
@@ -1609,17 +1611,47 @@ fn move_to_group(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
                 .wrap(),
         );
     }
-    for (group, _) in &app.groups {
-        let own = *group == config.group;
-        let name = group.clone();
+    let ungrouped = config.group_id.is_none();
+    list = list.child(
+        row()
+            .key("move-group-row-default")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(t!("nav.ungrouped"))
+                    .key("move-group-name")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(if ungrouped {
+                text(t!("dialog.move-group.here"))
+                    .key("move-group-here")
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+            } else {
+                Button::new(t!("dialog.move-group.move"))
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.move_to_group(manyproxy_core::DEFAULT_GROUP))
+                    .build(kit)
+                    .key("move-group-to-default")
+            }),
+    );
+    for group in &app.groups {
+        let own = group.id == own;
+        let id = group.id.clone();
         list = list.child(
             row()
-                .key(format!("move-group-row-{group}"))
+                .key(format!("move-group-row-{}", group.id))
                 .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(group.clone())
+                    text(group.name.clone())
                         .key("move-group-name")
                         .font(kit.ty.ui_medium)
                         .color(kit.c.text_base)
@@ -1636,9 +1668,9 @@ fn move_to_group(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
                 } else {
                     Button::new(t!("dialog.move-group.move"))
                         .control_size(ControlSize::Small)
-                        .on_press(move |app: &mut App| app.move_to_group(&name))
+                        .on_press(move |app: &mut App| app.move_to_group(&id))
                         .build(kit)
-                        .key(format!("move-group-to-{group}"))
+                        .key(format!("move-group-to-{}", group.id))
                 }),
         );
     }
@@ -1734,8 +1766,8 @@ pub fn overlays(app: &App, kit: &'static Kit, layer: &mut Vec<El>) {
     if let Some(preview) = &app.preview {
         import_preview(preview, kit, layer);
     }
-    if app.subscriptions_open {
-        subscriptions(app, kit, layer);
+    if app.groups_open {
+        group_manager(app, kit, layer);
     }
     if app.presets_open {
         presets(app, kit, layer);

@@ -47,9 +47,9 @@ use manyproxy_core::preset::{
 };
 use manyproxy_core::{
     is_chain_protocol, Accent, ColumnId, ColumnLayout, ConfigPatch, Density, EngineController,
-    EngineError, FilterQuery, HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope,
+    EngineError, FilterQuery, Group, HealthHistoryEntry, HealthSnapshot, HealthStore, LibraryScope,
     LogStore, LogTagIndex, NewConfig, PaneLayout, ProxyConfig, RoutePreset, RowHealth, RowPhase,
-    RowSearchIndex, RuleSetRow, Store, StoreError, Subscription, TextSize, WindowGeometry,
+    RowSearchIndex, RuleSetRow, Store, StoreError, TextSize, WindowGeometry, DEFAULT_GROUP,
     DEFAULT_TEST_URL,
 };
 use rune::{AppSpec, Cx, El, KeyEvent, TextEdit, Tx};
@@ -206,25 +206,28 @@ enum Job {
     Import {
         intake: forms::import::Intake,
     },
-    /// Add a subscription, unless the library already follows that URL.
-    AddSubscription {
-        label: String,
-        url: String,
-        group: String,
+    /// Add a group, unless the library already follows that link.
+    AddGroup {
+        name: String,
+        /// `None` makes a manual group.
+        url: Option<String>,
         auto_refresh: bool,
         interval_secs: i64,
     },
-    /// Write a subscription's label, URL, group, switch and interval.
-    UpdateSubscription {
+    /// Write a group's name and link, then its switch and interval.
+    UpdateGroup {
         id: String,
-        label: String,
-        url: String,
-        group: String,
+        name: String,
+        url: Option<String>,
         auto_refresh: bool,
         interval_secs: i64,
     },
-    /// Remove a subscription. Its configs stay in the library, unowned.
-    RemoveSubscription {
+    /// Remove a group's link. Its configs stay in the group, no longer owned.
+    RemoveGroupLink {
+        id: String,
+    },
+    /// Delete an empty, unlinked group record. Refused while it holds rows or a link.
+    DeleteGroup {
         id: String,
     },
     /// Add a routing preset: its name and its rules, judged by the store.
@@ -282,6 +285,7 @@ enum Job {
     /// carries the row as the store holds it.
     MoveToGroup {
         id: String,
+        /// The group record's id, or `DEFAULT_GROUP` for Ungrouped.
         group: String,
     },
     /// Move one row to a free port and start it there: `Use <port> instead`
@@ -301,8 +305,8 @@ struct RowsReply {
     running: HashSet<String>,
     layout: ColumnLayout,
     panes: PaneLayout,
-    groups: Vec<(String, usize)>,
-    subscriptions: Vec<Subscription>,
+    group_counts: Vec<(String, String, usize)>,
+    groups: Vec<Group>,
     traffic: HashMap<String, (u64, u64)>,
     health: HashMap<String, RowHealth>,
     history: HashMap<String, Vec<HealthHistoryEntry>>,
@@ -391,16 +395,16 @@ enum Msg {
         removed_names: Vec<String>,
         failed: Vec<String>,
     },
-    /// The sources asked to refresh are being fetched; each one's own reply
+    /// The groups asked to refresh are being fetched; each one's own reply
     /// follows with its body.
     RefreshesStarted,
-    /// The sources a refresh finished for, and what each became. A source the
+    /// The groups a refresh finished for, and what each became. A group the
     /// fetch could not reach keeps its last error, and the reply says why.
     Refreshed {
-        /// Each source's outcome, by id. The worker fetched them one at a time
+        /// Each group's outcome, by id. The worker fetched them one at a time
         /// on threads of their own; the replies land as each body is applied.
         id: String,
-        label: String,
+        name: String,
         /// `None` when the refresh landed; otherwise the reason, at the
         /// user's level.
         error: Option<String>,
@@ -412,23 +416,29 @@ enum Msg {
     Imported {
         result: Result<ImportSummary, String>,
     },
-    /// A subscription was added, or why it was not.
-    SubscriptionAdded {
-        result: Result<Subscription, String>,
-        /// A source for the same URL was already followed: nothing was added,
-        /// and this is the label it already goes by.
+    /// A group was added, or why it was not.
+    GroupAdded {
+        result: Result<Group, String>,
+        /// A group already follows the same link: nothing was added, and this
+        /// is the name it already goes by.
         existing: Option<String>,
     },
-    /// A subscription was written, or why it was not.
-    SubscriptionUpdated {
-        result: Result<Subscription, String>,
+    /// A group was written, or why it was not.
+    GroupUpdated {
+        result: Result<Group, String>,
     },
-    /// A subscription was removed, or why it was not. `removed` is false when
-    /// it was already gone.
-    SubscriptionRemoved {
+    /// A group's link was removed, or why it was not. `removed` is false when
+    /// there was no link left.
+    GroupLinkRemoved {
         id: String,
-        label: String,
+        name: String,
         result: Result<bool, String>,
+    },
+    /// An empty, unlinked group was deleted, or why it was not.
+    GroupDeleted {
+        id: String,
+        name: String,
+        result: Result<(), String>,
     },
     /// A preset was added, written, or why it was not. `reapplied` says what
     /// the write did to each row that was serving on the preset's rules.
@@ -1061,26 +1071,25 @@ impl Worker {
                 }
             }
             // Each of these is a method of its own: a refresh spans two jobs
-            // and a thread, and a subscription write is three store calls.
+            // and a thread, and a group write is three store calls.
             Job::RefreshSources { ids } => self.start_refreshes(ids),
             Job::ApplyRefresh { id, url, fetched } => self.apply_refresh(&id, &url, fetched),
             Job::Import { intake } => self.import(intake),
-            Job::AddSubscription {
-                label,
+            Job::AddGroup {
+                name,
                 url,
-                group,
                 auto_refresh,
                 interval_secs,
-            } => self.add_subscription(&label, &url, &group, auto_refresh, interval_secs),
-            Job::UpdateSubscription {
+            } => self.add_group(&name, url.as_deref(), auto_refresh, interval_secs),
+            Job::UpdateGroup {
                 id,
-                label,
+                name,
                 url,
-                group,
                 auto_refresh,
                 interval_secs,
-            } => self.update_subscription(&id, &label, &url, &group, auto_refresh, interval_secs),
-            Job::RemoveSubscription { id } => self.remove_subscription(&id),
+            } => self.update_group(&id, &name, url.as_deref(), auto_refresh, interval_secs),
+            Job::RemoveGroupLink { id } => self.remove_group_link(&id),
+            Job::DeleteGroup { id } => self.delete_group(&id),
             Job::AddPreset { name, rules } => self.add_preset(&name, &rules),
             Job::UpdatePreset { id, name, rules } => self.update_preset(&id, &name, &rules),
             Job::RemovePreset { id } => self.remove_preset(&id),
@@ -1166,22 +1175,24 @@ impl Worker {
         self.engine.active_ids().into_iter().collect()
     }
 
-    /// Starts a fetch for each source named, on a thread of its own. The
+    /// Starts a fetch for each linked group named, on a thread of its own. The
     /// fetch takes up to the resolve deadline and the request timeout, and
     /// it never runs on this thread: this thread owns the engine, and a Start
     /// pressed while a host hangs must still land at once. Each body comes
-    /// back as an `ApplyRefresh` job. A source that cannot be read is
-    /// answered the same way, with the reason, so the others still go.
+    /// back as an `ApplyRefresh` job. A group that cannot be read is answered
+    /// the same way, with the reason, so the others still go.
     fn start_refreshes(&mut self, ids: Vec<String>) -> Msg {
         for id in ids {
-            let fetched = match self.store_mut().and_then(|store| {
-                store
-                    .get_subscription(&id)
-                    .map_err(|error| error.to_string())
-            }) {
-                Ok(Some(sub)) => Ok(sub.url.expose().to_owned()),
-                Ok(None) => Err(t!("notice.sub.gone").to_owned()),
-                Err(error) => Err(tf!("notice.sub.read-failed", error = error)),
+            let fetched = match self
+                .store_mut()
+                .and_then(|store| store.get_group(&id).map_err(|error| error.to_string()))
+            {
+                Ok(Some(group)) => match group.url.as_ref() {
+                    Some(url) => Ok(url.expose().to_owned()),
+                    None => Err(tf!("notice.group.no-link", name = group.name)),
+                },
+                Ok(None) => Err(t!("notice.group.gone").to_owned()),
+                Err(error) => Err(tf!("notice.group.read-failed", error = error)),
             };
             let jobs = self.jobs.clone();
             match fetched {
@@ -1205,24 +1216,24 @@ impl Worker {
         Msg::RefreshesStarted
     }
 
-    /// Applies a fetched body to its source. A body fetched for one URL is
-    /// never applied to a source whose URL has changed since: the fetch
+    /// Applies a fetched body to its group. A body fetched for one link is
+    /// never applied to a group whose link has changed since: the fetch
     /// belonged to the old address. A failed fetch records the reason on the
-    /// source and leaves its members as they are.
+    /// group and leaves its members as they are.
     fn apply_refresh(
         &mut self,
         id: &str,
         url: &str,
         fetched: Result<update::Fetched, String>,
     ) -> Msg {
-        let label = self
+        let name = self
             .store_mut()
             .ok()
-            .and_then(|store| store.get_subscription(id).ok().flatten())
-            .map_or_else(|| id.to_owned(), |sub| sub.label);
+            .and_then(|store| store.get_group(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |group| group.name);
         let refused = |error: String| Msg::Refreshed {
             id: id.to_owned(),
-            label: label.clone(),
+            name: name.clone(),
             error: Some(error),
             outcome: None,
         };
@@ -1231,18 +1242,18 @@ impl Worker {
             Ok(store) => store,
             Err(error) => return refused(error),
         };
-        let current = match store.get_subscription(id) {
-            Ok(Some(sub)) => sub,
-            Ok(None) => return refused(t!("notice.sub.gone").to_owned()),
-            Err(error) => return refused(tf!("notice.sub.read-failed", error = error)),
+        let current = match store.get_group(id) {
+            Ok(Some(group)) => group,
+            Ok(None) => return refused(t!("notice.group.gone").to_owned()),
+            Err(error) => return refused(tf!("notice.group.read-failed", error = error)),
         };
-        if current.url.expose() != url {
-            return refused(t!("notice.sub.url-changed").to_owned());
+        if current.url.as_ref().map(|u| u.expose()) != Some(url) {
+            return refused(t!("notice.group.url-changed").to_owned());
         }
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(error) => {
-                let _ = store.record_subscription_error(id, &error);
+                let _ = store.record_group_error(id, &error);
                 return refused(error);
             }
         };
@@ -1256,12 +1267,12 @@ impl Worker {
                 if let Some(error) = outcome.error {
                     return refused(error);
                 }
-                if let Err(error) = store.set_subscription_quota(id, fetched.quota) {
+                if let Err(error) = store.set_group_quota(id, fetched.quota) {
                     return refused(tf!("notice.quota.save-failed", error = error));
                 }
                 Msg::Refreshed {
                     id: id.to_owned(),
-                    label,
+                    name,
                     error: None,
                     outcome: Some(forms::sub::RefreshSummary {
                         added: outcome.added,
@@ -1315,78 +1326,95 @@ impl Worker {
         }
     }
 
-    /// Adds a subscription. A URL the library already follows is not added
-    /// twice: the reply names the source it already goes by.
-    fn add_subscription(
+    /// Adds a group. A link the library already follows is not added twice:
+    /// the reply names the group it already goes by.
+    fn add_group(
         &mut self,
-        label: &str,
-        url: &str,
-        group: &str,
+        name: &str,
+        url: Option<&str>,
         auto_refresh: bool,
         interval_secs: i64,
     ) -> Msg {
-        let existing = self
-            .store_typed()
-            .and_then(|store| store.find_subscription_by_url(url));
-        match existing {
-            Ok(Some(existing)) => {
-                return Msg::SubscriptionAdded {
-                    result: Err(String::new()),
-                    existing: Some(existing.label),
-                };
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return Msg::SubscriptionAdded {
-                    result: Err(store_words(&error)),
-                    existing: None,
-                };
+        if let Some(url) = url {
+            match self
+                .store_typed()
+                .and_then(|store| store.find_group_by_url(url))
+            {
+                Ok(Some(existing)) => {
+                    return Msg::GroupAdded {
+                        result: Err(String::new()),
+                        existing: Some(existing.name),
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Msg::GroupAdded {
+                        result: Err(store_words(&error)),
+                        existing: None,
+                    };
+                }
             }
         }
         let added = self.store_typed().and_then(|store| {
-            let sub = store.add_subscription(label, url, group, auto_refresh)?;
-            store.set_subscription_interval(&sub.id, interval_secs)
+            let group = store.add_group(name, url, auto_refresh && url.is_some())?;
+            store.set_group_interval(&group.id, interval_secs)
         });
-        Msg::SubscriptionAdded {
+        Msg::GroupAdded {
             result: added.map_err(|error| store_words(&error)),
             existing: None,
         }
     }
 
-    /// Writes a subscription. The label, URL and group are one store write;
-    /// the switch and the interval are the store's own two, in that order.
-    fn update_subscription(
+    /// Writes a group. The name and link are one store write; the switch and
+    /// the interval are the store's own two, in that order. A group without a
+    /// link never refreshes on its own.
+    fn update_group(
         &mut self,
         id: &str,
-        label: &str,
-        url: &str,
-        group: &str,
+        name: &str,
+        url: Option<&str>,
         auto_refresh: bool,
         interval_secs: i64,
     ) -> Msg {
         let result = self.store_typed().and_then(|store| {
-            store.update_subscription(id, label, url, group)?;
-            store.set_subscription_auto_refresh(id, auto_refresh)?;
-            store.set_subscription_interval(id, interval_secs)
+            store.update_group(id, name, url)?;
+            store.set_group_auto_refresh(id, auto_refresh && url.is_some())?;
+            store.set_group_interval(id, interval_secs)
         });
-        Msg::SubscriptionUpdated {
+        Msg::GroupUpdated {
             result: result.map_err(|error| store_words(&error)),
         }
     }
 
-    /// Removes a subscription. Its configs stay in the library, unowned.
-    fn remove_subscription(&mut self, id: &str) -> Msg {
-        let label = self
+    /// Removes a group's link. Its configs stay in the group, no longer owned.
+    fn remove_group_link(&mut self, id: &str) -> Msg {
+        let name = self
             .store_mut()
             .ok()
-            .and_then(|store| store.get_subscription(id).ok().flatten())
-            .map_or_else(|| id.to_owned(), |sub| sub.label);
+            .and_then(|store| store.get_group(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |group| group.name);
         let result = self
             .store_typed()
-            .and_then(|store| store.remove_subscription(id));
-        Msg::SubscriptionRemoved {
+            .and_then(|store| store.remove_group_link(id));
+        Msg::GroupLinkRemoved {
             id: id.to_owned(),
-            label,
+            name,
+            result: result.map_err(|error| store_words(&error)),
+        }
+    }
+
+    /// Deletes an empty, unlinked group record. The store refuses one that
+    /// still holds rows or a link, and the refusal says which.
+    fn delete_group(&mut self, id: &str) -> Msg {
+        let name = self
+            .store_mut()
+            .ok()
+            .and_then(|store| store.get_group(id).ok().flatten())
+            .map_or_else(|| id.to_owned(), |group| group.name);
+        let result = self.store_typed().and_then(|store| store.delete_group(id));
+        Msg::GroupDeleted {
+            id: id.to_owned(),
+            name,
             result: result.map_err(|error| store_words(&error)),
         }
     }
@@ -2085,8 +2113,8 @@ impl Worker {
         let since = now.saturating_sub(90 * 86_400);
         let listed = self.store_mut().and_then(|store| {
             let (layout, panes) = (store.library_column_layout(), store.pane_layout());
-            let groups = store.group_counts().unwrap_or_default();
-            let subscriptions = store.list_subscriptions().unwrap_or_default();
+            let group_counts = store.group_counts().unwrap_or_default();
+            let groups = store.list_groups().unwrap_or_default();
             let traffic = store.traffic_totals().unwrap_or_default();
             let presets = store.list_presets().unwrap_or_default();
             let global_preset_id = store
@@ -2128,8 +2156,8 @@ impl Worker {
                         rows,
                         layout,
                         panes,
+                        group_counts,
                         groups,
-                        subscriptions,
                         traffic,
                         presets,
                         global_preset_id,
@@ -2148,8 +2176,8 @@ impl Worker {
                 rows,
                 layout,
                 panes,
+                group_counts,
                 groups,
-                subscriptions,
                 traffic,
                 presets,
                 global_preset_id,
@@ -2220,8 +2248,8 @@ impl Worker {
                     running,
                     layout,
                     panes,
+                    group_counts,
                     groups,
-                    subscriptions,
                     traffic,
                     health,
                     history,
@@ -2243,8 +2271,8 @@ impl Worker {
                 running: HashSet::new(),
                 layout: ColumnLayout::default(),
                 panes: PaneLayout::default(),
+                group_counts: Vec::new(),
                 groups: Vec::new(),
-                subscriptions: Vec::new(),
                 traffic: HashMap::new(),
                 health: HashMap::new(),
                 history: HashMap::new(),
@@ -2295,9 +2323,13 @@ pub struct App {
     /// The nav's scope, and what the nav has selected: a scope, or a footer
     /// destination.
     scope: LibraryScope,
-    groups: Vec<(String, usize)>,
-    subscriptions: Vec<Subscription>,
-    /// Per-row traffic totals, for the source strip and the inspector's
+    /// Every group record, manual and linked alike, as the worker last read
+    /// them: the nav's one list, the group strip and the manager's list.
+    pub(crate) groups: Vec<Group>,
+    /// Each group's row count by id, oldest id first, then the reserved
+    /// Ungrouped bucket (`id ""`) when it holds rows.
+    group_counts: Vec<(String, String, usize)>,
+    /// Per-row traffic totals, for the group strip and the inspector's
     /// session section.
     traffic: HashMap<String, (u64, u64)>,
     /// The latest probe verdict per row, from the worker.
@@ -2364,8 +2396,6 @@ pub struct App {
     inspector: PaneState,
     /// What the nav has selected.
     nav: NavSelection,
-    /// Collapsible state of the sidebar's Groups and Sources sections.
-    nav_fold: nav::NavFold,
     /// Whether the console stands open, and how tall.
     console_open: bool,
     console_height: f32,
@@ -2477,13 +2507,13 @@ pub struct App {
     pub(crate) preview: Option<forms::import::Preview>,
     /// An import is on its way to the worker; a second press sends nothing.
     importing: bool,
-    /// The subscription manager's draft. It lives here whether or not the
-    /// dialog is open, like the config form.
-    pub(crate) sub_form: forms::SubForm,
-    /// The subscription manager is open.
-    pub(crate) subscriptions_open: bool,
-    /// A subscription write is in flight.
-    sub_committing: bool,
+    /// The group manager's draft. It lives here whether or not the dialog
+    /// is open, like the config form.
+    pub(crate) group_form: forms::GroupForm,
+    /// The group manager is open.
+    pub(crate) groups_open: bool,
+    /// A group write is in flight.
+    group_committing: bool,
     /// The preset manager's draft: the preset being added or edited, with its
     /// rules. It lives here whether or not the manager is open.
     pub(crate) preset_form: forms::PresetForm,
@@ -2505,13 +2535,13 @@ pub struct App {
     pub(crate) attaching: Option<String>,
     /// The Move-to-group picker: the row it moves. `None` when it is closed.
     pub(crate) moving: Option<String>,
-    /// Each source's share of the batch in flight, until the last one lands
+    /// Each group's share of the batch in flight, until the last one lands
     /// and the batch is said in one toast.
     pub(crate) refresh_results: Vec<forms::sub::RefreshResult>,
-    /// The ids of the sources with a refresh in flight, so a second press on
-    /// the same source joins the fetch that is running.
+    /// The ids of the groups with a refresh in flight, so a second press on
+    /// the same group joins the fetch that is running.
     pub(crate) refreshing: HashSet<String>,
-    /// When the next due-subscription check runs, in seconds since start.
+    /// When the next due-group check runs, in seconds since start.
     /// Only armed while the app polls: a scene or a test never auto-fetches.
     due_check_at: Option<f64>,
     /// The toasts: what just happened, and what each one still offers.
@@ -2572,7 +2602,7 @@ impl App {
             search_edit: TextEdit::default(),
             scope: LibraryScope::All,
             groups: Vec::new(),
-            subscriptions: Vec::new(),
+            group_counts: Vec::new(),
             traffic: HashMap::new(),
             health: HashMap::new(),
             history: HashMap::new(),
@@ -2600,10 +2630,9 @@ impl App {
             more: false,
             row_menu: None,
             fence: HashMap::new(),
-            nav_pane: PaneState::new(220.0).range(176.0, 320.0),
+            nav_pane: PaneState::new(220.0).range(176.0, 320.0).collapsed(),
             inspector: PaneState::new(300.0).range(260.0, 420.0).collapsed(),
             nav: NavSelection::Scope(LibraryScope::All),
-            nav_fold: nav::NavFold::default(),
             console_open: false,
             console_height: 240.0,
             console_span: None,
@@ -2646,9 +2675,9 @@ impl App {
             load_failed: false,
             preview: None,
             importing: false,
-            sub_form: forms::SubForm::blank(),
-            subscriptions_open: false,
-            sub_committing: false,
+            group_form: forms::GroupForm::blank(),
+            groups_open: false,
+            group_committing: false,
             preset_form: forms::PresetForm::blank(),
             rule_draft: forms::RuleDraft::default(),
             presets_open: false,
@@ -2745,16 +2774,16 @@ impl App {
     /// Rebuilds the search haystack. A secret in params is not a field the
     /// index carries, so typing its bytes never matches a row.
     fn reindex(&mut self) {
-        let sub_labels: HashMap<String, String> = self
-            .subscriptions
+        let group_names: HashMap<String, String> = self
+            .groups
             .iter()
-            .map(|sub| (sub.id.clone(), sub.label.clone()))
+            .map(|group| (group.id.clone(), group.name.clone()))
             .collect();
         self.search_index = self.rows.iter().map(RowSearchIndex::of).collect();
         for (index, row) in self.rows.iter().enumerate() {
             self.search_index[index].enrich(
                 row,
-                &sub_labels,
+                &group_names,
                 &self.preset_names,
                 &self.running,
                 &self.health,
@@ -3373,7 +3402,7 @@ impl App {
     /// there may wear the one accent fill: the modal's own primary is the
     /// primary on screen.
     ///
-    /// shortcut removed: import preview and subscription manager are modals
+    /// shortcut removed: import preview and group manager are modals
     /// too and now count, so the shell's primary never keeps the accent under
     /// them. See `chord_blocked` for the same set plus the chord gate.
     pub fn modal_open(&self) -> bool {
@@ -3384,17 +3413,17 @@ impl App {
             || self.attaching.is_some()
             || self.moving.is_some()
             || self.preview.is_some()
-            || self.subscriptions_open
+            || self.groups_open
     }
 
     /// Whether a key the app binds must be left alone: a modal is open and
     /// would have the window behind it change under it. Every modal, the
     /// two `modal_open` leaves out as well: the import preview, which is
     /// `preview` and not the `importing` flag (that one is a paste on its
-    /// way to the worker), and the subscription manager. The chord is the
+    /// way to the worker), and the group manager. The chord is the
     /// app's own hook, which the kit's trap does not stop.
     pub(crate) fn chord_blocked(&self) -> bool {
-        self.modal_open() || self.preview.is_some() || self.subscriptions_open
+        self.modal_open() || self.preview.is_some() || self.groups_open
     }
 
     /// Closes the editor without committing. Nothing was written, so nothing
@@ -3518,7 +3547,7 @@ impl App {
         match surface {
             "endpoint" => self.open_editor(forms::EditorKind::Endpoint, tx),
             "config" => self.open_editor(forms::EditorKind::Config, tx),
-            "subscriptions" => self.open_subscriptions(None, tx),
+            "groups" => self.open_groups(None, tx),
             "preset-attach" => self.attach_preset_to_selection(),
             _ => {}
         }
@@ -3814,8 +3843,8 @@ impl App {
 impl App {
     /// The one door every import goes through. It reads the intake once to
     /// decide what it is, and then does only that: a clean paste is written
-    /// at once, a file or a mixed paste opens the preview, a subscription
-    /// address opens the manager with the address filled in, and anything
+    /// at once, a file or a mixed paste opens the preview, a group link
+    /// address opens the manager with the link filled in, and anything
     /// else is refused with its reason. It never asks Add or Import.
     pub fn intake(&mut self, intake: forms::import::Intake, tx: &mut Tx) {
         use forms::import::Verdict;
@@ -3828,7 +3857,7 @@ impl App {
                 self.preview = Some(forms::import::Preview::read(intake));
                 tx.focus("import-commit", true);
             }
-            Verdict::Subscription { url } => self.open_subscriptions(Some(url), tx),
+            Verdict::GroupLink { url } => self.open_groups(Some(url), tx),
             Verdict::Refused { words } => {
                 let words = trim_sentence(&words).to_owned();
                 self.notice = Some(Notice::Error(words.clone()));
@@ -3851,7 +3880,7 @@ impl App {
         self.send(Job::Import { intake });
     }
 
-    /// `Import a file or subscription`, the band's Import, and `Ctrl+O`: the
+    /// `Import a file or group link`, the band's Import, and `Ctrl+O`: the
     /// file picker. Its answer is an intake like any other, so a picked file
     /// goes through the preview and never lands unseen.
     pub fn browse_for_import(&mut self, tx: &mut Tx) {
@@ -3895,85 +3924,87 @@ impl App {
         self.send_import(intake);
     }
 
-    /// The subscription manager: the draft as it stands, or a blank one on
-    /// the first open of a session; with a `url`, the draft starts on that
-    /// address, as a paste of one asks. A close keeps the draft (only the
+    /// The group manager: the draft as it stands, or a blank one on the
+    /// first open of a session; with a `url`, the draft starts on that
+    /// link, as a paste of one asks. A close keeps the draft (only the
     /// commit error is cleared), so a reopen puts the user back where they
     /// were.
-    pub fn open_subscriptions(&mut self, url: Option<String>, tx: &mut Tx) {
+    pub fn open_groups(&mut self, url: Option<String>, tx: &mut Tx) {
         if let Some(url) = url {
-            // An address was pasted in: the draft starts on it, whatever a
+            // A link was pasted in: the draft starts on it, whatever a
             // previous draft held.
-            self.sub_form = forms::SubForm::blank();
-            self.sub_form.url.replace_text(url);
-            // The address came from the user's paste, so it is theirs to see
-            // judged: a URL the policy refuses says so at once, not after a
+            self.group_form = forms::GroupForm::blank();
+            self.group_form.url.replace_text(url);
+            // The link came from the user's paste, so it is theirs to see
+            // judged: a link the policy refuses says so at once, not after a
             // keystroke that never comes.
-            self.sub_form.touched = true;
+            self.group_form.touched = true;
         }
-        self.subscriptions_open = true;
-        self.sub_committing = false;
+        self.groups_open = true;
+        self.group_committing = false;
         self.row_menu = None;
         self.inspector_more = false;
         forms::sub::focus_field(tx);
     }
 
-    /// The manager on one source: its fields read back from it.
-    pub fn edit_subscription(&mut self, sub: &Subscription) {
-        self.sub_form = forms::SubForm::prefilled(sub);
-        self.subscriptions_open = true;
-        self.sub_committing = false;
+    /// The manager on one group: its fields read back from it.
+    pub fn edit_group(&mut self, group: &Group) {
+        self.group_form = forms::GroupForm::prefilled(group);
+        self.groups_open = true;
+        self.group_committing = false;
     }
 
-    pub fn close_subscriptions(&mut self) {
-        self.subscriptions_open = false;
-        self.sub_committing = false;
-        self.sub_form.commit_error = None;
+    pub fn close_groups(&mut self) {
+        self.groups_open = false;
+        self.group_committing = false;
+        self.group_form.commit_error = None;
     }
 
     /// Add on the manager, or Save on one: the draft goes to the worker, and
     /// the dialog closes only when the reply says the write landed.
-    pub fn commit_subscription(&mut self) {
-        if self.sub_committing || !self.sub_form.can_commit() {
+    pub fn commit_group(&mut self) {
+        if self.group_committing || !self.group_form.can_commit() {
             return;
         }
-        self.sub_committing = true;
-        self.sub_form.commit_error = None;
-        let form = &self.sub_form;
-        let label = form.effective_label();
+        self.group_committing = true;
+        self.group_form.commit_error = None;
+        let form = &self.group_form;
+        let name = form.effective_name();
         let url = form.effective_url();
-        let group = form.effective_group();
         let auto_refresh = form.auto_refresh;
         let interval_secs = form.interval_secs;
         match &form.baseline {
-            Some(sub) => self.send(Job::UpdateSubscription {
-                id: sub.id.clone(),
-                label,
+            Some(group) => self.send(Job::UpdateGroup {
+                id: group.id.clone(),
+                name,
                 url,
-                group,
                 auto_refresh,
                 interval_secs,
             }),
-            None => self.send(Job::AddSubscription {
-                label,
+            None => self.send(Job::AddGroup {
+                name,
                 url,
-                group,
                 auto_refresh,
                 interval_secs,
             }),
         }
     }
 
-    /// Remove on the manager. Its configs stay in the library, so this is not
-    /// a delete and asks nothing.
-    pub fn remove_subscription(&mut self, id: &str) {
-        self.send(Job::RemoveSubscription { id: id.to_owned() });
+    /// Remove link on the manager: the group keeps its configs, now no
+    /// longer owned, so this is not a delete and asks nothing.
+    pub fn remove_group_link(&mut self, id: &str) {
+        self.send(Job::RemoveGroupLink { id: id.to_owned() });
     }
 
-    /// The frame's poll for subscriptions that refresh themselves. Only a
-    /// subscription whose auto-refresh is on is ever fetched without a press,
-    /// and only while the app polls: a scene or a test never auto-fetches.
-    pub fn poll_subscriptions(&mut self, now: f64, tx: &mut Tx) -> bool {
+    /// Delete on the manager, for an empty group that holds no link.
+    pub fn delete_group(&mut self, id: &str) {
+        self.send(Job::DeleteGroup { id: id.to_owned() });
+    }
+
+    /// The frame's poll for groups that refresh themselves. Only a linked
+    /// group whose auto-refresh is on is ever fetched without a press, and
+    /// only while the app polls: a scene or a test never auto-fetches.
+    pub fn poll_groups(&mut self, now: f64, tx: &mut Tx) -> bool {
         if !self.polling {
             return false;
         }
@@ -3994,10 +4025,10 @@ impl App {
             return false;
         };
         let ids: Vec<String> = self
-            .subscriptions
+            .groups
             .iter()
-            .filter(|sub| manyproxy_core::due_for_refresh_for(sub, now_unix))
-            .map(|sub| sub.id.clone())
+            .filter(|group| manyproxy_core::due_for_refresh_for(group, now_unix))
+            .map(|group| group.id.clone())
             .collect();
         if ids.is_empty() {
             tx.wake_after(Duration::from_secs(
@@ -4005,7 +4036,7 @@ impl App {
             ));
             return false;
         }
-        self.refresh_sources(ids);
+        self.refresh_groups(ids);
         true
     }
 }
@@ -4277,13 +4308,17 @@ impl App {
 
     /// A group chosen in the picker: the row moves through the store's
     /// `move_to_group`, and the picker stays open until the reply lands. The
+    /// `group` is the record's id, or `DEFAULT_GROUP` for Ungrouped. The
     /// row's own group is a no-op here: nothing is sent, so the store never
     /// writes and nothing is said.
     pub fn move_to_group(&mut self, group: &str) {
         let Some(id) = self.moving.clone() else {
             return;
         };
-        if self.row(&id).is_some_and(|row| row.group == group) {
+        if self
+            .row(&id)
+            .is_some_and(|row| row.group_id.as_deref().unwrap_or(DEFAULT_GROUP) == group)
+        {
             return;
         }
         self.send(Job::MoveToGroup {
@@ -4360,11 +4395,11 @@ fn poll(app: &mut App, now: f64, tx: &mut Tx) -> bool {
     let columns = app.poll_columns(now, tx);
     let geometry = app.poll_geometry(now, tx);
     let engine = app.poll_engine(now, tx);
-    let subscriptions = app.poll_subscriptions(now, tx);
+    let groups = app.poll_groups(now, tx);
     let settings = app.poll_settings(now, tx);
     let toasts = app.poll_toasts(now, tx);
     app.poll_lifetime(tx);
-    panes || columns || geometry || engine || subscriptions || settings || toasts
+    panes || columns || geometry || engine || groups || settings || toasts
 }
 
 /// Keys the focused control did not take. Every chord is the verb table's:
@@ -4498,6 +4533,7 @@ pub fn run() {
         ..rune::WindowPlacement::default()
     });
     let mut app = rune::App::new(spec);
+    app = app.titlebar(rune::Titlebar::new(44.0));
     if let Some(placement) = seed {
         app = app.window_placement(placement);
     }
@@ -4572,7 +4608,6 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         Some(&app.settings.locale),
         cx.system_languages(),
     ));
-    nav::active_scope(app.nav == NavSelection::Scope(LibraryScope::All));
     let dark = cx.system_dark();
     let kit = app.kit_now(dark);
     let mut overlays: Vec<El> = Vec::new();
@@ -4635,8 +4670,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 running,
                 layout,
                 panes,
+                group_counts,
                 groups,
-                subscriptions,
                 traffic,
                 health,
                 history,
@@ -4684,8 +4719,8 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             app.clear_banner();
             app.running = running;
             app.layout = layout;
+            app.group_counts = group_counts;
             app.groups = groups;
-            app.subscriptions = subscriptions;
             app.traffic = traffic;
             app.health = health;
             app.history = history;
@@ -5016,28 +5051,28 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             true
         }
         Msg::RefreshesStarted => {
-            // Nothing changed on screen yet: each source's own reply is
+            // Nothing changed on screen yet: each group's own reply is
             // what shows. The poll keeps running so the body's job lands.
             false
         }
         Msg::Refreshed {
             id,
-            label,
+            name,
             error,
             outcome,
         } => {
             app.refreshing.remove(&id);
-            // One refresh, one story: a batch over several sources is said
+            // One refresh, one story: a batch over several groups is said
             // once, when the last of them lands, and never one toast each.
             app.refresh_results.push(forms::sub::RefreshResult {
-                label,
+                name,
                 error,
                 outcome,
             });
             if app.refreshing.is_empty() {
-                // The store moved: its rows and the sources' own facts are
+                // The store moved: its rows and the groups' own facts are
                 // read again, whole, the way every other write lands. One
-                // read for the batch, not one per source.
+                // read for the batch, not one per group.
                 app.load();
                 let results = std::mem::take(&mut app.refresh_results);
                 let words = forms::sub::refresh_words(&results);
@@ -5060,16 +5095,14 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
                 });
                 let spec = if words.failed {
                     ToastSpec::error(words.words)
-                        .key("sub-refresh-error")
+                        .key("group-refresh-error")
                         .action(
-                            "toast-show-subscriptions",
-                            "Show subscriptions",
-                            forms::ToastRun::Open {
-                                surface: "subscriptions",
-                            },
+                            "toast-show-groups",
+                            t!("verb.groups.name"),
+                            forms::ToastRun::Open { surface: "groups" },
                         )
                 } else {
-                    ToastSpec::success(words.words).key("sub-refresh-ok")
+                    ToastSpec::success(words.words).key("group-refresh-ok")
                 };
                 app.toast(spec);
             }
@@ -5154,87 +5187,136 @@ fn apply(app: &mut App, _tx: &mut Tx, msg: Msg) -> bool {
             }
             true
         }
-        Msg::SubscriptionAdded { result, existing } => {
-            app.sub_committing = false;
+        Msg::GroupAdded { result, existing } => {
+            app.group_committing = false;
             match (result, existing) {
-                (_, Some(label)) => {
-                    app.sub_form.commit_error = Some(tf!("notice.sub.duplicate", label = label));
+                (_, Some(name)) => {
+                    app.group_form.commit_error = Some(tf!("notice.group.duplicate", name = name));
                 }
-                (Ok(sub), None) => {
-                    let label = sub.label.clone();
-                    app.sub_form = forms::SubForm::blank();
+                (Ok(group), None) => {
+                    let name = group.name.clone();
+                    let linked = group.url.is_some();
+                    app.group_form = forms::GroupForm::blank();
                     app.load();
-                    // Adding is a request: the first fetch is the user's.
-                    app.refresh_source(&sub.id);
-                    app.notice = Some(Notice::Info(tf!(
-                        "notice.sub.added.fetching",
-                        label = label
-                    )));
-                    app.toast(ToastSpec::success(tf!("notice.sub.added", label = label)));
+                    // Adding a linked group is a request: the first fetch is
+                    // the user's. A manual group has nothing to fetch.
+                    if linked {
+                        app.refresh_group(&group.id);
+                    }
+                    let status = if linked {
+                        tf!("notice.group.added.fetching", name = name)
+                    } else {
+                        tf!("notice.group.added", name = name)
+                    };
+                    app.notice = Some(Notice::Info(status));
+                    app.toast(ToastSpec::success(tf!("notice.group.added", name = name)));
                 }
                 (Err(error), None) => {
-                    app.sub_form.commit_error =
-                        Some(tf!("notice.sub.add-failed", error = trim_sentence(&error)));
+                    app.group_form.commit_error = Some(tf!(
+                        "notice.group.add-failed",
+                        error = trim_sentence(&error)
+                    ));
                 }
             }
             true
         }
-        Msg::SubscriptionUpdated { result } => {
-            app.sub_committing = false;
+        Msg::GroupUpdated { result } => {
+            app.group_committing = false;
             match result {
-                Ok(sub) => {
-                    app.sub_form = forms::SubForm::blank();
+                Ok(group) => {
+                    app.group_form = forms::GroupForm::blank();
                     app.load();
-                    let words = tf!("notice.sub.saved", label = sub.label);
+                    let words = tf!("notice.group.saved", name = group.name);
                     app.notice = Some(Notice::Info(words.clone()));
                     app.toast(ToastSpec::success(words));
                 }
                 Err(error) => {
-                    app.sub_form.commit_error =
-                        Some(tf!("notice.sub.save-failed", error = trim_sentence(&error)));
+                    app.group_form.commit_error = Some(tf!(
+                        "notice.group.save-failed",
+                        error = trim_sentence(&error)
+                    ));
                 }
             }
             true
         }
-        Msg::SubscriptionRemoved { id, label, result } => {
+        Msg::GroupLinkRemoved { id, name, result } => {
             match result {
                 Ok(true) => {
                     if app
-                        .sub_form
+                        .group_form
                         .baseline
                         .as_ref()
-                        .is_some_and(|sub| sub.id == id)
+                        .is_some_and(|group| group.id == id)
                     {
-                        app.sub_form = forms::SubForm::blank();
+                        app.group_form = forms::GroupForm::blank();
                     }
                     app.load();
-                    app.notice = Some(Notice::Info(tf!("notice.sub.removed.stay", label = label)));
+                    app.notice = Some(Notice::Info(tf!(
+                        "notice.group.link-removed.stay",
+                        name = name
+                    )));
                     app.toast(ToastSpec::success(tf!(
-                        "notice.sub.removed.stay-sentence",
-                        label = label
+                        "notice.group.link-removed.stay-sentence",
+                        name = name
                     )));
                 }
                 Ok(false) => {
                     app.notice = Some(Notice::Info(tf!(
-                        "notice.sub.already-removed",
-                        label = label
+                        "notice.group.link-already-removed",
+                        name = name
                     )));
                     app.toast(ToastSpec::warning(tf!(
-                        "notice.sub.already-removed.sentence",
-                        label = label
+                        "notice.group.link-already-removed.sentence",
+                        name = name
                     )));
                 }
                 Err(error) => {
                     app.notice = Some(Notice::Error(tf!(
-                        "notice.sub.remove-failed",
-                        label = label,
+                        "notice.group.link-remove-failed",
+                        name = name,
                         error = trim_sentence(&error)
                     )));
                     app.toast(ToastSpec::error(tf!(
-                        "notice.sub.remove-failed.sentence",
-                        label = label,
+                        "notice.group.link-remove-failed.sentence",
+                        name = name,
                         error = trim_sentence(&error)
                     )));
+                }
+            }
+            true
+        }
+        Msg::GroupDeleted { id, name, result } => {
+            match result {
+                Ok(()) => {
+                    if app
+                        .group_form
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|group| group.id == id)
+                    {
+                        app.group_form = forms::GroupForm::blank();
+                    }
+                    // A scope whose group is gone is a scope with no rows:
+                    // the nav returns to All rather than show an empty lens
+                    // with no way back.
+                    if app.scope == LibraryScope::Group(id.clone()) {
+                        app.set_scope(LibraryScope::All);
+                    }
+                    app.load();
+                    app.notice = Some(Notice::Info(tf!("notice.group.deleted", name = name)));
+                    app.toast(ToastSpec::success(tf!(
+                        "notice.group.deleted.sentence",
+                        name = name
+                    )));
+                }
+                Err(error) => {
+                    let words = tf!(
+                        "notice.group.delete-failed",
+                        name = name,
+                        error = trim_sentence(&error)
+                    );
+                    app.notice = Some(Notice::Error(words.clone()));
+                    app.toast(ToastSpec::error(words));
                 }
             }
             true

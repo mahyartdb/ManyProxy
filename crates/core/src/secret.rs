@@ -1,7 +1,7 @@
 //! A secret's plaintext, in memory and at rest.
 //!
 //! What this protects: the plaintext buffer is zeroed when the secret is
-//! dropped, so a freed heap page does not keep handing out subscription tokens
+//! dropped, so a freed heap page does not keep handing out group link tokens
 //! or proxy passwords; and `Debug`/`Display` print `***`, so a log line, a
 //! panic, a toast or a failing assertion cannot carry the value by accident.
 //! Sealing at rest is scoped to the user on one system: DPAPI on Windows,

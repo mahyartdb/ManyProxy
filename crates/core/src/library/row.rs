@@ -30,8 +30,8 @@ pub struct RowViewInputs<'a> {
     pub latency: &'a HashMap<String, u64>,
     /// The accumulated counters per row, rx then tx.
     pub traffic: &'a HashMap<String, (u64, u64)>,
-    /// The subscription labels, keyed by subscription id.
-    pub sub_labels: &'a HashMap<String, String>,
+    /// The group names, keyed by group id.
+    pub group_names: &'a HashMap<String, String>,
     /// The preset names, keyed by preset id.
     pub preset_names: &'a HashMap<String, String>,
 }
@@ -57,7 +57,7 @@ impl RowViewInputs<'_> {
             health_errors: &EMPTY_MAP,
             latency: &EMPTY_LATENCY,
             traffic: &EMPTY_PAIRS,
-            sub_labels: &EMPTY_MAP,
+            group_names: &EMPTY_MAP,
             preset_names: &EMPTY_MAP,
         }
     }
@@ -73,7 +73,8 @@ pub struct RowView {
     pub name: String,
     pub protocol: String,
     pub group: String,
-    /// The subscription the row came from, or `Manual` when it has none.
+    /// The group the config came from, by name, or `Manual` when it has none.
+    /// A feed group's name doubles as its source label.
     pub source: String,
     pub bind: String,
     pub port: u16,
@@ -114,7 +115,7 @@ impl RowView {
             name: config.name.clone(),
             protocol: config.protocol.clone(),
             group: config.group.clone(),
-            source: row_source(config, inputs.sub_labels),
+            source: row_source(config, inputs.group_names),
             bind: config.bind_ip.clone(),
             port: config.port,
             enabled: config.enabled,
@@ -163,15 +164,17 @@ pub fn endpoint_full(bind: &str, port: u16) -> String {
     }
 }
 
-/// The row's source. A row with no subscription is `Manual`; the word
-/// `Local` is retired — it reads as a bind address.
-pub fn row_source(config: &ProxyConfig, sub_labels: &HashMap<String, String>) -> String {
+/// The row's source: the group the config belongs to, by name. A config with
+/// no group is `Manual`; the word `Local` is retired — it reads as a bind
+/// address. The name is resolved from the groups list so a rename shows on
+/// the next tick, never from the denormalized `group` on the row.
+pub fn row_source(config: &ProxyConfig, group_names: &HashMap<String, String>) -> String {
     config
-        .subscription_id
+        .group_id
         .as_deref()
-        .and_then(|owner| sub_labels.get(owner))
+        .and_then(|owner| group_names.get(owner))
         .map(String::as_str)
-        .filter(|label| !label.trim().is_empty())
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or("Manual")
         .to_string()
 }
@@ -230,10 +233,11 @@ mod tests {
             protocol: "vless".to_string(),
             params: Secret::new("{\"password\":\"hunter2\"}"),
             group: "work".to_string(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: bind.to_string(),
             port,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }
@@ -267,21 +271,23 @@ mod tests {
         );
     }
 
-    /// A row with no subscription is `Manual`, never `Local`.
+    /// A config with no group is `Manual`, never `Local`; one in a group
+    /// reads the group's name from the groups list, not the row's copy.
     #[test]
-    fn a_row_without_a_subscription_is_manual() {
+    fn a_row_without_a_group_is_manual() {
         let inputs = RowViewInputs::empty();
         let view = RowView::of(&config("1", DEFAULT_BIND, 10801), &inputs);
         assert_eq!(view.source, "Manual");
 
-        let mut labels = HashMap::new();
-        labels.insert("sub-1".to_string(), "Airport".to_string());
+        let mut names = HashMap::new();
+        names.insert("grp-1".to_string(), "Airport".to_string());
         let mut owned = config("2", DEFAULT_BIND, 10801);
-        owned.subscription_id = Some("sub-1".to_string());
+        owned.group_id = Some("grp-1".to_string());
+        owned.owned = true;
         let view = RowView::of(
             &owned,
             &RowViewInputs {
-                sub_labels: &labels,
+                group_names: &names,
                 ..RowViewInputs::empty()
             },
         );

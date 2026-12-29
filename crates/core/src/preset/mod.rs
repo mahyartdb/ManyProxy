@@ -6,10 +6,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use base64::Engine as _;
 use serde_json::Value;
 
-mod groups;
-
-pub use groups::*;
-
 pub const MAX_PRESET_NAME_CHARS: usize = 256;
 
 pub const GLOBAL_PRESET_BYPASS_LAN_ID: &str = "builtin:bypass-lan";
@@ -2056,7 +2052,6 @@ mod tests {
         }
         for source in [
             include_str!("mod.rs"),
-            include_str!("groups.rs"),
             include_str!("../engine.rs"),
             // The interface's preset code: the rule editor and the manager.
             include_str!("../../../ui/src/forms/rules.rs"),

@@ -1,6 +1,6 @@
 use crate::*;
 
-/// Same fetch policy as subscriptions — validated at save time, before any
+/// Same fetch policy as group links — validated at save time, before any
 /// update check ever runs: https-only allow, plaintext http warns, internal
 /// hosts are refused outright.
 pub fn normalize_update_feed_url(raw: &str) -> Result<String, String> {

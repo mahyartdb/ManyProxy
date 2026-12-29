@@ -641,7 +641,7 @@ impl App {
 
     /// The old `Runtime stats` dialog's lines, in the same order, under the
     /// exits: uptime, endpoints, the serving binds, connections, the session
-    /// delta, subscriptions, database, the selected row and the processes.
+    /// delta, groups, database, the selected row and the processes.
     fn console_runtime(&self, kit: &'static Kit) -> El {
         let mut stats = col()
             .key("console-runtime-stats")
@@ -698,11 +698,11 @@ impl App {
                         tx.saturating_add(conn.tx_bytes),
                     )
                 });
-        let subs_auto = self.subscriptions.iter().all(|sub| sub.auto_refresh);
-        let subs_line = tpf!(
-            "console.subs-line",
-            self.subscriptions.len(),
-            auto = crate::i18n::text(if subs_auto {
+        let groups_auto = self.groups.iter().all(|group| group.auto_refresh);
+        let groups_line = tpf!(
+            "console.groups-line",
+            self.groups.len(),
+            auto = crate::i18n::text(if groups_auto {
                 tk!("console.on")
             } else {
                 tk!("console.off")
@@ -764,7 +764,7 @@ impl App {
             // show: the old dialog's delta, and the only figure that is a
             // session's.
             tf!("console.live-flows", flows = bytes(delta_rx, delta_tx)),
-            tf!("console.subscriptions", subs = subs_line),
+            tf!("console.groups", subs = groups_line),
             tf!("console.database", size = self.database_size()),
             tf!("console.selected-line", selected = selected_line),
             format!(

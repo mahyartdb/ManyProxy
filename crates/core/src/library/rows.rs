@@ -152,7 +152,7 @@ pub fn library_row_matches(row: &ProxyConfig, query: &str) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct MatchContext {
-    pub sub_labels: HashMap<String, String>,
+    pub group_names: HashMap<String, String>,
     pub preset_names: HashMap<String, String>,
     pub running: HashSet<String>,
     pub health: HashMap<String, RowHealth>,
@@ -175,9 +175,9 @@ pub fn library_row_matches_full(row: &ProxyConfig, query: &str, ctx: &MatchConte
     if library_row_matches_base(row, &q) {
         return true;
     }
-    if let Some(owner) = row.subscription_id.as_deref() {
-        if let Some(label) = ctx.sub_labels.get(owner) {
-            if label.to_lowercase().contains(&q) {
+    if let Some(owner) = row.group_id.as_deref() {
+        if let Some(name) = ctx.group_names.get(owner) {
+            if name.to_lowercase().contains(&q) {
                 return true;
             }
         }
@@ -254,10 +254,11 @@ mod tests {
             protocol: "vless".to_string(),
             params: params.to_string().into(),
             group: "work".to_string(),
+            group_id: Some("work".to_string()),
+            owned: false,
             enabled: true,
             bind_ip: "127.0.0.1".to_string(),
             port: 10801,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }

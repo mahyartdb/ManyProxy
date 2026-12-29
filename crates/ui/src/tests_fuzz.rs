@@ -1052,16 +1052,15 @@ fn fuzz_all_visible_fields_accept_hostile_paste() {
     });
     h.frame();
 
-    // Subscription manager fields.
-    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    // Group manager fields.
+    h.rt.update(|app, tx| app.open_groups(None, tx));
     h.frame();
     for (key, get) in [
         (
             "sub-url",
-            (|app: &App| app.sub_form.url.text.clone()) as fn(&App) -> String,
+            (|app: &App| app.group_form.url.text.clone()) as fn(&App) -> String,
         ),
-        ("sub-label", |app| app.sub_form.label.text.clone()),
-        ("sub-group", |app| app.sub_form.group.text.clone()),
+        ("sub-name", |app| app.group_form.name.text.clone()),
     ] {
         focus_and_paste(&mut h.rt, key, marker);
         let mut text = String::new();
@@ -1378,7 +1377,7 @@ fn fuzz_random_user_gestures_keep_state_valid() {
                     h.rt.update(|app, tx| app.open_editor_for_new(EditorKind::Config, tx));
                 }
                 8 => {
-                    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+                    h.rt.update(|app, tx| app.open_groups(None, tx));
                 }
                 _ => {
                     h.rt.update(|app, tx| {

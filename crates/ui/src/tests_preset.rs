@@ -632,7 +632,7 @@ fn press_action_control(rt: &mut Runtime<App>) {
 fn tabs(rt: &Runtime<App>) -> Vec<String> {
     rt.elements()
         .into_iter()
-        .filter(|e| !e.exiting && e.role == "tab")
+        .filter(|e| !e.exiting && e.role == "tab" && e.path.contains("rule-editor-dialog"))
         .filter_map(|e| e.label.clone())
         .collect()
 }
@@ -1910,8 +1910,8 @@ fn the_t58_scan_covers_the_new_preset_code() {
     // The guard is a guard because the list is the contract: dropping a file
     // from it is caught above, and core's own test then scans nothing there.
     assert!(
-        scanned.len() >= 5,
-        "core's own three sources and the interface's two: {scanned:?}"
+        scanned.len() >= 4,
+        "core's own two sources and the interface's two: {scanned:?}"
     );
 }
 

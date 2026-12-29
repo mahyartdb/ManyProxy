@@ -1,4 +1,4 @@
-//! Import and subscriptions, end to end: the first-run plate, the import
+//! Import and groups, end to end: the first-run plate, the import
 //! preview, a refused link, a refresh that keeps the user's names, a failed
 //! refresh that keeps the members, and the rule that nothing fetches unless
 //! the user asked.
@@ -634,63 +634,59 @@ fn the_engine_line_on_the_first_run_plate() {
     assert!(action.role == "button", "{action:?}");
 }
 
-// --- Subscriptions ---------------------------------------------------------
+// --- Groups ----------------------------------------------------------------
 
-/// Two sources in the store, as the manager lists them.
-fn with_subscriptions() -> (Harness, String, String) {
+/// Two linked groups in the store, as the manager lists them.
+fn with_groups() -> (Harness, String, String) {
     let mut store = Store::open_in_memory().expect("in-memory store opens");
     let free = store
-        .add_subscription(
-            "Free plan",
-            "http://free.example.com/sub.txt",
-            "Home",
-            false,
-        )
-        .expect("sub works");
+        .add_group("Free plan", Some("http://free.example.com/sub.txt"), false)
+        .expect("group works");
     let paid = store
-        .add_subscription(
-            "Paid plan",
-            "http://paid.example.com/sub.txt",
-            "Work",
-            false,
-        )
-        .expect("sub works");
+        .add_group("Paid plan", Some("http://paid.example.com/sub.txt"), false)
+        .expect("group works");
     let mut h = Harness::new(store);
     h.load();
     (h, free.id, paid.id)
 }
 
-/// Old `tests/scope_refresh.rs`: Refresh on one source refreshes that source
+/// Old `tests/scope_refresh.rs`: Refresh on one group refreshes that group
 /// and no other.
 #[test]
-fn nav_source_refresh_refreshes_that_source_only() {
-    let (mut h, free, paid) = with_subscriptions();
-    h.rt.update(|app, _| app.set_scope(manyproxy_core::LibraryScope::Source(free.clone())));
+fn nav_group_refresh_refreshes_that_group_only() {
+    let (mut h, free, paid) = with_groups();
+    h.rt.update(|app, _| {
+        app.set_scope(manyproxy_core::LibraryScope::Group(free.clone()));
+        app.nav_pane.set_open(true);
+    });
     h.frame();
-    h.click("source-refresh");
+    settle(&mut h.rt, 120);
+    // Opening the sidebar is itself a pane change: its save lands first.
+    while h.jobs.try_recv().is_ok() {}
+    h.click(&format!("group-refresh-{free}"));
     let job = h.jobs.try_recv().expect("Refresh sent one job");
     match job {
         Job::RefreshSources { ids } => assert_eq!(ids, std::slice::from_ref(&free)),
         _ => panic!("Refresh sent another job"),
     }
-    assert!(h.jobs.try_recv().is_err(), "and no second source");
+    assert!(h.jobs.try_recv().is_err(), "and no second group");
     assert!(
         h.rt.state.refreshing.contains(&free),
-        "the clicked source is in flight"
+        "the clicked group is in flight"
     );
     assert!(
         !h.rt.state.refreshing.contains(&paid),
         "and the other stays put"
     );
-    // A second press joins the fetch that is running, and names no source.
-    h.click("source-refresh");
+    // A second press joins the fetch that is running, and names no group.
+    h.click(&format!("group-refresh-{free}"));
     assert!(
         h.jobs.try_recv().is_err(),
         "a second press sends nothing new"
     );
 }
 
-/// Hands the worker a body for a source, the way its fetch thread would.
+/// Hands the worker a body for a group, the way its fetch thread would.
 fn land_body(h: &mut Harness, id: &str, url: &str, body: &str) {
     let msg = h.worker.exec(Job::ApplyRefresh {
         id: id.to_owned(),
@@ -704,7 +700,7 @@ fn land_body(h: &mut Harness, id: &str, url: &str, body: &str) {
     drain(h);
 }
 
-/// Hands the worker a failed fetch for a source.
+/// Hands the worker a failed fetch for a group.
 fn land_failure(h: &mut Harness, id: &str, url: &str, reason: &str) {
     let msg = h.worker.exec(Job::ApplyRefresh {
         id: id.to_owned(),
@@ -719,7 +715,7 @@ fn land_failure(h: &mut Harness, id: &str, url: &str, reason: &str) {
 /// of the same body adds no duplicate.
 #[test]
 fn a_refresh_preserves_renames_and_avoids_duplicates() {
-    let (mut h, free, _) = with_subscriptions();
+    let (mut h, free, _) = with_groups();
     land_body(
         &mut h,
         &free,
@@ -755,10 +751,10 @@ fn a_refresh_preserves_renames_and_avoids_duplicates() {
         h.rt.state
             .rows
             .iter()
-            .filter(|row| row.subscription_id.as_deref() == Some(free.as_str()))
+            .filter(|row| row.group_id.as_deref() == Some(free.as_str()))
             .count(),
         3,
-        "every row is the source's member"
+        "every row is the group's member"
     );
     assert_eq!(
         h.rt.state.toasts.len(),
@@ -771,10 +767,10 @@ fn a_refresh_preserves_renames_and_avoids_duplicates() {
 }
 
 /// New: a failed refresh keeps the last good members, records the reason on
-/// the source, and says so once.
+/// the group, and says so once.
 #[test]
 fn a_failed_refresh_keeps_the_last_good_members() {
-    let (mut h, free, _) = with_subscriptions();
+    let (mut h, free, _) = with_groups();
     land_body(
         &mut h,
         &free,
@@ -793,18 +789,18 @@ fn a_failed_refresh_keeps_the_last_good_members() {
         &mut h,
         &free,
         "http://free.example.com/sub.txt",
-        "subscription fetch failed (status 503)",
+        "feed fetch failed (status 503)",
     );
     assert_eq!(h.rt.state.rows, before, "every member is still there");
     let sub =
         h.rt.state
-            .subscriptions
+            .groups
             .iter()
             .find(|sub| sub.id == free)
-            .expect("the source");
+            .expect("the group");
     assert_eq!(
         sub.last_error.as_deref(),
-        Some("subscription fetch failed (status 503)")
+        Some("feed fetch failed (status 503)")
     );
     assert_eq!(
         h.rt.state.toasts.len(),
@@ -821,7 +817,7 @@ fn a_failed_refresh_keeps_the_last_good_members() {
     assert!(!words.contains("something went wrong"), "{words}");
 
     // The dot reads failed, in the nav and in the manager.
-    h.rt.update(|app, _| app.set_scope(manyproxy_core::LibraryScope::Source(free.clone())));
+    h.rt.update(|app, _| app.set_scope(manyproxy_core::LibraryScope::Group(free.clone())));
     h.frame();
     let dot =
         h.rt.elements()
@@ -835,12 +831,12 @@ fn a_failed_refresh_keeps_the_last_good_members() {
     );
 }
 
-/// New: nothing fetches unless the user asked, except a subscription whose
+/// New: nothing fetches unless the user asked, except a linked group whose
 /// auto-refresh is on. A scene or a test that never polls never fetches.
 #[test]
-fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_subscription() {
+fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_group() {
     // Never refreshed by hand: frames alone send no fetch.
-    let (mut h, manual, auto) = with_subscriptions();
+    let (mut h, manual, auto) = with_groups();
     for _ in 0..120 {
         h.frame();
     }
@@ -849,20 +845,20 @@ fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_subscription
     // A poll with polling off, as a scene or a harness runs it: still nothing.
     h.rt.update(|app, _| app.polling = false);
     h.rt.update(|app, tx| {
-        app.poll_subscriptions(10_000.0, tx);
+        app.poll_groups(10_000.0, tx);
     });
     assert!(
         h.jobs.try_recv().is_err(),
         "the poll with polling off fetches nothing"
     );
 
-    // Polling on, with a due source whose auto-refresh is on: that one
-    // fetches, and only that one. The manual source never does.
+    // Polling on, with a due group whose auto-refresh is on: that one
+    // fetches, and only that one. The manual group never does.
     let now = manyproxy_core::now_unix();
     h.rt.update(|app, tx| {
         app.polling = true;
         app.now = Some(now);
-        for sub in &mut app.subscriptions {
+        for sub in &mut app.groups {
             if sub.id == auto {
                 sub.auto_refresh = true;
                 sub.last_refresh_at = None;
@@ -873,7 +869,7 @@ fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_subscription
     let mut sent = Vec::new();
     for step in 0..200 {
         h.rt.update(|app, tx| {
-            app.poll_subscriptions(step as f64 * 60.0, tx);
+            app.poll_groups(step as f64 * 60.0, tx);
         });
         while let Ok(job) = h.jobs.try_recv() {
             sent.push(job);
@@ -885,7 +881,7 @@ fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_subscription
     assert_eq!(sent.len(), 1, "one job");
     match &sent[0] {
         Job::RefreshSources { ids } => {
-            assert_eq!(ids, std::slice::from_ref(&auto), "only the auto source")
+            assert_eq!(ids, std::slice::from_ref(&auto), "only the auto group")
         }
         _ => panic!("the poll sent another job"),
     }
@@ -895,53 +891,76 @@ fn nothing_fetches_without_a_user_request_except_an_auto_refreshing_subscription
 /// Old `tests/engine.rs`: the manager opens on its fields, and the interval
 /// is one exclusive choice.
 #[test]
-fn subscriptions_dialog_opens_with_fields() {
-    let (mut h, _, _) = with_subscriptions();
-    h.click("nav-source-0");
-    h.click("source-manage");
+fn groups_dialog_opens_with_fields() {
+    let (mut h, _, _) = with_groups();
+    h.rt.update(|app, _| app.nav_pane.set_open(true));
+    h.frame();
+    settle(&mut h.rt, 120);
+    h.click("groups-new");
     settle(&mut h.rt, 120);
     assert!(
         built(&h.rt, "subscriptions-dialog-dialog"),
         "the manager is open"
     );
     assert_eq!(dialogs(&h.rt), 1);
-    for key in [
-        "sub-url",
-        "sub-label",
-        "sub-group",
-        "sub-auto",
-        "sub-interval-options",
-    ] {
+    for key in ["sub-url", "sub-name"] {
         assert!(built(&h.rt, key), "{key} is on the manager");
     }
-    assert!(h.rt.state.sub_form.auto_refresh, "auto-refresh defaults on");
+    // A manual draft hides the switch and interval: they only act on a link.
+    assert!(!built(&h.rt, "sub-auto"), "no link, no switch");
+    assert!(
+        !built(&h.rt, "sub-interval-options"),
+        "no link, no interval"
+    );
+    // With a link typed, the switch and the interval show.
+    h.rt.update(|app, _| {
+        app.group_form
+            .url
+            .replace_text("https://example.com/sub.txt");
+    });
+    h.frame();
+    for key in ["sub-auto", "sub-interval-options"] {
+        assert!(built(&h.rt, key), "{key} is on a linked draft");
+    }
+    assert!(
+        h.rt.state.group_form.auto_refresh,
+        "auto-refresh defaults on"
+    );
     assert_eq!(
-        h.rt.state.sub_form.interval_secs, 86_400,
+        h.rt.state.group_form.interval_secs, 86_400,
         "the daily interval"
     );
     // Picking 1h moves the one mark; picking 24h moves it back. The picker
-    // sits below the fold with three sources listed under the draft, so a
+    // sits below the fold with three groups listed under the draft, so a
     // user scrolls it into view first.
     reveal_sub(&mut h, "sub-interval-options/segment1", "segment1");
     h.click("sub-interval-options/segment1");
-    assert_eq!(h.rt.state.sub_form.interval_secs, 3_600, "1h");
+    assert_eq!(h.rt.state.group_form.interval_secs, 3_600, "1h");
     reveal_sub(&mut h, "sub-interval-options/segment4", "segment4");
     h.click("sub-interval-options/segment4");
     assert_eq!(
-        h.rt.state.sub_form.interval_secs, 86_400,
+        h.rt.state.group_form.interval_secs, 86_400,
         "24h, and only 24h"
     );
 }
 
-/// New: the subscriptions dialog takes the height its form needs, up to the
+/// New: the groups dialog takes the height its form needs, up to the
 /// window less the kit's margin, as the config dialog does. At the kit's
 /// fixed 368 the interval picker was sliced through at the panel's bottom
 /// edge, and the footer sat flush on it.
 #[test]
-fn the_subscriptions_dialog_shows_its_interval_and_pads_its_footer() {
-    let (mut h, _, _) = with_subscriptions();
-    h.click("nav-source-0");
-    h.click("source-manage");
+fn the_groups_dialog_shows_its_interval_and_pads_its_footer() {
+    let (mut h, free, _) = with_groups();
+    // Edit the linked group: its link brings the switch and the interval.
+    h.rt.update(|app, _| {
+        let group = app
+            .groups
+            .iter()
+            .find(|group| group.id == free)
+            .cloned()
+            .expect("the linked group");
+        app.edit_group(&group);
+    });
     settle(&mut h.rt, 120);
     let window = h.rt.window_viewport();
     let panel = element(&h.rt, "subscriptions-dialog-dialog").rect;
@@ -960,7 +979,7 @@ fn the_subscriptions_dialog_shows_its_interval_and_pads_its_footer() {
         interval[1] + interval[3] <= panel[1] + panel[3] + 0.5,
         "and so inside the dialog: {interval:?} in {panel:?}"
     );
-    // The sources list still scrolls under the draft, inside the panel.
+    // The groups list still scrolls under the draft, inside the panel.
     assert!(
         scroll[1] + scroll[3] <= panel[1] + panel[3],
         "the scroll stays inside the panel: {scroll:?} in {panel:?}"
@@ -978,22 +997,30 @@ fn the_subscriptions_dialog_shows_its_interval_and_pads_its_footer() {
 #[test]
 fn t08_http_warning_beside_url_field() {
     let mut h = empty();
-    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    h.rt.update(|app, tx| app.open_groups(None, tx));
     settle(&mut h.rt, 120);
     assert!(!built(&h.rt, "sub-http-warning"), "an empty field is quiet");
-    h.rt.update(|app, _| app.sub_form.url.replace_text("http://example.com/sub.txt"));
+    h.rt.update(|app, _| {
+        app.group_form
+            .url
+            .replace_text("http://example.com/sub.txt")
+    });
     h.frame();
     let warning = texts_under(&h.rt, "sub-http-warning").join(" ");
     assert!(warning.contains("plaintext http"), "{warning}");
-    h.rt.update(|app, _| app.sub_form.url.replace_text("https://example.com/sub.txt"));
+    h.rt.update(|app, _| {
+        app.group_form
+            .url
+            .replace_text("https://example.com/sub.txt")
+    });
     h.frame();
     assert!(!built(&h.rt, "sub-http-warning"), "https stays quiet");
     // A loopback URL is refused on the field once it has been typed into, and
     // the commit cannot be sent.
     h.rt.update(|app, _| {
-        app.sub_form.url.replace_text("http://127.0.0.1/sub.txt");
+        app.group_form.url.replace_text("http://127.0.0.1/sub.txt");
         // Typed, as the field's on_change marks it: the refusal shows.
-        app.sub_form.touch();
+        app.group_form.touch();
     });
     h.frame();
     let help = texts_under(&h.rt, "sub-field-url").join(" ");
@@ -1005,7 +1032,7 @@ fn t08_http_warning_beside_url_field() {
     );
 }
 
-/// New: a draft survives the manager's close and reopen. `close_subscriptions`
+/// New: a draft survives the manager's close and reopen. `close_groups`
 /// keeps the draft (only the commit error is cleared), and the reopen keeps
 /// it too: the first open of a session starts empty, and a close is not an
 /// erase. A paste's address still starts the draft over, pasted text being
@@ -1014,10 +1041,10 @@ fn t08_http_warning_beside_url_field() {
 fn subs_dialog_reopen_preserves_form_text() {
     let mut h = empty();
     // First open of a session: the draft starts blank.
-    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    h.rt.update(|app, tx| app.open_groups(None, tx));
     h.frame();
-    assert_eq!(h.rt.state.sub_form.label.text, "", "a first open is blank");
-    h.rt.update(|app, _| app.sub_form.label.replace_text("Half typed"));
+    assert_eq!(h.rt.state.group_form.name.text, "", "a first open is blank");
+    h.rt.update(|app, _| app.group_form.name.replace_text("Half typed"));
     h.frame();
     h.click("sub-cancel");
     assert!(
@@ -1025,42 +1052,42 @@ fn subs_dialog_reopen_preserves_form_text() {
         "the close closes"
     );
     assert_eq!(
-        h.rt.state.sub_form.label.text, "Half typed",
+        h.rt.state.group_form.name.text, "Half typed",
         "the close keeps the draft"
     );
 
     // Reopen: the typed label is still there.
-    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+    h.rt.update(|app, tx| app.open_groups(None, tx));
     h.frame();
     assert!(
         built(&h.rt, "subscriptions-dialog-dialog"),
         "the reopen opens"
     );
     assert_eq!(
-        h.rt.state.sub_form.label.text, "Half typed",
+        h.rt.state.group_form.name.text, "Half typed",
         "the reopen preserves the typed label"
     );
 
     // A pasted address starts the draft over: the paste is the newest wish.
     h.rt.update(|app, tx| {
-        app.close_subscriptions();
-        app.open_subscriptions(Some("http://fresh.example.com/sub.txt".to_owned()), tx)
+        app.close_groups();
+        app.open_groups(Some("http://fresh.example.com/sub.txt".to_owned()), tx)
     });
     h.frame();
     assert_eq!(
-        h.rt.state.sub_form.label.text, "",
+        h.rt.state.group_form.name.text, "",
         "a pasted address blanks the label"
     );
     assert_eq!(
-        h.rt.state.sub_form.url.text, "http://fresh.example.com/sub.txt",
+        h.rt.state.group_form.url.text, "http://fresh.example.com/sub.txt",
         "and carries the address"
     );
 }
 
-/// New: a subscription address pasted on the plate opens the manager with the
+/// New: a group link pasted on the plate opens the manager with the
 /// address filled in, and Add writes it and fetches it once.
 #[test]
-fn a_pasted_subscription_url_opens_the_manager() {
+fn a_pasted_group_link_opens_the_manager() {
     let mut h = empty();
     paste_and_press(&mut h, "http://feeds.example.com/sub.txt");
     settle(&mut h.rt, 120);
@@ -1069,7 +1096,7 @@ fn a_pasted_subscription_url_opens_the_manager() {
         "the manager opens"
     );
     assert_eq!(
-        h.rt.state.sub_form.url.text,
+        h.rt.state.group_form.url.text,
         "http://feeds.example.com/sub.txt"
     );
     assert_eq!(dialogs(&h.rt), 1);
@@ -1087,58 +1114,60 @@ fn a_pasted_subscription_url_opens_the_manager() {
         }
     }
     h.frame();
-    assert_eq!(h.rt.state.subscriptions.len(), 1, "the source was added");
+    assert_eq!(h.rt.state.groups.len(), 1, "the group was added");
     assert_eq!(
-        h.rt.state.subscriptions[0].label, "feeds.example.com",
+        h.rt.state.groups[0].name, "feeds.example.com",
         "named after its host"
     );
     assert_eq!(
         sent,
-        [[h.rt.state.subscriptions[0].id.clone()]],
+        [[h.rt.state.groups[0].id.clone()]],
         "adding fetches the new source once, and nothing else"
     );
 }
 
-/// Old `tests/library.rs`: a source already followed is not added twice, and
-/// the refusal names the label it already goes by.
+/// Old `tests/library.rs`: a link a group already follows is not added twice,
+/// and the refusal names the group it already goes by.
 #[test]
-fn duplicate_subscription_url_warns_without_double_row() {
-    let (mut h, _, _) = with_subscriptions();
-    h.rt.update(|app, tx| app.open_subscriptions(None, tx));
+fn duplicate_group_link_warns_without_double_group() {
+    let (mut h, _, _) = with_groups();
+    h.rt.update(|app, tx| app.open_groups(None, tx));
     settle(&mut h.rt, 120);
     h.rt.update(|app, _| {
-        app.sub_form
+        app.group_form
             .url
             .replace_text("http://free.example.com/sub.txt");
-        app.sub_form.label.replace_text("Free again");
+        app.group_form.name.replace_text("Free again");
     });
     h.frame();
     h.click("sub-commit");
     drain(&mut h);
-    assert_eq!(h.rt.state.subscriptions.len(), 2, "no third source");
+    assert_eq!(h.rt.state.groups.len(), 2, "no third group");
     let error = texts_under(&h.rt, "sub-failure").join(" ");
     assert!(
-        error.contains("\"Free plan\" already follows that URL"),
+        error.contains("\"Free plan\" already follows that link"),
         "{error}"
     );
     assert!(error.contains("No duplicate was added"), "{error}");
 }
 
-/// New: `Edit` on one source prefills, and a save persists all four fields —
-/// label, URL, interval and the auto switch — and the manager's own list
+/// New: `Edit` on one group prefills, and a save persists every field —
+/// name, link, interval and the auto switch — and the manager's own list
 /// reads back what the store now holds. Shares the body with the old
-/// `commit_subscription_auto_rereads_current`.
+/// `commit_group_auto_rereads_current`.
 #[test]
-fn edit_subscription_persists_and_refreshes() {
-    let (mut h, free, _) = with_subscriptions();
-    h.click("nav-source-0");
-    h.click("source-manage");
+fn edit_group_persists_and_refreshes() {
+    let (mut h, free, _) = with_groups();
+    h.rt.update(|app, _| app.nav_pane.set_open(true));
+    h.frame();
+    settle(&mut h.rt, 120);
+    h.click(&format!("group-edit-{free}"));
     settle(&mut h.rt, 120);
     assert!(
         built(&h.rt, "subscriptions-dialog-dialog"),
         "the manager is open"
     );
-    // The source's own row sits below the draft: a user scrolls its Edit
+    // The group's own row sits below the draft: a user scrolls its Edit
     // into view, and the test does too.
     reveal_sub(
         &mut h,
@@ -1148,36 +1177,36 @@ fn edit_subscription_persists_and_refreshes() {
     h.click(&format!("sub-edit-{free}"));
     settle(&mut h.rt, 120);
     assert_eq!(
-        h.rt.state.sub_form.label.text, "Free plan",
-        "the draft reads back from the source"
+        h.rt.state.group_form.name.text, "Free plan",
+        "the draft reads back from the group"
     );
     assert_eq!(
-        h.rt.state.sub_form.url.text,
+        h.rt.state.group_form.url.text,
         "http://free.example.com/sub.txt"
     );
     assert!(
-        !h.rt.state.sub_form.auto_refresh,
+        !h.rt.state.group_form.auto_refresh,
         "the stored switch is read"
     );
     assert_eq!(
-        h.rt.state.sub_form.interval_secs, 86_400,
+        h.rt.state.group_form.interval_secs, 86_400,
         "the daily default"
     );
 
     h.rt.update(|app, _| {
-        app.sub_form.label.replace_text("Free plan (EU)");
-        app.sub_form
+        app.group_form.name.replace_text("Free plan (EU)");
+        app.group_form
             .url
             .replace_text("https://eu.example.com/sub.txt");
     });
     h.frame();
     // The switch flips through its own control, as a user flips it.
     h.click("sub-auto");
-    assert!(h.rt.state.sub_form.auto_refresh, "the switch is back on");
+    assert!(h.rt.state.group_form.auto_refresh, "the switch is back on");
     // The interval picker sits below the fold: a user scrolls it into view.
     reveal_sub(&mut h, "sub-interval-options/segment1", "segment1");
     h.click("sub-interval-options/segment1");
-    assert_eq!(h.rt.state.sub_form.interval_secs, 3_600, "1h");
+    assert_eq!(h.rt.state.group_form.interval_secs, 3_600, "1h");
     h.click("sub-commit");
     drain(&mut h);
 
@@ -1186,13 +1215,13 @@ fn edit_subscription_persists_and_refreshes() {
         .library
         .as_ref()
         .and_then(|opened| opened.as_ref().ok())
-        .and_then(|store| store.get_subscription(&free).ok().flatten())
-        .expect("the source is still stored");
-    assert_eq!(stored.label, "Free plan (EU)", "the label persisted");
+        .and_then(|store| store.get_group(&free).ok().flatten())
+        .expect("the group is still stored");
+    assert_eq!(stored.name, "Free plan (EU)", "the name persisted");
     assert_eq!(
-        stored.url.expose(),
-        "https://eu.example.com/sub.txt",
-        "the URL persisted"
+        stored.url.as_ref().map(|url| url.expose()),
+        Some("https://eu.example.com/sub.txt"),
+        "the link persisted"
     );
     assert!(stored.auto_refresh, "the switch persisted");
     assert_eq!(stored.interval_secs, 3_600, "the interval persisted");
@@ -1201,7 +1230,7 @@ fn edit_subscription_persists_and_refreshes() {
         "the save is said: {}",
         toast_words(&h.rt)
     );
-    // The manager's list reads the store: the source's own lines carry the
+    // The manager's list reads the store: the group's own lines carry the
     // new host, the switch and the interval.
     let url_line = texts_under(&h.rt, &format!("sub-row-{free}")).join(" ");
     assert!(
@@ -1215,12 +1244,12 @@ fn edit_subscription_persists_and_refreshes() {
     assert!(url_line.contains("1h"), "and the interval: {url_line}");
 }
 
-/// Old `tests/engine.rs`: a refresh asked for a source that is not in the
+/// Old `tests/engine.rs`: a refresh asked for a group that is not in the
 /// library answers with the gone reason, and never fetches anything.
 #[test]
-fn refresh_unknown_subscription_warns_without_fetch() {
-    let (mut h, _, _) = with_subscriptions();
-    h.rt.update(|app, _| app.refresh_source("no-such-sub"));
+fn refresh_unknown_group_warns_without_fetch() {
+    let (mut h, _, _) = with_groups();
+    h.rt.update(|app, _| app.refresh_group("no-such-sub"));
     h.frame();
     let job = h.jobs.try_recv().expect("the refresh was named");
     let Job::RefreshSources { ids } = &job else {
@@ -1232,13 +1261,13 @@ fn refresh_unknown_subscription_warns_without_fetch() {
     // No fetch thread can reach the app: the queue is quiet.
     assert!(
         h.jobs.try_recv().is_err(),
-        "nothing else was sent for the unknown source"
+        "nothing else was sent for the unknown group"
     );
     // The refusal the fetch thread carries lands as the job it sends.
     let refusal = h.worker.exec(Job::ApplyRefresh {
         id: "no-such-sub".to_owned(),
         url: String::new(),
-        fetched: Err("That subscription is no longer in the library.".to_owned()),
+        fetched: Err("That group is no longer in the library.".to_owned()),
     });
     h.rt.update_if(|app, tx| apply(app, tx, refusal));
     h.frame();
@@ -1257,15 +1286,15 @@ fn refresh_unknown_subscription_warns_without_fetch() {
         toast_words(&h.rt)
     );
     // Nothing was written: the two real sources are exactly as they were.
-    assert_eq!(h.rt.state.subscriptions.len(), 2);
+    assert_eq!(h.rt.state.groups.len(), 2);
 }
 
-/// New: the store refuses, and every subscription surface says so honestly —
+/// New: the store refuses, and every group surface says so honestly —
 /// the dialog's save names it on the draft, the removal names it on the
 /// notice and the toast. A query-only store is the one that always refuses.
 #[test]
-fn subscription_store_failures_are_truthful() {
-    let (mut h, free, _) = with_subscriptions();
+fn group_store_failures_are_truthful() {
+    let (mut h, free, _) = with_groups();
     h.worker
         .library
         .as_mut()
@@ -1278,14 +1307,14 @@ fn subscription_store_failures_are_truthful() {
     // The dialog's save: the reply's refusal lands on the draft as its
     // failure, and the dialog stays open with the draft intact.
     h.rt.update(|app, _| {
-        app.edit_subscription(
-            &app.subscriptions
+        app.edit_group(
+            &app.groups
                 .iter()
                 .find(|sub| sub.id == free)
                 .cloned()
-                .expect("the source"),
+                .expect("the group"),
         );
-        app.sub_form.label.replace_text("Free plan (EU)");
+        app.group_form.name.replace_text("Free plan (EU)");
     });
     h.frame();
     h.click("sub-commit");
@@ -1300,14 +1329,14 @@ fn subscription_store_failures_are_truthful() {
         "the dialog stays open"
     );
     assert_eq!(
-        h.rt.state.sub_form.label.text, "Free plan (EU)",
+        h.rt.state.group_form.name.text, "Free plan (EU)",
         "the draft is kept for the retry"
     );
 
-    // A new source: the add names it on the same draft.
+    // A new group: the add names it on the same draft.
     h.rt.update(|app, _| {
-        app.sub_form = forms::SubForm::blank();
-        app.sub_form
+        app.group_form = forms::GroupForm::blank();
+        app.group_form
             .url
             .replace_text("https://fresh.example.com/sub.txt");
     });
@@ -1321,8 +1350,8 @@ fn subscription_store_failures_are_truthful() {
     );
 
     // The removal: the notice and the toast both say it, and nothing went.
-    let before = h.rt.state.subscriptions.len();
-    h.rt.update(|app, _| app.remove_subscription(&free));
+    let before = h.rt.state.groups.len();
+    h.rt.update(|app, _| app.remove_group_link(&free));
     drain(&mut h);
     let words = match &h.rt.state.notice {
         Some(Notice::Info(text)) | Some(Notice::Error(text)) => text.clone(),
@@ -1337,32 +1366,23 @@ fn subscription_store_failures_are_truthful() {
         "the toast is truthful: {}",
         toast_words(&h.rt)
     );
-    assert_eq!(
-        h.rt.state.subscriptions.len(),
-        before,
-        "nothing was removed"
-    );
+    assert_eq!(h.rt.state.groups.len(), before, "nothing was removed");
 }
 
-/// New: a body landing for a source deleted while the fetch was out says so
+/// New: a body landing for a link removed while the fetch was out says so
 /// — the live message, never a panic, never a corrupt state.
 #[test]
-fn background_refresh_deleted_sub_is_silent() {
-    let (mut h, free, _) = with_subscriptions();
-    // The source is deleted before its body lands.
-    h.worker
-        .library
-        .as_mut()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .remove_subscription(&free)
-        .expect("the source goes");
+fn background_refresh_removed_link_is_silent() {
+    let (mut h, free, _) = with_groups();
+    // The link is removed and the empty group deleted before its body lands.
+    let store = h.worker.library.as_mut().unwrap().as_mut().unwrap();
+    store.remove_group_link(&free).expect("the link goes");
+    store.delete_group(&free).expect("the empty group goes");
     h.rt.update(|app, _| app.load());
     drain(&mut h);
-    assert_eq!(h.rt.state.subscriptions.len(), 1, "the source is gone");
+    assert_eq!(h.rt.state.groups.len(), 1, "the group is gone");
 
-    // The body arrives for the since-deleted source, at the URL it was
+    // The body arrives for the since-deleted group, at the URL it was
     // fetched from.
     let msg = h.worker.exec(Job::ApplyRefresh {
         id: free.clone(),
@@ -1390,11 +1410,11 @@ fn background_refresh_deleted_sub_is_silent() {
     // Nothing was applied: no member rows appeared, and the store is whole.
     assert!(
         h.rt.state.rows.is_empty(),
-        "no members were written for the gone source"
+        "no members were written for the gone group"
     );
     assert_eq!(
-        h.rt.state.subscriptions.len(),
+        h.rt.state.groups.len(),
         1,
-        "the remaining source is untouched"
+        "the remaining group is untouched"
     );
 }

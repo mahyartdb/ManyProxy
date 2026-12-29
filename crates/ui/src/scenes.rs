@@ -3,8 +3,8 @@
 //! what `--list-scenes` prints and `--scene` selects.
 
 use manyproxy_core::{
-    now_unix, ColumnId, ColumnLayout, HealthHistoryEntry, LogLevel, ProxyConfig, RowHealth,
-    RowState, Secret, Subscription,
+    now_unix, ColumnId, ColumnLayout, Group, HealthHistoryEntry, LogLevel, ProxyConfig, RowHealth,
+    RowState, Secret, DEFAULT_AUTO_REFRESH_SECS,
 };
 use rune_kit::TableState;
 
@@ -24,13 +24,14 @@ pub const SCENES: &[Scene] = &[
     ("batch", scene_batch),
     ("filters", scene_filters),
     ("filters-no-match", scene_filters_no_match),
-    ("filters-source", scene_filters_source),
+    ("filters-group", scene_filters_group),
     ("hover", scene_hover),
     ("shell", scene_shell),
     ("shell-console", scene_shell_console),
     ("shell-inspector", scene_shell_inspector),
     ("shell-minimum", scene_shell_minimum),
     ("shell-banner", scene_shell_banner),
+    ("groups-sidebar", scene_groups_sidebar),
     ("table", scene_table),
     ("table-compact", scene_table_compact),
     ("table-context-menu", scene_table_context_menu),
@@ -52,7 +53,7 @@ pub const SCENES: &[Scene] = &[
     ("first-run-no-engine", scene_first_run_no_engine),
     ("emptied", scene_emptied),
     ("import-preview", scene_import_preview),
-    ("subscriptions", scene_subscriptions),
+    ("subscriptions", scene_groups),
     ("presets", scene_presets),
     ("preset-draft", scene_preset_draft),
     ("preset-rules", scene_preset_rules),
@@ -182,26 +183,24 @@ pub(crate) fn scene_import_preview(app: &mut App) {
     }));
 }
 
-/// The subscription manager over the table: a blank draft on top, three
-/// sources under it. One is fresh, one has never refreshed, one failed.
-pub(crate) fn scene_subscriptions(app: &mut App) {
+/// The group manager over the table: a blank draft on top, three groups under
+/// it. One is fresh, one has never refreshed, one failed.
+pub(crate) fn scene_groups(app: &mut App) {
     scene_table(app);
     app.engine = crate::Engine::Ready;
     app.now = Some(now_unix());
     let now = now_unix();
-    let sub = |id: &str,
-               label: &str,
-               url: &str,
-               group: &str,
-               last: Option<i64>,
-               error: Option<&str>,
-               auto: bool,
-               every: i64| {
-        Subscription {
+    let group = |id: &str,
+                 name: &str,
+                 url: &str,
+                 last: Option<i64>,
+                 error: Option<&str>,
+                 auto: bool,
+                 every: i64| {
+        Group {
             id: id.to_owned(),
-            label: label.to_owned(),
-            url: Secret::new(url),
-            group: group.to_owned(),
+            name: name.to_owned(),
+            url: (!url.is_empty()).then(|| Secret::new(url)),
             auto_refresh: auto,
             last_refresh_at: last,
             last_error: error.map(str::to_owned),
@@ -212,47 +211,51 @@ pub(crate) fn scene_subscriptions(app: &mut App) {
             quota_expire: None,
         }
     };
-    // The failed source carries the transport's own words for an `https://`
-    // URL, built the way the worker builds them, so the scene shows what the
+    // The failed group carries the transport's own words for an `https://`
+    // link, built the way the worker builds them, so the scene shows what the
     // product really says and not a hand-written stand-in.
     let refused = crate::update::FetchError::Unsupported("https".to_owned()).message();
-    app.subscriptions = vec![
-        sub(
+    app.groups = vec![
+        group(
             "1",
             "Northwind",
             "https://northwind.example.com/sub?token=SECRET-1",
-            "work",
             Some(now - 3_600),
             None,
             true,
             86_400,
         ),
-        sub(
+        group(
             "2",
             "Contoso",
-            "https://user:pw@contoso.example.net:8443/feed",
-            "personal",
+            "",
             None,
             None,
-            true,
-            3_600,
+            false,
+            DEFAULT_AUTO_REFRESH_SECS,
         ),
-        sub(
+        group(
             "3",
             "Fabrikam",
             "https://fabrikam.example.org/list.txt",
-            "work",
             Some(now - 90_000),
             Some(&refused),
             false,
             604_800,
         ),
     ];
+    // The counts the manager and the nav read, in the store's shape.
+    app.group_counts = vec![
+        ("1".to_owned(), "Northwind".to_owned(), 3),
+        ("2".to_owned(), "Contoso".to_owned(), 0),
+        ("3".to_owned(), "Fabrikam".to_owned(), 0),
+    ];
     for row in app.rows.iter_mut().take(3) {
-        row.subscription_id = Some("1".to_owned());
+        row.group_id = Some("1".to_owned());
+        row.owned = true;
     }
-    app.sub_form = crate::forms::SubForm::blank();
-    app.subscriptions_open = true;
+    app.group_form = crate::forms::GroupForm::blank();
+    app.groups_open = true;
     app.sync();
 }
 
@@ -381,13 +384,17 @@ fn demo(id: String, name: String, bind: &str, port: u16) -> ProxyConfig {
         enabled: true,
         bind_ip: bind.to_owned(),
         port,
-        subscription_id: None,
+        group_id: None,
+        owned: false,
         identity_key: None,
         preset_id: None,
     }
 }
 
-/// Replaces the library and re-derives what the table reads from it.
+/// Replaces the library and re-derives what the table reads from it. A scene
+/// speaks names, not record ids, so every distinct `group` name becomes a
+/// record whose id is the name, and each row's `group_id` is set to match —
+/// the way the store files a row under the group it names.
 pub(crate) fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
     app.rows = rows;
     app.health.clear();
@@ -396,10 +403,37 @@ pub(crate) fn seed(app: &mut App, rows: Vec<ProxyConfig>) {
     app.started_at.clear();
     app.traffic.clear();
     let mut counts = std::collections::BTreeMap::new();
-    for row in &app.rows {
-        *counts.entry(row.group.clone()).or_insert(0usize) += 1;
+    for row in &mut app.rows {
+        if row.group_id.is_none() && row.group != "default" {
+            row.group_id = Some(row.group.clone());
+            row.owned = false;
+        }
+        let slot = counts
+            .entry(row.group_id.clone().unwrap_or_default())
+            .or_insert_with(|| (row.group.clone(), 0usize));
+        slot.1 += 1;
     }
-    app.groups = counts.into_iter().collect();
+    app.groups = counts
+        .iter()
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(id, (name, _))| Group {
+            id: id.clone(),
+            name: name.clone(),
+            url: None,
+            auto_refresh: false,
+            last_refresh_at: None,
+            last_error: None,
+            failures: Vec::new(),
+            interval_secs: DEFAULT_AUTO_REFRESH_SECS,
+            quota_used: None,
+            quota_total: None,
+            quota_expire: None,
+        })
+        .collect();
+    app.group_counts = counts
+        .into_iter()
+        .map(|(id, (name, count))| (id, name, count))
+        .collect();
     app.sync();
 }
 
@@ -572,32 +606,35 @@ fn scene_filters_no_match(app: &mut App) {
     app.sync();
 }
 
-/// A source scope: the nav lists one feed, its rows, and the source strip
-/// under them with freshness, quota and traffic.
-fn scene_filters_source(app: &mut App) {
+/// A linked group's scope: the nav lists it with its freshness dot, its
+/// rows, and the group strip under them with freshness, quota and traffic.
+fn scene_filters_group(app: &mut App) {
     scene_filters(app);
-    app.subscriptions = vec![Subscription {
+    let now = now_unix();
+    app.groups = vec![Group {
         id: "feed-1".to_owned(),
-        label: "Team feed".to_owned(),
-        url: Secret::default(),
-        group: "work".to_owned(),
+        name: "Team feed".to_owned(),
+        url: Some(Secret::new("https://team.example.com/sub.txt")),
         auto_refresh: true,
-        last_refresh_at: Some(1_700_000_000),
+        last_refresh_at: Some(now - 3_600),
         last_error: None,
         failures: Vec::new(),
         interval_secs: 86_400,
         quota_used: Some(12 * 1024 * 1024 * 1024),
         quota_total: Some(50 * 1024 * 1024 * 1024),
-        quota_expire: Some(1_700_000_000 + 86_400 * 20),
+        quota_expire: Some(now + 86_400 * 20),
     }];
+    app.group_counts = vec![("feed-1".to_owned(), "Team feed".to_owned(), 7)];
     for row in &mut app.rows[..7] {
-        row.subscription_id = Some("feed-1".to_owned());
+        row.group = "Team feed".to_owned();
+        row.group_id = Some("feed-1".to_owned());
+        row.owned = true;
     }
     for row in &app.rows[..7] {
         app.traffic
             .insert(row.id.clone(), (3 * 1024 * 1024, 12 * 1024 * 1024));
     }
-    app.set_scope(manyproxy_core::LibraryScope::Source("feed-1".to_owned()));
+    app.set_scope(manyproxy_core::LibraryScope::Group("feed-1".to_owned()));
 }
 
 /// One row hovered, so its reserve shows Start and More. The hover itself
@@ -681,6 +718,15 @@ fn scene_shell_banner(app: &mut App) {
         "notice.store.write-failed",
         error = "attempt to write a readonly database"
     ));
+}
+
+/// The groups sidebar open over the table scene: a fresh linked group, a
+/// failed one, and a manual one, each with its count, Refresh (linked only)
+/// and Edit. Closed by default; the title bar's Groups toggle opens it.
+fn scene_groups_sidebar(app: &mut App) {
+    scene_groups(app);
+    app.groups_open = false;
+    app.nav_pane.set_open(true);
 }
 
 /// The table scene the contract's row anatomy describes: six rows on the

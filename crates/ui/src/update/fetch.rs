@@ -1,4 +1,4 @@
-//! The fetch layer: one request for a subscription body.
+//! The fetch layer: one request for a group body.
 //!
 //! Belongs: the transport, the redirect loop, the resolver deadline and the
 //! request's own errors. Not here: what a body means (`manyproxy_core::
@@ -71,7 +71,7 @@ pub fn resolve_subscription_host(host: &str) -> Result<Vec<IpAddr>, String> {
     (host, 0u16)
         .to_socket_addrs()
         .map(|addrs| addrs.map(|addr| addr.ip()).collect())
-        .map_err(|_| "subscription host does not resolve".to_owned())
+        .map_err(|_| "group link host does not resolve".to_owned())
 }
 
 /// A lookup that has not answered by now is treated as unresolved, which the

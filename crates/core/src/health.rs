@@ -2606,10 +2606,11 @@ mod tests {
             protocol: protocol.to_string(),
             params: "{}".to_string().into(),
             group: "default".to_string(),
+            group_id: None,
+            owned: false,
             enabled: true,
             bind_ip: bind.to_string(),
             port,
-            subscription_id: None,
             identity_key: None,
             preset_id: None,
         }
