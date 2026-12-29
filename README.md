@@ -104,7 +104,7 @@ executable** (`manyproxy.exe` on Windows, `manyproxy` elsewhere):
 
 | Path | Contents |
 | --- | --- |
-| `data\library.db` | SQLite library: configurations, subscriptions, presets, health snapshots, usage totals |
+| `data\library.db` | SQLite library: configurations, groups, presets, health snapshots, usage totals |
 | `data\manyproxy-export.json` | Default export path (`MANYPROXY_EXPORT` overrides it); exports are not written by this build's UI |
 | `data\manyproxy-logs.txt` | Visible session logs |
 | `data\library.db.bak-*`, `data\library.db.corrupt-*` | Automatic backups and quarantine copies |
@@ -141,12 +141,15 @@ folder is never read or migrated. The `MANYPROXY_DB`, `MANYPROXY_EXPORT` and
    Results stay on the row (`87ms` / `dead`).
 
 **Configs and groups**: a *config* is one proxy row with its own endpoint.
-A *group* is a label you organise configs by (`work`, `personal`, …) - it is
-not a proxy itself and never serves. Set a new config's group in the Add
-dialog's Identity section, rename groups by editing their members' Group
-field, and click a group in the left nav to see only its rows (click it
-again to return to All). Every config belongs to exactly one group; rows
-without one sit under `Ungrouped`.
+A *group* is a named folder of configs (`work`, `personal`, …) - it is not a
+proxy itself and never serves. A group is either manual (you add configs to
+it) or holds a subscription **link** that refreshes the configs it brought.
+Groups are tabs in the title bar: click one to see only its rows. Every
+config sits in exactly one group; rows without one sit under `Ungrouped`.
+The **Groups** sidebar (the panel button at the right of the title bar, or
+`Ctrl-Shift-B`) lists every group with its count, Refresh (linked groups
+only) and Edit, and its `+` creates a group. Rename, attach a link, remove a
+link or delete an empty group in the group dialog that Edit opens.
 
 Closing the window hides it to the tray by default and keeps every endpoint
 serving; change that in Settings. If the tray is unavailable, closing falls
@@ -184,7 +187,7 @@ What runs at the next launch is decided by two switches: the app-wide
 | Copy HTTP URL / Copy both | palette (no key) |
 | Command palette | `Ctrl-K` |
 | Refresh the scope | `Ctrl-R` |
-| Show or hide the left nav | `Ctrl-Shift-B` |
+| Show or hide the groups sidebar | `Ctrl-Shift-B` |
 | Settings | `Ctrl-,` |
 
 The same list is in Settings > Shortcuts, drawn from the same table as the
@@ -259,15 +262,16 @@ re-imports add nothing. `throne://addsub/...` lines create a subscription and
 refresh it once; `throne://route/...` links import into routing presets and
 `throne://remoteroute/...` URLs fetch explicitly without auto-refresh.
 
-## Subscriptions and auto-refresh
+## Groups and links
 
-The **Subscriptions** manager is reached from the nav's **Sources** entry
-(Manage sources) and from the command palette. Each subscription has a label,
-a URL, a group and its own **Auto-refresh** switch, and shows the redacted
-URL, member count, last error, and per-item failures, with Refresh /
-Auto on|off / Remove. A refresh keeps your renames, adds no duplicates, and
-keeps the last-good set on failure. A background 5-minute tick picks up due
-subscriptions (at most one coalesced toast).
+The **Groups** sidebar (the panel button at the right of the title bar, or
+`Ctrl-Shift-B`) lists every group with its count, Refresh for linked groups,
+and Edit, and its `+` creates a group. The same group dialog opens from the
+command palette. Each group has a name and an optional link; a group without
+one is manual, a group with one refreshes the configs it brought. A refresh
+keeps your renames, adds no duplicates, and keeps the last-good set on
+failure. A background 5-minute tick picks up due linked groups (at most one
+coalesced toast). Removing a link keeps the group and its configs.
 
 ## Share links
 

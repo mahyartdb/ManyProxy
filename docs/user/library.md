@@ -4,21 +4,25 @@ The library is ManyProxy's home: every stored config, listed in one table.
 
 ## The window
 
-- **Left nav.** `All configs` is the home view and shows the library total.
-  Below it, `Groups` lists every group alphabetically with its count
-  (`Ungrouped` last), and `Sources` lists your subscriptions with a freshness
-  dot and a refresh arrow. `Routing presets` and `Settings` are pinned at the
-  bottom. Clicking any entry narrows the library to that scope; `All configs`
-  brings everything back.
-- **Action bar.** `Import`, `Add`, `Columns` and the command palette
-  (`Ctrl+K`).
+- **Title bar.** The window draws its own title bar. `All configs`, every
+  group in alphabetical order, and `Ungrouped` when it holds rows are tabs:
+  click one to narrow the library to that scope; `All configs` brings
+  everything back. A linked group's tab shows its refresh state - a spinner
+  while refreshing, a red dot when the last refresh failed. After a divider,
+  the `Settings` tab opens the Settings page. On the right sit `Start`/`Stop`,
+  `Import`, `Add`, `Columns`, the command palette (`Ctrl+K`), `Routing
+  presets`, and the Groups sidebar toggle.
+- **Groups sidebar.** Closed by default; the panel button at the right of the
+  title bar (or `Ctrl+Shift+B`) opens it. It lists every group with its
+  count, Refresh for linked groups, and Edit, and its `+` creates a group. It
+  manages groups; it does not change the scope.
 - **Filter row.** Search (`Ctrl+F`), Status, Protocol, and a Filter popover for
   latency, bind, port range and custom endpoints. While a search or filter
-  narrows the view, the bar above shows how many configs it keeps of the
-  scope's total: `10 of 1000` after one. With nothing filtering, the count
-  stays away. The buttons show their active values and clear individually;
-  `Clear` resets everything. Search and filters are session-only - a restart
-  opens unfiltered.
+  narrows the view, the row shows how many configs it keeps of the scope's
+  total: `10 of 1000` after one. With nothing filtering, the count stays
+  away. The buttons show their active values and clear individually; `Clear`
+  resets everything. Search and filters are session-only - a restart opens
+  unfiltered.
 - **Table.** Seven columns: Name, Group, Protocol, Upstream, Endpoint, Health,
   Traffic. Click a header to sort, click again to reverse; every header has a
   menu with sizing, per-column visibility, and more. Drag column edges to
@@ -53,19 +57,24 @@ click it to clear the filters.
 One row deletes immediately with an `Undo` toast. Several rows ask first, and
 the confirm names what it is about to delete.
 
-## Groups and sources
+## Groups and links
 
-Right-click a group in the nav to rename, manage, or delete it; drag a row onto
-a group to move just that row. Inside a source's scope the strip above the
-table shows its freshness, quota, and traffic, with `↻` to refresh that source.
-`Ctrl+R` refreshes whatever scope you are in; `All configs` refuses with a
-reason rather than guessing.
+A group is a named folder of configs. A group without a link is manual: you
+add configs to it by choosing it in the Add dialog or with `Move to group`.
+A group with a link is a feed: its link refreshes the configs it brought and
+never the ones you added by hand. Open the group dialog from the Groups
+sidebar (`+` for a new group, Edit for an existing one) or the command
+palette to rename a group, attach or remove its link, set its auto-refresh
+interval, or delete an empty manual group. Removing a link keeps the group
+and its configs; deleting a group refuses while it still holds rows or a
+link. `Ctrl+R` refreshes the linked group in the current scope (every linked
+group on `All configs`).
 
 ## Routing presets
 
 A routing preset is a named set of rules that decides which traffic goes through
-a config's proxy, direct, or blocked. Open the manager from `Routing presets` at
-the bottom of the left nav.
+a config's proxy, direct, or blocked. Open the manager from `Routing presets`
+in the title bar, or from the command palette.
 
 At the top of the manager sits the **Global default**, used by every config that
 does not pick its own preset:

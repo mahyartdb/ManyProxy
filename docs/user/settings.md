@@ -1,8 +1,8 @@
 # Settings
 
-Open Settings from `Settings` at the bottom of the left nav, with `Ctrl+,`, or
+Open Settings from the `Settings` tab in the title bar, with `Ctrl+,`, or
 from the command palette. It is a page, not a dialog: it stays open until you
-choose another entry in the nav. A change is saved as you make it, so there is
+choose a tab in the title bar. A change is saved as you make it, so there is
 no Save button.
 
 The page has four sections: Appearance, Behaviour, Network and Shortcuts. To
